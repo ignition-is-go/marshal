@@ -479,6 +479,7 @@ impl LaunchBackend for Tmux {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn v(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
