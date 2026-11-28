@@ -24,10 +24,10 @@ tokio-tungstenite = "0.29"
 # HTTP MCP router (POST /myko/mcp request/response + SSE) and the
 # `mcp::filter` tool-visibility allowlist the pull model relies on.
 # Keep the core and code-generating macros on the same release.
-myko = "=6.18.0"
-myko-macros = "=6.18.0"
-myko-server = "=6.18.0"
-myko-auth = "=6.18.0"
+myko = "=6.19.2"
+myko-macros = "=6.19.2"
+myko-server = "=6.19.2"
+myko-auth = "=6.19.2"
 hyphae = "3.1.2"
 
 # Local crates. `version` is required so `cargo publish` accepts the
@@ -37,5 +37,5 @@ hyphae = "3.1.2"
 # the cross-crate publish graph on the dep key, not the `package =`
 # alias). Source code uses `use marshal_entities::...` — the auto
 # dash→underscore conversion Rust applies to crate names.
-marshal-entities = { path = "crates/entities", version = "0.62.2" }
-marshal-launch = { path = "crates/launch", version = "0.62.2" }
+marshal-entities = { path = "crates/entities", version = "0.62.4" }
+marshal-launch = { path = "crates/launch", version = "0.62.4" }

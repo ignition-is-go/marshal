@@ -47,8 +47,11 @@ fn free_addr() -> SocketAddr {
 fn daemon() -> Daemon {
     marshal_entities::link();
     daemon::link();
+    let hook_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind hook listener");
+    hook_listener
+        .set_nonblocking(true)
+        .expect("nonblocking hook listener");
     let ws_addr = free_addr();
-    let hooks = free_addr();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -64,17 +67,39 @@ fn daemon() -> Daemon {
                     .build(),
             );
             let ctx = server.ctx();
-            ready_tx.send(ctx.clone()).expect("publish context");
-            tokio::spawn(daemon::http_listener::run(hooks, Arc::new(ctx)));
-            let _ = server.run().await;
+            let listener = tokio::net::TcpListener::from_std(hook_listener)
+                .expect("adopt bound hook listener");
+            let hooks = listener.local_addr().expect("bound hook address");
+            let (_never_stopping, stopping) = tokio::sync::watch::channel(false);
+            let hook =
+                daemon::http_listener::serve(listener, Arc::new(ctx.clone()), stopping, None);
+            let websocket = server.run();
+            tokio::pin!(hook, websocket);
+            let ready = async {
+                let deadline = Instant::now() + WAIT;
+                while tokio::net::TcpStream::connect(ws_addr).await.is_err() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "WebSocket listener never came up"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut hook => result.expect("start hook listener"),
+                result = &mut websocket => result.expect("start WebSocket listener"),
+                () = ready => {
+                    ready_tx.send((ctx, hooks)).expect("publish bound listeners");
+                    tokio::select! {
+                        result = &mut hook => result.expect("serve hook listener"),
+                        result = &mut websocket => result.expect("serve WebSocket listener"),
+                    }
+                }
+            }
         });
     });
-    let ctx = ready_rx.recv_timeout(WAIT).expect("daemon came up");
-    let deadline = Instant::now() + WAIT;
-    while TcpStream::connect(hooks).is_err() {
-        assert!(Instant::now() < deadline, "hook listener never came up");
-        thread::sleep(Duration::from_millis(25));
-    }
+    let (ctx, hooks) = ready_rx.recv_timeout(WAIT).expect("daemon came up");
     Daemon {
         ctx,
         ws: format!("ws://{ws_addr}"),

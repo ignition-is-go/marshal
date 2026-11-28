@@ -68,6 +68,16 @@ pub async fn run_with_launch(
     launches: Option<Arc<Service>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
+    serve(listener, ctx, stopping, launches).await
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    ctx: Arc<MykoServerContext>,
+    stopping: watch::Receiver<bool>,
+    launches: Option<Arc<Service>>,
+) -> std::io::Result<()> {
+    let bind = listener.local_addr()?;
     log::info!("marshal hook listener on http://{bind} (/hook/*)");
     loop {
         let (stream, _peer) = match listener.accept().await {
