@@ -293,6 +293,11 @@ struct FakeAppServer {
 
 impl FakeAppServer {
     async fn spawn(owned_threads: &[&str]) -> Self {
+        Self::spawn_with_root_session(owned_threads, None).await
+    }
+
+    async fn spawn_with_root_session(owned_threads: &[&str], root_session: Option<&str>) -> Self {
+        let root_session = root_session.map(str::to_owned);
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind fake app-server");
@@ -310,11 +315,13 @@ impl FakeAppServer {
                 let (stream, _) = listener.accept().await.expect("accept app-server client");
                 let owned = Arc::clone(&owned);
                 let accepted = Arc::clone(&accepted_for_task);
+                let root_session = root_session.clone();
                 tokio::spawn(async move {
                     // Tests terminate bridge processes abruptly; a reset
                     // without a WebSocket close handshake is expected cleanup,
                     // not a failed canary assertion.
-                    let _ = serve_app_server_connection(stream, owned, accepted).await;
+                    let _ =
+                        serve_app_server_connection(stream, owned, accepted, root_session).await;
                 });
             }
         });
@@ -347,6 +354,7 @@ async fn serve_app_server_connection(
     stream: TcpStream,
     owned_threads: Arc<HashSet<String>>,
     accepted: Arc<Mutex<Vec<String>>>,
+    root_session: Option<String>,
 ) -> anyhow::Result<()> {
     let mut websocket = accept_async(stream).await?;
     let initialize = websocket
@@ -391,7 +399,8 @@ async fn serve_app_server_connection(
                     "params": {
                         "thread": {
                             "id": thread,
-                            "sessionId": thread,
+                            "sessionId": root_session.as_deref().unwrap_or(thread),
+                            "forkedFromId": root_session,
                             "cwd": format!("/wake-canary/{thread}")
                         }
                     }
@@ -427,7 +436,7 @@ async fn serve_app_server_connection(
             };
             let result = json!({
                 "id":request["id"],
-                "result":{"thread":{"id":thread,"sessionId":thread,"cwd":format!("/wake-canary/{thread}"),"status":{"type":status}}}
+                "result":{"thread":{"id":thread,"sessionId":root_session.as_deref().unwrap_or(thread),"forkedFromId":root_session,"cwd":format!("/wake-canary/{thread}"),"status":{"type":status}}}
             });
             websocket
                 .send(WebSocketMessage::Text(result.to_string().into()))
@@ -1362,4 +1371,50 @@ async fn windows_isolated_interactive_bridges_wake_only_their_own_threads() {
     .await;
     first.stop();
     second.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_fork_registers_distinct_parent_and_child_identities() {
+    let temp = tempfile::tempdir().expect("test tempdir");
+    let cell = CellHarness::spawn(candidate_addr());
+    let hooks = HookHarness::spawn_daemon(Arc::clone(&cell.ctx)).await;
+    let parent_server = FakeAppServer::spawn(&["root-thread"]).await;
+    let mut parent = BridgeProcess::spawn(&parent_server, &cell, &hooks, &temp, "parent");
+    parent.wait_ready().await;
+    wait_for_sessions(&cell.ctx, &["root-thread"]).await;
+
+    let child_server =
+        FakeAppServer::spawn_with_root_session(&["child-thread"], Some("root-thread")).await;
+    let mut child = BridgeProcess::spawn(&child_server, &cell, &hooks, &temp, "child");
+    child.wait_ready().await;
+    let deadline = Instant::now() + WAIT;
+    let rows = loop {
+        let rows = internal_context(&cell.ctx)
+            .exec_query(GetAllSessions {})
+            .unwrap();
+        if rows.iter().any(|row| row.id.0.as_ref() == "child-thread") || Instant::now() >= deadline
+        {
+            break rows;
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    let mut ids: Vec<_> = rows.iter().map(|row| row.id.0.as_ref()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["child-thread", "root-thread"],
+        "a persistent fork's sessionId identifies its root, not its own Marshal identity"
+    );
+
+    emit_message(&cell.ctx, "parent-message", "root-thread");
+    emit_message(&cell.ctx, "child-message", "child-thread");
+    parent_server.wait_for_count(1).await;
+    child_server.wait_for_count(1).await;
+    assert_eq!(parent_server.accepted(), vec!["root-thread"]);
+    assert_eq!(child_server.accepted(), vec!["child-thread"]);
+    wait_until("fork inboxes acknowledged independently", WAIT, || {
+        is_read(&cell.ctx, "parent-message", "root-thread")
+            && is_read(&cell.ctx, "child-message", "child-thread")
+    })
+    .await;
 }
