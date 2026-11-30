@@ -14,7 +14,7 @@ use marshal_launch::{LaunchBackend, LaunchRequest, MARSHAL_VERSION, StopReceipt}
 
 #[test]
 fn attachment_preserves_relative_tmux_execution_context() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     let Some(server) = common::PrivateTmux::new("attachment-context") else {
@@ -25,18 +25,16 @@ fn attachment_preserves_relative_tmux_execution_context() {
     let relative = directory.path().strip_prefix(&owner).unwrap();
     let socket = relative.join("socket");
     symlink(&server.socket, &socket).unwrap();
-    let wrapper = directory.path().join("tmux-wrapper");
-    std::fs::write(
-        &wrapper,
+    let wrapper = fixture_program(
+        directory.path(),
+        "tmux-wrapper",
         r#"#!/bin/sh
 if [ "$4" = attach-session ]; then
     exec tmux "$1" "$2" "$3" list-sessions -F '#{session_name}'
 fi
 exec tmux "$@"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let caller = tempfile::tempdir().unwrap();
     for program in [wrapper, relative.join("tmux-wrapper")] {
         let backend = Tmux::new(program.to_str().unwrap()).with_socket(&socket);
@@ -72,6 +70,19 @@ exec tmux "$@"
             "marshal-launch-attachment-context\n"
         );
     }
+}
+
+#[test]
+fn executable_fixture_does_not_execute_its_writable_body() {
+    use std::fs::OpenOptions;
+    use std::process::Command;
+
+    let directory = tempfile::tempdir().unwrap();
+    let program = fixture_program(directory.path(), "wrapper", "exit 0\n");
+    let mut body = program.as_os_str().to_os_string();
+    body.push(".body");
+    let _writer = OpenOptions::new().write(true).open(body).unwrap();
+    assert!(Command::new(program).status().unwrap().success());
 }
 
 #[test]
@@ -289,13 +300,14 @@ async fn sync_backend_preserves_literal_argv_inside_an_async_caller() {
 
 #[test]
 fn unreachable_existing_endpoint_is_not_reported_as_a_stopped_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("not-a-socket");
     std::fs::write(&socket, b"occupied").unwrap();
-    let executable = directory.path().join("tmux-permission-denied");
-    std::fs::write(&executable, "#!/bin/sh\nfor arg do [ \"$arg\" != -V ] || { echo 'tmux 3.4'; exit 0; }; done\necho 'error connecting to fixture (Permission denied)' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = fixture_program(
+        directory.path(),
+        "tmux-permission-denied",
+        "#!/bin/sh\nfor arg do [ \"$arg\" != -V ] || { echo 'tmux 3.4'; exit 0; }; done\necho 'error connecting to fixture (Permission denied)' >&2\nexit 1\n",
+    );
     let t = Tmux::new(executable.display().to_string()).with_socket(socket);
     assert!(t.status("marshal-endpoint").is_err());
     assert!(t.stop("marshal-endpoint").is_err());
@@ -303,7 +315,6 @@ fn unreachable_existing_endpoint_is_not_reported_as_a_stopped_agent() {
 
 #[test]
 fn existing_endpoint_is_retried_after_a_transient_connection_refusal() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(server) = common::PrivateTmux::new("startup-discovery") else {
         return;
     };
@@ -320,9 +331,14 @@ fn existing_endpoint_is_retried_after_a_transient_connection_refusal() {
         options: vec![],
     });
     let launched = t.launch(&req).unwrap();
-    let wrapper = work.path().join("tmux-startup");
-    std::fs::write(&wrapper, format!("#!/bin/sh\nfor arg do\nif [ \"$arg\" = list-sessions ] && mkdir '{}' 2>/dev/null; then\necho 'error connecting to fixture (Connection refused)' >&2\nexit 1\nfi\ndone\nexec tmux \"$@\"\n", work.path().join("first-discovery").display())).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper = fixture_program(
+        work.path(),
+        "tmux-startup",
+        &format!(
+            "#!/bin/sh\nfor arg do\nif [ \"$arg\" = list-sessions ] && mkdir '{}' 2>/dev/null; then\necho 'error connecting to fixture (Connection refused)' >&2\nexit 1\nfi\ndone\nexec tmux \"$@\"\n",
+            work.path().join("first-discovery").display()
+        ),
+    );
     let racing = Tmux::new(wrapper.display().to_string()).with_socket(&server.socket);
     assert_eq!(racing.status(&launched.handle).unwrap(), Some(true));
     assert!(work.path().join("first-discovery").exists());
@@ -419,15 +435,11 @@ fn concurrent_launches_converge_and_foreign_owner_is_never_stopped() {
 }
 
 fn fixture_program(directory: &std::path::Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let executable = directory.join(name);
     let mut body_path = executable.as_os_str().to_os_string();
     body_path.push(".body");
     std::fs::write(PathBuf::from(body_path), body).unwrap();
     let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/executable-driver");
-    let mut permissions = std::fs::metadata(&driver).unwrap().permissions();
-    permissions.set_mode(permissions.mode() | 0o111);
-    std::fs::set_permissions(&driver, permissions).unwrap();
     std::os::unix::fs::symlink(driver, &executable).unwrap();
     executable
 }
