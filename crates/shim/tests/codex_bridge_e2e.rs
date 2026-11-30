@@ -523,6 +523,11 @@ impl BridgeProcess {
     ) -> Self {
         let ready_file = temp.path().join(format!("{name}.ready"));
         let mut command = Command::new(SHIM);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         command.arg("codex-bridge");
         if let Some(proxy) = proxy {
             command.args(["--proxy-endpoint", proxy]);
@@ -1404,6 +1409,19 @@ async fn persistent_fork_registers_distinct_parent_and_child_identities() {
         ids,
         vec!["child-thread", "root-thread"],
         "a persistent fork's sessionId identifies its root, not its own Marshal identity"
+    );
+
+    let parent_row = rows
+        .iter()
+        .find(|row| row.id.0.as_ref() == "root-thread")
+        .unwrap();
+    let child_row = rows
+        .iter()
+        .find(|row| row.id.0.as_ref() == "child-thread")
+        .unwrap();
+    assert_ne!(
+        marshal_entities::nickname(&parent_row.id.0),
+        marshal_entities::nickname(&child_row.id.0)
     );
 
     emit_message(&cell.ctx, "parent-message", "root-thread");

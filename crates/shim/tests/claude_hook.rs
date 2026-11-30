@@ -75,7 +75,13 @@ fn run_hook_with_agent(args: &[&str], base: &str, agent: Option<&str>) -> String
 
 fn run_hook_with_input(args: &[&str], base: &str, agent: Option<&str>, input: &str) -> String {
     let mut command = Command::new(SHIM);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     command.env_remove("MARSHAL_AGENT_ID");
+    command.env("MARSHAL_LAUNCH_ID", "managed-parent");
     if let Some(agent) = agent {
         command.env("MARSHAL_AGENT_ID", agent);
     }
@@ -109,14 +115,30 @@ fn additional_context(stdout: &str, event: &str) -> String {
 #[test]
 fn codex_hooks_route_by_the_active_descendant_thread() {
     let input = r#"{"session_id":"parent","cwd":"/repo","subagent":{"agent_id":"fork","agent_type":"default"}}"#;
-    for event in ["prompt-submit", "pre-tool-use", "post-tool-use"] {
-        let (base, seen) = fake_hook_listener("");
-        run_hook_with_input(&["codex-hook", event], &base, Some("launcher-id"), input);
-        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-        let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
-        assert_eq!(body["session_id"], "fork", "{event}");
-        assert_eq!(body["agent_id"], "launcher-id", "{event}");
+    for input in [
+        input,
+        r#"{"session_id":"parent","cwd":"/repo","agent_id":"fork","agent_type":"default"}"#,
+    ] {
+        for event in ["prompt-submit", "pre-tool-use", "post-tool-use"] {
+            let (base, seen) = fake_hook_listener("");
+            run_hook_with_input(&["codex-hook", event], &base, Some("embedding-id"), input);
+            let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+            assert_eq!(body["session_id"], "fork", "{event}");
+            assert_eq!(body["agent_id"], "embedding-id", "{event}");
+        }
     }
+    let (base, seen) = fake_hook_listener("");
+    run_hook_with_input(
+        &["codex-hook", "pre-tool-use"],
+        &base,
+        None,
+        r#"{"session_id":"parent","agent_id":"fork","cwd":"/repo"}"#,
+    );
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+    assert_eq!(body["session_id"], "fork");
+    assert!(body.get("agent_id").is_none());
     for (mode, input, expected) in [
         ("codex-hook", HOOK_INPUT, "itest-claude"),
         ("claude-hook", input, "parent"),

@@ -94,8 +94,14 @@ async fn fork_sender_and_return_address_are_bound_to_request_metadata() {
     let run = tokio::spawn(async move { server.run().await });
     let config = tempfile::tempdir().unwrap();
     // Installed address files take precedence over env; isolate from the live daemon.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_marshal-shim"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     let mut shim = Shim(
-        Command::new(env!("CARGO_BIN_EXE_marshal-shim"))
+        command
             .env("XDG_CONFIG_HOME", config.path())
             .env("HOME", config.path())
             .env("APPDATA", config.path())
