@@ -4730,14 +4730,18 @@ mod tests {
             assert_eq!(launcher.lock().await.registration_binding("unrelated"), RegistrationBinding::OtherThread);
             assert_eq!(launcher.lock().await.registration_binding("parent"), RegistrationBinding::Selected("launch-owner".into()));
             for (id, method, thread) in [(2,"thread/start","ephemeral-start"),(3,"thread/fork","ephemeral-fork")] {
-                connections[0].0.send(WebSocketMessage::Text(json!({"id":id,"method":method,"params":{"threadId":"child","ephemeral":true}}).to_string().into())).await.unwrap();
+                let params = if method == "thread/start" { json!({"ephemeral":true}) } else { json!({"threadId":"child","ephemeral":true}) };
+                connections[0].0.send(WebSocketMessage::Text(json!({"id":id,"method":method,"params":params}).to_string().into())).await.unwrap();
                 connections[0].1.next().await.unwrap().unwrap();
-                connections[0].1.send(WebSocketMessage::Text(json!({"id":id,"result":{"thread":{"id":thread}}}).to_string().into())).await.unwrap();
+                connections[0].1.send(WebSocketMessage::Text(json!({"method":"thread/started","params":{"thread":{"id":thread,"sessionId":"parent","cwd":"/repo","ephemeral":true}}}).to_string().into())).await.unwrap();
                 connections[0].0.next().await.unwrap().unwrap();
                 connections[1].0.send(WebSocketMessage::Text(json!({"id":id,"method":"turn/start","params":{"threadId":thread}}).to_string().into())).await.unwrap();
                 connections[1].1.next().await.unwrap().unwrap();
                 connections[1].1.send(WebSocketMessage::Text(json!({"id":id,"result":{"turn":{"id":"turn"}}}).to_string().into())).await.unwrap();
-                connections[1].0.next().await.unwrap().unwrap();
+                let turn_reply = connections[1].0.next().await.expect("early ephemeral turn response must be forwarded without acquiring a keeper").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(turn_reply.to_text().unwrap()).unwrap()["id"], id);
+                connections[0].1.send(WebSocketMessage::Text(json!({"id":id,"result":{"thread":{"id":thread,"ephemeral":true}}}).to_string().into())).await.unwrap();
+                connections[0].0.next().await.unwrap().unwrap();
                 assert_eq!(launcher.lock().await.registration_binding(thread), RegistrationBinding::OtherThread);
             }
             let state = read_launcher_state(&path).unwrap();
