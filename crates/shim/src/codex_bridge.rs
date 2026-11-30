@@ -422,12 +422,12 @@ impl LauncherStateWriter {
             },
         );
         if previous == Some(ThreadRetention::DeferredTurn) && !ephemeral {
-            self.retain_after_turn(thread_id).await?;
+            self.retain_when_confirmed(thread_id).await?;
         }
         Ok(())
     }
 
-    async fn retain_after_turn(&mut self, thread_id: &str) -> Result<()> {
+    async fn retain_when_confirmed(&mut self, thread_id: &str) -> Result<()> {
         match self.thread_retention.get(thread_id) {
             Some(ThreadRetention::Ephemeral | ThreadRetention::DeferredTurn) => Ok(()),
             Some(ThreadRetention::Persistent) => {
@@ -1237,7 +1237,7 @@ where
                             if value.get("error").is_none() && value.get("result").is_some()
                                 && let Some(launcher) = &launcher
                             {
-                                launcher.lock().await.retain_after_turn(&thread_id).await?;
+                                launcher.lock().await.retain_when_confirmed(&thread_id).await?;
                             }
                         }
                         if let Some(position) = pending_selections.iter().position(|pending| &pending.request_id == id) {
@@ -1257,13 +1257,10 @@ where
                                 if pending.sequence > writer.confirmed_sequence
                                     && writer.thread_retention.get(thread_id) == Some(&ThreadRetention::Persistent)
                                 {
-                                    if let Some(keepers) = &keepers {
-                                        if matches!(pending.kind, SelectionKind::Resume(_)) {
-                                            keepers.retain(thread_id).await?;
-                                            writer.state.kept_threads.insert(thread_id.to_owned());
-                                        } else {
-                                            keepers.pending(thread_id).await;
-                                        }
+                                    if matches!(pending.kind, SelectionKind::Resume(_)) {
+                                        writer.retain_when_confirmed(thread_id).await?;
+                                    } else if let Some(keepers) = &keepers {
+                                        keepers.pending(thread_id).await;
                                     }
                                     writer.confirmed_selection(thread_id, pending.sequence)?;
                                 }
@@ -1719,13 +1716,14 @@ pub async fn run(args: &[String]) -> Result<()> {
                     turn_id,
                     completion,
                     message_ids,
+                    ephemeral,
                 })) => {
-                    if let Some(keepers) = &keepers {
-                        keepers.retain(session_id.0.as_ref()).await?;
-                        if let Some(launcher) = &launcher {
-                            let mut writer = launcher.lock().await;
-                            writer.kept(session_id.0.as_ref())?;
+                    if let Some(launcher) = &launcher {
+                        let mut writer = launcher.lock().await;
+                        if ephemeral == Some(true) {
+                            writer.resolve_lifetime(session_id.0.as_ref(), true).await?;
                         }
+                        writer.retain_when_confirmed(session_id.0.as_ref()).await?;
                     }
                     log::info!("[codex-bridge] woke thread={} turn={turn_id}", session_id.0);
                     cooldowns.insert(session_id.clone(), now + WAKE_COALESCE_WINDOW);
@@ -2787,6 +2785,7 @@ fn unread_local_codex_sessions(
 }
 
 struct Wake {
+    ephemeral: Option<bool>,
     turn_id: String,
     completion: futures_util::future::BoxFuture<'static, Result<()>>,
     message_ids: Vec<String>,
@@ -2865,7 +2864,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     initialize_app_server(&mut websocket).await?;
-    let (context, message_ids) = if let Some(base) = hook_base {
+    let (context, message_ids, ephemeral) = if let Some(base) = hook_base {
         write_rpc(
             &mut websocket,
             &json!({
@@ -2882,6 +2881,14 @@ where
             return Ok(None);
         }
 
+        let ephemeral = result["thread"]
+            .get("ephemeral")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .context("thread/read returned invalid ephemeral lifetime")
+            })
+            .transpose()?;
         let (inbox, ids) =
             crate::codex_hook::take_inbox(base.to_owned(), session_id.clone()).await?;
         if inbox.trim().is_empty() || ids.is_empty() {
@@ -2893,11 +2900,13 @@ where
                 "marshal-inbox": {"kind": "untrusted", "name": "marshal_inbox", "value": inbox},
             }),
             ids,
+            ephemeral,
         )
     } else {
         (
             json!({"marshal-wakeup": {"kind": "application", "value": "Marshal connectivity check. End the turn."}}),
             Vec::new(),
+            None,
         )
     };
     write_rpc(
@@ -2931,6 +2940,7 @@ where
         .context("timed out waiting for Marshal wake to complete")?
     });
     Ok(Some(Wake {
+        ephemeral,
         turn_id,
         completion,
         message_ids,

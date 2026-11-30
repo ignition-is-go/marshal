@@ -134,6 +134,9 @@ uses a boolean `ephemeral` field that defaults to false. A successful turn that
 arrives before its thread lifetime is confirmed waits for the matching successful
 selection reply before keeper acquisition. An ephemeral request or server report
 excludes the thread even when the other reports a persistent lifetime.
+Automatic message wakes deliver and acknowledge mail to hook-registered threads
+without claiming them for retention. Keeper ownership requires an explicit durable
+resume or a confirmed persistent launcher selection.
 
 The original managed launch association stays on its first confirmed thread.
 A confirmed child can register independently without copying `MARSHAL_LAUNCH_ID`.

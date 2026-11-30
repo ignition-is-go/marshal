@@ -1375,11 +1375,18 @@ async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: boo
     let temp = tempfile::tempdir().unwrap();
     let cell = CellHarness::spawn(candidate_addr());
     let hooks = HookHarness::spawn_daemon(Arc::clone(&cell.ctx)).await;
-    let app_server = FakeAppServer::spawn_with_metadata(&["hook-thread"], None, ephemeral).await;
+    let thread_id = match (ephemeral, should_keep) {
+        (_, true) => "confirmed-persistent-wake-thread",
+        (Some(true), false) => "ephemeral-wake-thread",
+        (Some(false), false) => "unselected-persistent-wake-thread",
+        (None, false) => "unknown-wake-thread",
+    };
+    let message_id = format!("message-{thread_id}");
+    let app_server = FakeAppServer::spawn_with_metadata(&[thread_id], None, ephemeral).await;
     let state_file = temp.path().join("launcher.json");
     let ready_file = temp.path().join("ready");
     let selected_thread = if should_keep {
-        "hook-thread"
+        thread_id
     } else {
         "anchor-thread"
     };
@@ -1417,11 +1424,11 @@ async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: boo
         ready_file,
     };
     bridge.wait_ready().await;
-    wait_for_sessions(&cell.ctx, &["hook-thread"]).await;
-    emit_message(&cell.ctx, "wake-message", "hook-thread");
+    wait_for_sessions(&cell.ctx, &[thread_id]).await;
+    emit_message(&cell.ctx, &message_id, thread_id);
     app_server.wait_for_count(1).await;
     wait_until("automatic wake acknowledged", WAIT, || {
-        is_read(&cell.ctx, "wake-message", "hook-thread")
+        is_read(&cell.ctx, &message_id, thread_id)
     })
     .await;
     let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
@@ -1430,7 +1437,7 @@ async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: boo
     assert_eq!(
         state["keptThreads"],
         if should_keep {
-            json!(["hook-thread"])
+            json!([thread_id])
         } else {
             json!([])
         },
@@ -1439,7 +1446,7 @@ async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: boo
     assert_eq!(
         state["retainedThreadId"],
         if should_keep {
-            json!("hook-thread")
+            json!(thread_id)
         } else {
             Value::Null
         }
