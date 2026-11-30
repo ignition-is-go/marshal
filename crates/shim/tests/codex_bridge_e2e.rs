@@ -1124,7 +1124,14 @@ async fn confirmed_picker_and_new_selection_repair_current_thread_without_keeper
         assert_eq!(state["activeThreadId"], selected);
         assert_eq!(state["keptThreads"], json!([]));
         cell.ctx.del_by_id("Session", selected).unwrap();
-        wait_for_sessions(&cell.ctx, &[selected]).await;
+        wait_until("selected row repaired with managed presence", WAIT, || {
+            internal_context(&cell.ctx)
+                .exec_query(GetAllSessions {})
+                .unwrap()
+                .iter()
+                .any(|row| row.id.0.as_ref() == selected && row.managed_presence)
+        })
+        .await;
         let rows = internal_context(&cell.ctx)
             .exec_query(GetAllSessions {})
             .unwrap();

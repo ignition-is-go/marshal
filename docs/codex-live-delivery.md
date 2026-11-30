@@ -130,7 +130,10 @@ not select a thread. Reply ordering across proxy connections preserves the newes
 successful request. Ephemeral starts and forks remain excluded from recovery and
 keeper retention across connections for the launcher's lifetime. The pinned
 [`ThreadForkParams`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
-uses a boolean `ephemeral` field that defaults to false.
+uses a boolean `ephemeral` field that defaults to false. A successful turn that
+arrives before its thread lifetime is confirmed waits for the matching successful
+selection reply before keeper acquisition. An ephemeral request or server report
+excludes the thread even when the other reports a persistent lifetime.
 
 The original managed launch association stays on its first confirmed thread.
 A confirmed child can register independently without copying `MARSHAL_LAUNCH_ID`.

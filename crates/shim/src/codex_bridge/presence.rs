@@ -180,9 +180,12 @@ where
         };
         let targets = selection.targets();
         closed.retain(|id| targets.contains(id));
-        let missing = last_claims
-            .iter()
-            .any(|id| !sessions.get().iter().any(|row| &row.id == id));
+        let missing = last_claims.iter().any(|id| {
+            !sessions
+                .get()
+                .iter()
+                .any(|row| &row.id == id && row.managed_presence)
+        });
         if last_selection.as_ref() == Some(&selection) && !missing && Instant::now() < next_scan {
             continue;
         }
