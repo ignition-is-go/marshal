@@ -297,6 +297,14 @@ impl FakeAppServer {
     }
 
     async fn spawn_with_root_session(owned_threads: &[&str], root_session: Option<&str>) -> Self {
+        Self::spawn_with_metadata(owned_threads, root_session, Some(false)).await
+    }
+
+    async fn spawn_with_metadata(
+        owned_threads: &[&str],
+        root_session: Option<&str>,
+        ephemeral: Option<bool>,
+    ) -> Self {
         let root_session = root_session.map(str::to_owned);
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -320,8 +328,14 @@ impl FakeAppServer {
                     // Tests terminate bridge processes abruptly; a reset
                     // without a WebSocket close handshake is expected cleanup,
                     // not a failed canary assertion.
-                    let _ =
-                        serve_app_server_connection(stream, owned, accepted, root_session).await;
+                    let _ = serve_app_server_connection(
+                        stream,
+                        owned,
+                        accepted,
+                        root_session,
+                        ephemeral,
+                    )
+                    .await;
                 });
             }
         });
@@ -355,6 +369,7 @@ async fn serve_app_server_connection(
     owned_threads: Arc<HashSet<String>>,
     accepted: Arc<Mutex<Vec<String>>>,
     root_session: Option<String>,
+    ephemeral: Option<bool>,
 ) -> anyhow::Result<()> {
     let mut websocket = accept_async(stream).await?;
     let initialize = websocket
@@ -434,10 +449,13 @@ async fn serve_app_server_connection(
             } else {
                 "notLoaded"
             };
-            let result = json!({
+            let mut result = json!({
                 "id":request["id"],
                 "result":{"thread":{"id":thread,"sessionId":root_session.as_deref().unwrap_or(thread),"forkedFromId":root_session,"cwd":format!("/wake-canary/{thread}"),"status":{"type":status}}}
             });
+            if let Some(ephemeral) = ephemeral {
+                result["result"]["thread"]["ephemeral"] = ephemeral.into();
+            }
             websocket
                 .send(WebSocketMessage::Text(result.to_string().into()))
                 .await?;
@@ -1348,6 +1366,109 @@ async fn suspended_publisher_expires_with_its_websocket_still_connected() {
     );
     sweeper.abort();
     client.set_address(None);
+}
+
+#[cfg(windows)]
+async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: bool) {
+    use std::os::windows::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cell = CellHarness::spawn(candidate_addr());
+    let hooks = HookHarness::spawn_daemon(Arc::clone(&cell.ctx)).await;
+    let app_server = FakeAppServer::spawn_with_metadata(&["hook-thread"], None, ephemeral).await;
+    let state_file = temp.path().join("launcher.json");
+    let ready_file = temp.path().join("ready");
+    let selected_thread = if should_keep {
+        "hook-thread"
+    } else {
+        "anchor-thread"
+    };
+    let child = Command::new(SHIM)
+        .creation_flags(0x08000000)
+        .args([
+            "codex-bridge",
+            "--endpoint",
+            &app_server.endpoint,
+            "--daemon",
+            &cell.address,
+            "--keep-threads",
+            "--launcher-thread-id",
+            selected_thread,
+            "--launcher-cwd",
+            "/wake-canary",
+            "--launcher-state-file",
+        ])
+        .arg(&state_file)
+        .arg("--ready-file")
+        .arg(&ready_file)
+        .args(["--poll-ms", "25"])
+        .env_remove("MARSHAL_LAUNCH_ID")
+        .env_remove("MARSHAL_AGENT_ID")
+        .env("MARSHAL_BASE_URL", &hooks.base_url)
+        .env("MARSHAL_HOST", TEST_HOST)
+        .env("RUST_LOG", "marshal_shim=debug")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut bridge = BridgeProcess {
+        child: Some(child),
+        ready_file,
+    };
+    bridge.wait_ready().await;
+    wait_for_sessions(&cell.ctx, &["hook-thread"]).await;
+    emit_message(&cell.ctx, "wake-message", "hook-thread");
+    app_server.wait_for_count(1).await;
+    wait_until("automatic wake acknowledged", WAIT, || {
+        is_read(&cell.ctx, "wake-message", "hook-thread")
+    })
+    .await;
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(state["threadId"], selected_thread);
+    assert_eq!(state["activeThreadId"], Value::Null);
+    assert_eq!(
+        state["keptThreads"],
+        if should_keep {
+            json!(["hook-thread"])
+        } else {
+            json!([])
+        },
+        "ephemeral={ephemeral:?}"
+    );
+    assert_eq!(
+        state["retainedThreadId"],
+        if should_keep {
+            json!("hook-thread")
+        } else {
+            Value::Null
+        }
+    );
+    bridge.stop();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_wake_keeps_confirmed_persistent_thread() {
+    automatic_wake_retention_case(Some(false), true).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_wake_does_not_claim_unselected_persistent_hook_thread() {
+    automatic_wake_retention_case(Some(false), false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_wake_never_keeps_ephemeral_hook_thread() {
+    automatic_wake_retention_case(Some(true), false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_wake_never_keeps_unknown_hook_thread() {
+    automatic_wake_retention_case(None, false).await;
 }
 
 #[cfg(windows)]
