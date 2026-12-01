@@ -3797,6 +3797,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unnamed_threads_wait_for_native_titles_before_decoration() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        for (native_name, expected) in [
+            (None, None),
+            (Some(""), Some("")),
+            (
+                Some("Fix login timeout"),
+                Some("[sunny-summit] Fix login timeout"),
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let authority = tokio::spawn(async move {
+                let request = server.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                assert_eq!(request["method"], "thread/read");
+                write_rpc(
+                    &mut server,
+                    &json!({
+                        "id": request["id"], "result": {"thread": {"name": native_name}}
+                    }),
+                )
+                .await
+                .unwrap();
+                let mut stored = native_name.map(str::to_owned);
+                while let Some(Ok(message)) = server.next().await {
+                    if matches!(message, WebSocketMessage::Close(_)) {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    assert_eq!(request["method"], "thread/name/set");
+                    stored = Some(request["params"]["name"].as_str().unwrap().to_owned());
+                    write_rpc(&mut server, &json!({"id": request["id"], "result": {}}))
+                        .await
+                        .unwrap();
+                }
+                stored
+            });
+            let mut decorations = HashMap::from([(
+                "thread".to_owned(),
+                ThreadNameDecoration {
+                    session_id: SessionId(Arc::from("thread")),
+                    nickname: "sunny-summit".into(),
+                    current_name: None,
+                    name_hydrated: false,
+                    seed_launch_name: false,
+                },
+            )]);
+            let titles = tokio::sync::watch::channel(None).0;
+            project_selected_thread_name(
+                &mut client,
+                &mut HashMap::new(),
+                &mut decorations,
+                "thread",
+                &mut 1,
+                &titles,
+            )
+            .await;
+            client.close(None).await.unwrap();
+            assert_eq!(
+                authority.await.unwrap().as_deref(),
+                expected,
+                "an empty native name must remain available for Codex automatic title generation"
+            );
+        }
+    }
+
     #[test]
     fn thread_name_decoration_preserves_the_codex_title() {
         assert_eq!(
