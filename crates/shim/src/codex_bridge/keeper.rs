@@ -95,7 +95,7 @@ impl ThreadKeepers {
         loop {
             write_rpc(
                 &mut websocket,
-                &json!({"id":2,"method":"thread/resume","params":{"threadId":thread_id}}),
+                &json!({"id":2,"method":"thread/resume","params":{"threadId":thread_id,"excludeTurns":true}}),
             )
             .await?;
             match read_response(&mut websocket, 2).await {
@@ -384,7 +384,7 @@ mod tests {
             let first = request(&mut websocket).await;
             assert_eq!(
                 first,
-                json!({"id":2,"method":"thread/resume","params":{"threadId":THREAD_ID}})
+                json!({"id":2,"method":"thread/resume","params":{"threadId":THREAD_ID,"excludeTurns":true}})
             );
             write_rpc(&mut websocket, &json!({"id":2,"error":lineage_error()}))
                 .await
@@ -518,7 +518,7 @@ mod tests {
                 let resume: Value = serde_json::from_str(text.as_ref()).unwrap();
                 assert_eq!(
                     resume,
-                    json!({"id":2,"method":"thread/resume","params":{"threadId":THREAD_ID}})
+                    json!({"id":2,"method":"thread/resume","params":{"threadId":THREAD_ID,"excludeTurns":true}})
                 );
                 attempts += 1;
                 if write_rpc(&mut websocket, &json!({"id":2,"error":rejection}))
