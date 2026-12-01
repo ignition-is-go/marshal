@@ -162,62 +162,69 @@ pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Resu
 }
 
 fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::Result<()> {
-    let block = config
-        .split_once(CFG_BEGIN)
-        .and_then(|(_, section)| section.split_once(CFG_END))
-        .map(|(block, _)| block)
-        .ok_or_else(|| anyhow::anyhow!("missing managed Marshal wiring"))?;
-    let configured_daemon = block
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("env = { MARSHAL_DAEMON_ADDRESS = ")
-        })
-        .and_then(|value| {
-            serde_json::Deserializer::from_str(value)
-                .into_iter::<String>()
-                .next()
-        })
-        .transpose()?;
+    #[derive(serde::Deserialize)]
+    struct Wiring {
+        #[serde(default)]
+        mcp_servers: serde_json::Value,
+        #[serde(default)]
+        hooks: serde_json::Value,
+    }
+    let wiring: Wiring = toml_edit::de::from_str(config)
+        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))?;
+    let mcp = &wiring.mcp_servers["marshal"];
     anyhow::ensure!(
-        configured_daemon
-            .as_deref()
-            .map(|address| address.trim_end_matches('/'))
+        mcp["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            && mcp["enabled"].as_bool() != Some(false),
+        "missing or disabled Marshal MCP server"
+    );
+    let configured_daemon = mcp["env"]["MARSHAL_DAEMON_ADDRESS"].as_str();
+    anyhow::ensure!(
+        configured_daemon.map(|address| address.trim_end_matches('/'))
             == Some(daemon.trim_end_matches('/')),
         "the Marshal MCP server is configured for a different WebSocket endpoint"
     );
 
     let events = [
-        "session-start",
-        "session-end",
-        "prompt-submit",
-        "pre-tool-use",
-        "post-tool-use",
+        ("SessionStart", "session-start"),
+        ("SessionEnd", "session-end"),
+        ("UserPromptSubmit", "prompt-submit"),
+        ("PreToolUse", "pre-tool-use"),
+        ("PostToolUse", "post-tool-use"),
     ];
-    let mut present = [false; 5];
-    for command in block.lines().filter_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        matches!(key.trim(), "command" | "command_windows").then_some(value.trim())
-    }) {
-        let Ok(command) = serde_json::from_str::<String>(command) else {
-            continue;
-        };
-        let Some((_, invocation)) = command.rsplit_once(" codex-hook ") else {
-            continue;
-        };
-        let (event, endpoint) = invocation.split_once(' ').unwrap_or((invocation, ""));
-        let Some(index) = events.iter().position(|name| *name == event) else {
-            continue;
-        };
-        let endpoint = endpoint.trim_matches(['\'', '"']).trim_end_matches('/');
-        anyhow::ensure!(
-            endpoint == hook_base.trim_end_matches('/'),
-            "the Codex {event} hook is configured for a different endpoint"
-        );
-        present[index] = true;
-    }
-    for (event, is_present) in events.into_iter().zip(present) {
-        anyhow::ensure!(is_present, "missing the Codex {event} hook");
+    for (section, event) in events {
+        let mut present = false;
+        for rule in wiring.hooks[section].as_array().into_iter().flatten() {
+            for hook in rule["hooks"].as_array().into_iter().flatten() {
+                if hook["type"].as_str() != Some("command") {
+                    continue;
+                }
+                let command = if cfg!(windows) {
+                    hook["command_windows"]
+                        .as_str()
+                        .or(hook["command"].as_str())
+                } else {
+                    hook["command"].as_str()
+                };
+                let Some((_, invocation)) = command.and_then(|s| s.rsplit_once(" codex-hook "))
+                else {
+                    continue;
+                };
+                let (configured_event, endpoint) =
+                    invocation.split_once(' ').unwrap_or((invocation, ""));
+                if configured_event != event {
+                    continue;
+                }
+                let endpoint = endpoint.trim_matches(['\'', '"']).trim_end_matches('/');
+                anyhow::ensure!(
+                    endpoint == hook_base.trim_end_matches('/'),
+                    "the Codex {event} hook is configured for a different endpoint"
+                );
+                present = true;
+            }
+        }
+        anyhow::ensure!(present, "missing the Codex {event} hook");
     }
     Ok(())
 }
@@ -614,6 +621,69 @@ mod tests {
         );
         assert!(validate_hook_base("https://host:26156").is_err());
         assert!(validate_hook_base("http://host;false").is_err());
+    }
+
+    #[test]
+    fn managed_launch_wiring_survives_comment_removal_and_env_table_reformatting() {
+        let daemon = "ws://fixture:6155";
+        let hook_base = "http://fixture:6156";
+        let hooks = hook_commands("/usr/bin/marshal-shim", hook_base, false);
+        let config = config_block("/usr/bin/marshal-shim", daemon, &hooks);
+        assert!(check_managed_wiring(&config, daemon, hook_base).is_ok());
+        let reformatted = config.replace(
+            "env = { MARSHAL_DAEMON_ADDRESS = \"ws://fixture:6155\", MARSHAL_HARNESS = \"codex\" }",
+            "[mcp_servers.marshal.env]\nMARSHAL_HARNESS = 'codex'\nMARSHAL_DAEMON_ADDRESS = 'ws://fixture:6155'",
+        );
+        assert_ne!(config, reformatted);
+        assert!(check_managed_wiring(&reformatted, daemon, hook_base).is_ok());
+    }
+
+    #[test]
+    fn managed_launch_wiring_rejects_disabled_mcp_misplaced_hooks_and_invalid_toml() {
+        let daemon = "ws://fixture:6155";
+        let hook_base = "http://fixture:6156";
+        let hooks = hook_commands("/usr/bin/marshal-shim", hook_base, false);
+        let config = config_block("/usr/bin/marshal-shim", daemon, &hooks);
+        let disabled = config.replace(
+            "[mcp_servers.marshal]",
+            "[mcp_servers.marshal]\nenabled = false",
+        );
+        assert!(check_managed_wiring(&disabled, daemon, hook_base).is_err());
+        let misplaced = config.replace("codex-hook session-start ", "codex-hook session-end ");
+        assert!(check_managed_wiring(&misplaced, daemon, hook_base).is_err());
+        let invalid = format!("{CFG_BEGIN}\n{config}{CFG_END}\nthis is not TOML\n");
+        assert!(check_managed_wiring(&invalid, daemon, hook_base).is_err());
+        assert!(check_managed_wiring("", daemon, hook_base).is_err());
+    }
+
+    #[test]
+    fn managed_launch_wiring_checks_the_platforms_effective_hook_command() {
+        let daemon = "ws://fixture:6155";
+        let hook_base = "http://fixture:6156";
+        let hooks = hook_commands("shim", hook_base, false);
+        let config = config_block("shim", daemon, &hooks);
+        for windows_override in [false, true] {
+            let changed = config
+                .lines()
+                .map(|line| {
+                    let key = if windows_override {
+                        "command_windows ="
+                    } else {
+                        "command ="
+                    };
+                    if line.trim_start().starts_with(key) {
+                        line.replace("http://fixture:6156", "http://other:6156")
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                check_managed_wiring(&changed, daemon, hook_base).is_err(),
+                windows_override == cfg!(windows)
+            );
+        }
     }
 
     #[test]
