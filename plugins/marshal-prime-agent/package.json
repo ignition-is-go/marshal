@@ -52,5 +52,5 @@
     "test": "bun test"
   },
   "type": "module",
-  "version": "0.62.9"
+  "version": "0.62.10"
 }
