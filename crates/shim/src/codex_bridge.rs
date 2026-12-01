@@ -2013,7 +2013,6 @@ struct ThreadNameDecoration {
     nickname: String,
     current_name: Option<String>,
     name_hydrated: bool,
-    seed_launch_name: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2206,15 +2205,7 @@ where
         }
         let session_ids: Vec<String> = pending.keys().cloned().collect();
         for session_id in session_ids {
-            try_pending_registration(
-                hook_base,
-                pending,
-                decorations,
-                &session_id,
-                launcher,
-                titles,
-            )
-            .await;
+            try_pending_registration(hook_base, pending, decorations, &session_id, launcher).await;
         }
     }
 
@@ -2255,7 +2246,6 @@ where
                         decorations,
                         &session_id,
                         launcher,
-                        titles,
                     )
                     .await;
                 } else if let Some(thread_id) = closed_thread_id(&message) {
@@ -2297,7 +2287,6 @@ where
                         decorations,
                         &session_id,
                         launcher,
-                        titles,
                     )
                     .await;
                 }
@@ -2480,7 +2469,6 @@ fn apply_thread_name_update(
     if let Some(decoration) = decorations.get_mut(&update.thread_id) {
         decoration.current_name.clone_from(&update.name);
         decoration.name_hydrated = true;
-        decoration.seed_launch_name = false;
     }
 }
 
@@ -2490,7 +2478,6 @@ async fn try_pending_registration(
     decorations: &mut HashMap<String, ThreadNameDecoration>,
     session_id: &str,
     launcher: &Option<SharedLauncherState>,
-    titles: &TitleObservations,
 ) {
     let Some(registration) = pending.get(session_id).cloned() else {
         return;
@@ -2531,8 +2518,6 @@ async fn try_pending_registration(
                     nickname,
                     current_name: registration.name.clone(),
                     name_hydrated: registration.name.is_some(),
-                    seed_launch_name: titles.borrow().is_none()
-                        && registration.name.as_deref() != Some(""),
                 },
             );
         }
@@ -2575,17 +2560,12 @@ async fn project_selected_thread_name<S>(
         return;
     };
     let current = decoration.current_name.as_deref();
-    let launch_name = (decoration.seed_launch_name && current.is_none())
-        .then(|| std::env::var("AGENT_SESSION_NAME").ok())
-        .flatten();
-    if let Some(desired) =
-        marshal_decorated_thread_name(current, &decoration.nickname, launch_name.as_deref())
+    if let Some(desired) = marshal_decorated_thread_name(current, &decoration.nickname)
         && current != Some(desired.as_str())
     {
         match set_thread_name(websocket, thread_id, &desired, request_id).await {
             Ok(notifications) => {
                 decoration.current_name = Some(desired);
-                decoration.seed_launch_name = false;
                 apply_lifecycle_notifications(pending, decorations, notifications);
             }
             Err(error) => {
@@ -2696,24 +2676,10 @@ where
     Ok((registration, notifications))
 }
 
-fn marshal_decorated_thread_name(
-    current_name: Option<&str>,
-    nickname: &str,
-    launch_name: Option<&str>,
-) -> Option<String> {
+fn marshal_decorated_thread_name(current_name: Option<&str>, nickname: &str) -> Option<String> {
     let base =
         strip_marshal_thread_name_prefix(current_name.unwrap_or_default().trim(), nickname).trim();
-    let base = if base.is_empty() {
-        launch_name.unwrap_or_default().trim()
-    } else {
-        base
-    };
-    let marker = format!("[{nickname}]");
-    Some(if base.is_empty() {
-        marker
-    } else {
-        format!("{marker} {base}")
-    })
+    (!base.is_empty()).then(|| format!("[{nickname}] {base}"))
 }
 
 fn strip_marshal_thread_name_prefix<'a>(name: &'a str, nickname: &str) -> &'a str {
@@ -3845,7 +3811,6 @@ mod tests {
                     nickname: "sunny-summit".into(),
                     current_name: None,
                     name_hydrated: false,
-                    seed_launch_name: false,
                 },
             )]);
             let titles = tokio::sync::watch::channel(None).0;
@@ -3870,59 +3835,31 @@ mod tests {
     #[test]
     fn thread_name_decoration_preserves_the_codex_title() {
         assert_eq!(
-            marshal_decorated_thread_name(Some("auth refactor"), "sunny-summit", None),
+            marshal_decorated_thread_name(Some("auth refactor"), "sunny-summit"),
             Some("[sunny-summit] auth refactor".into())
         );
         for name in [None, Some(""), Some("   "), Some("[sunny-summit]")] {
-            assert_eq!(
-                marshal_decorated_thread_name(name, "sunny-summit", None),
-                Some("[sunny-summit]".into())
-            );
+            assert_eq!(marshal_decorated_thread_name(name, "sunny-summit"), None);
         }
         assert_eq!(
-            marshal_decorated_thread_name(
-                Some("[sunny-summit] auth refactor"),
-                "sunny-summit",
-                None
-            ),
+            marshal_decorated_thread_name(Some("[sunny-summit] auth refactor"), "sunny-summit"),
             Some("[sunny-summit] auth refactor".into())
         );
         assert_eq!(
-            marshal_decorated_thread_name(
-                Some("[marshal:old-nick] auth refactor"),
-                "new-nick",
-                None
-            ),
+            marshal_decorated_thread_name(Some("[marshal:old-nick] auth refactor"), "new-nick"),
             Some("[new-nick] auth refactor".into())
         );
         assert_eq!(
-            marshal_decorated_thread_name(Some("[draft] auth refactor"), "sunny-summit", None),
+            marshal_decorated_thread_name(Some("[draft] auth refactor"), "sunny-summit"),
             Some("[sunny-summit] [draft] auth refactor".into())
         );
         assert_eq!(
             marshal_decorated_thread_name(
                 Some("[marshal:old] [marshal:older] auth refactor"),
-                "new-nick",
-                None
+                "new-nick"
             ),
             Some("[new-nick] auth refactor".into())
         );
-    }
-
-    #[test]
-    fn launch_name_seeds_only_an_unnamed_conversation() {
-        for name in [None, Some(""), Some("[sunny-summit]")] {
-            assert_eq!(
-                marshal_decorated_thread_name(name, "sunny-summit", Some("test")),
-                Some("[sunny-summit] test".into())
-            );
-        }
-        for name in ["renamed work", "[sunny-summit] renamed work"] {
-            assert_eq!(
-                marshal_decorated_thread_name(Some(name), "sunny-summit", Some("test")),
-                Some("[sunny-summit] renamed work".into())
-            );
-        }
     }
 
     #[test]
@@ -4113,7 +4050,6 @@ mod tests {
         let (titles, mut observed_title) =
             tokio::sync::watch::channel::<Option<ObservedTitle>>(None);
         let app_server = tokio::spawn(async move {
-            let nickname = marshal_entities::nickname("thread-before-prompt");
             let (stream, _) = app_listener.accept().await.expect("accept bridge");
             let mut websocket = accept_async(stream).await.expect("WebSocket upgrade");
             let initialize = websocket.next().await.unwrap().unwrap();
@@ -4271,20 +4207,6 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let cleared: Value =
-                serde_json::from_str(websocket.next().await.unwrap().unwrap().to_text().unwrap())
-                    .unwrap();
-            assert_eq!(cleared["method"], "thread/name/set");
-            assert_eq!(cleared["params"]["threadId"], "thread-before-prompt");
-            assert_eq!(cleared["params"]["name"], format!("[{nickname}]"));
-            websocket
-                .send(WebSocketMessage::Text(
-                    json!({ "id": cleared["id"], "result": {} })
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
             observed_title
                 .wait_for(|value| {
                     value.as_ref().is_some_and(|value| {
@@ -4839,7 +4761,6 @@ mod tests {
             let base = format!("http://{}", listener.local_addr().unwrap());
             let mut pending = HashMap::new();
             let mut decorations = HashMap::new();
-            let titles = tokio::sync::watch::channel(None).0;
             connections[0].0.send(WebSocketMessage::Text(json!({"id":1,"method":"thread/fork","params":{"threadId":"parent"}}).to_string().into())).await.unwrap();
             connections[0].1.next().await.unwrap().unwrap();
             let notification = json!({"method":"thread/started","params":{"thread":{"id":"child","sessionId":"parent","cwd":"/repo"}}});
@@ -4848,19 +4769,19 @@ mod tests {
             let registration = thread_registration(&notification).unwrap();
             pending.insert(registration.thread_id.clone(), registration);
             pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), cwd:"/repo".into(), name:None });
-            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone()), &titles).await;
+            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone())).await;
             assert!(pending.contains_key("child"));
             assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
             connections[0].1.send(WebSocketMessage::Text(json!({"id":1,"result":{"thread":{"id":"child"}}}).to_string().into())).await.unwrap();
             connections[0].0.next().await.unwrap().unwrap();
             let hook = tokio::spawn(async move { read_http_request(listener.accept().await.unwrap().0).await });
-            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone()), &titles).await;
+            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone())).await;
             let request = hook.await.unwrap();
             let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(body["session_id"], "child");
             assert!(body.get("agent_id").is_none());
             assert!(!pending.contains_key("child"));
-            try_pending_registration(&base, &mut pending, &mut decorations, "unrelated", &Some(launcher.clone()), &titles).await;
+            try_pending_registration(&base, &mut pending, &mut decorations, "unrelated", &Some(launcher.clone())).await;
             assert!(pending.contains_key("unrelated"));
             assert_eq!(launcher.lock().await.registration_binding("unrelated"), RegistrationBinding::OtherThread);
             assert_eq!(launcher.lock().await.registration_binding("parent"), RegistrationBinding::Selected("launch-owner".into()));
