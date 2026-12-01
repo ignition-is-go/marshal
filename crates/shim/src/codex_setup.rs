@@ -86,7 +86,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // up peer messages mid-task. `codex-run` adds true idle-turn wakeups through
     // the shared app-server; these hooks remain the durable injection/ack path.
     let hooks = hook_commands(&exe, &hook_base, cfg!(windows));
-    let block = config_block(&exe, &ws, &hooks) + &trust_block(&config_path, &hooks);
+    let block = config_block(&exe, &ws, &hooks) + trust_block(&config_path, &hooks).as_str();
     write_managed(&config_path, CFG_BEGIN, CFG_END, &block)?;
     let agents_block = format!(
         "{AGENTS_BLOCK}\n{}\n",

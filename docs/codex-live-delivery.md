@@ -104,8 +104,10 @@ only creates or refreshes the roster row; it never surfaces or acknowledges
 inbox messages because there is no model turn available to receive them.
 `SessionStart` injects identity/context for ordinary launches. Prompt and tool
 boundary hooks also refresh `<marshal_session>` from the active thread ID. For
-spawned descendants, the shim reads `subagent.agent_id` from the hook payload.
-Root and older hooks without subagent metadata use `session_id`. A fork can
+spawned descendants, the shim reads top-level `agent_id` from the hook payload.
+The legacy nested `subagent.agent_id` form remains supported. Malformed or
+conflicting child identifiers reject the hook. Root and older hooks without a
+child identifier use `session_id`. A fork can
 inherit its parent's developer context without running
 `SessionStart`; the latest block explicitly supersedes that inherited identity.
 
@@ -119,6 +121,27 @@ explicit `asSession` fallback and rely on refreshed hook context.
 
 Codex 0.167.0 supplies this tool-call metadata in
 [`with_mcp_tool_call_ids_meta`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/core/src/mcp_tool_call.rs).
+
+Eager registration and managed presence address each row by `thread.id`.
+`sessionId` can identify a shared agent tree and does not replace the runnable
+thread address. Successful correlated `thread/start`, `thread/resume`, and
+`thread/fork` replies update recovery. Unsolicited events and failed replies do
+not select a thread. Reply ordering across proxy connections preserves the newest
+successful request. Ephemeral starts and forks remain excluded from recovery and
+keeper retention across connections for the launcher's lifetime. The pinned
+[`ThreadForkParams`](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
+uses a boolean `ephemeral` field that defaults to false. A successful turn that
+arrives before its thread lifetime is confirmed waits for the matching successful
+selection reply before keeper acquisition. An ephemeral request or server report
+excludes the thread even when the other reports a persistent lifetime.
+Automatic message wakes deliver and acknowledge mail to hook-registered threads
+without claiming them for retention. Keeper ownership requires an explicit durable
+resume or a confirmed persistent launcher selection.
+
+The original managed launch association stays on its first confirmed thread.
+A confirmed child can register independently without copying `MARSHAL_LAUNCH_ID`.
+`MARSHAL_AGENT_ID` remains optional, nonunique embedding metadata. Incoming Codex
+hook `agent_id` selects a thread and does not supply that embedding metadata.
 
 For the launcher-selected thread, the bridge sets `[nickname]` even before
 Codex has generated a title. Later title updates retain the nickname prefix.

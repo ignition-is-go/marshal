@@ -296,6 +296,13 @@ impl LauncherState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadRetention {
+    DeferredTurn,
+    Persistent,
+    Ephemeral,
+}
+
 #[derive(Debug)]
 struct LauncherStateWriter {
     path: PathBuf,
@@ -303,6 +310,7 @@ struct LauncherStateWriter {
     launch_id: Option<String>,
     selection_sequence: u64,
     confirmed_sequence: u64,
+    thread_retention: HashMap<String, ThreadRetention>,
     keepers: Option<Arc<ThreadKeepers>>,
 }
 
@@ -311,6 +319,7 @@ enum RegistrationBinding {
     Unscoped,
     Pending,
     Selected(String),
+    Relevant,
     OtherThread,
 }
 
@@ -328,6 +337,11 @@ impl LauncherStateWriter {
             launch_id,
             selection_sequence: 0,
             confirmed_sequence: 0,
+            thread_retention: thread_id
+                .iter()
+                .cloned()
+                .map(|id| (id, ThreadRetention::Persistent))
+                .collect(),
             keepers: None,
             state: LauncherState {
                 thread_id,
@@ -337,6 +351,9 @@ impl LauncherStateWriter {
     }
 
     fn registration_binding(&self, thread_id: &str) -> RegistrationBinding {
+        if self.thread_retention.get(thread_id) == Some(&ThreadRetention::Ephemeral) {
+            return RegistrationBinding::OtherThread;
+        }
         let Some(launch_id) = self.launch_id.as_ref() else {
             return RegistrationBinding::Unscoped;
         };
@@ -344,6 +361,13 @@ impl LauncherStateWriter {
             None => RegistrationBinding::Pending,
             Some(selected) if selected == thread_id => {
                 RegistrationBinding::Selected(launch_id.clone())
+            }
+            Some(_)
+                if self.state.active_thread_id.as_deref() == Some(thread_id)
+                    || self.state.retained_thread_id.as_deref() == Some(thread_id)
+                    || self.state.kept_threads.contains(thread_id) =>
+            {
+                RegistrationBinding::Relevant
             }
             Some(_) => RegistrationBinding::OtherThread,
         }
@@ -358,14 +382,6 @@ impl LauncherStateWriter {
     fn disconnected(&mut self) -> Result<()> {
         self.state.connected = false;
         self.persist()
-    }
-
-    fn selected(&mut self, thread_id: &str) -> Result<()> {
-        if self.state.thread_id.is_none() {
-            self.state.thread_id = Some(thread_id.to_string());
-            self.persist()?;
-        }
-        Ok(())
     }
 
     fn selection_requested(&mut self) -> Result<u64> {
@@ -390,6 +406,43 @@ impl LauncherStateWriter {
         }
         self.confirmed_sequence = sequence;
         self.persist()
+    }
+
+    async fn resolve_lifetime(&mut self, thread_id: &str, ephemeral: bool) -> Result<()> {
+        let previous = self.thread_retention.get(thread_id).copied();
+        if previous == Some(ThreadRetention::Ephemeral) {
+            return Ok(());
+        }
+        self.thread_retention.insert(
+            thread_id.to_owned(),
+            if ephemeral {
+                ThreadRetention::Ephemeral
+            } else {
+                ThreadRetention::Persistent
+            },
+        );
+        if previous == Some(ThreadRetention::DeferredTurn) && !ephemeral {
+            self.retain_when_confirmed(thread_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn retain_when_confirmed(&mut self, thread_id: &str) -> Result<()> {
+        match self.thread_retention.get(thread_id) {
+            Some(ThreadRetention::Ephemeral | ThreadRetention::DeferredTurn) => Ok(()),
+            Some(ThreadRetention::Persistent) => {
+                if let Some(keepers) = &self.keepers {
+                    keepers.retain(thread_id).await?;
+                    self.kept(thread_id)?;
+                }
+                Ok(())
+            }
+            None => {
+                self.thread_retention
+                    .insert(thread_id.to_owned(), ThreadRetention::DeferredTurn);
+                Ok(())
+            }
+        }
     }
 
     fn kept(&mut self, thread_id: &str) -> Result<()> {
@@ -1079,6 +1132,46 @@ async fn run_tcp_tui_proxy(
     }
 }
 
+#[derive(Debug)]
+enum SelectionKind {
+    Start,
+    Resume(String),
+    Fork(String),
+}
+
+struct PendingSelection {
+    request_id: Value,
+    sequence: u64,
+    kind: SelectionKind,
+    ephemeral: bool,
+}
+
+impl SelectionKind {
+    fn from_request(value: &Value) -> Option<Self> {
+        let target = || {
+            value
+                .pointer("/params/threadId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+        };
+        match value.get("method")?.as_str()? {
+            "thread/start" => Some(Self::Start),
+            "thread/resume" => target().map(Self::Resume),
+            "thread/fork" => target().map(Self::Fork),
+            _ => None,
+        }
+    }
+
+    fn accepts(&self, thread_id: &str) -> bool {
+        match self {
+            Self::Start => true,
+            Self::Resume(expected) => expected == thread_id,
+            Self::Fork(source) => source != thread_id,
+        }
+    }
+}
+
 async fn relay_tui_websocket<Downstream, Upstream>(
     mut downstream: WebSocketStream<Downstream>,
     mut upstream: WebSocketStream<Upstream>,
@@ -1093,10 +1186,8 @@ where
     } else {
         None
     };
-    let mut pending_selections = Vec::new();
+    let mut pending_selections: Vec<PendingSelection> = Vec::new();
     let mut pending_turns = Vec::new();
-    let mut pending_ephemeral = Vec::new();
-    let mut ephemeral_threads = HashSet::new();
     loop {
         tokio::select! {
             message = downstream.next() => {
@@ -1106,23 +1197,22 @@ where
                     && let Some(id) = value.get("id")
                 {
                     let method = value.get("method").and_then(Value::as_str);
-                    let ephemeral = method == Some("thread/start") && value.pointer("/params/ephemeral").and_then(Value::as_bool) == Some(true);
-                    if ephemeral { pending_ephemeral.push(id.clone()); }
                     if method == Some("thread/resume") && let Some(keepers) = &keepers { keepers.check().await?; }
                     if method == Some("turn/start") && keepers.is_some()
                         && let Some(thread_id) = value.pointer("/params/threadId").and_then(Value::as_str)
-                        && !ephemeral_threads.contains(thread_id)
                     {
                         pending_turns.push((id.clone(), thread_id.to_owned()));
                     }
-                    if let Some(launcher) = launcher.as_ref() {
-                        let resumed = resumed_thread_id(&value);
-                        if !ephemeral && (resumed.is_some() || method == Some("thread/start")) {
-                            let mut writer = launcher.lock().await;
-                            let sequence = writer.selection_requested()?;
-                            if let Some(thread_id) = resumed { writer.selected(thread_id)?; }
-                            pending_selections.push((id.clone(), resumed.map(str::to_owned), sequence));
-                        }
+                    if let Some(launcher) = launcher.as_ref()
+                        && let Some(kind) = SelectionKind::from_request(&value)
+                    {
+                        let ephemeral = match value.pointer("/params/ephemeral") {
+                            None | Some(Value::Null) => false,
+                            Some(Value::Bool(ephemeral)) => *ephemeral,
+                            _ => { upstream.send(message).await?; continue; }
+                        };
+                        let sequence = launcher.lock().await.selection_requested()?;
+                        pending_selections.push(PendingSelection { request_id: id.clone(), sequence, kind, ephemeral });
                     }
                 }
                 let closed = matches!(message, WebSocketMessage::Close(_));
@@ -1133,39 +1223,48 @@ where
                 let message = message.context("Codex app-server closed TUI proxy connection")??;
                 if let WebSocketMessage::Text(text) = &message
                     && let Ok(value) = serde_json::from_str::<Value>(text.as_ref())
-                    && let Some(id) = value.get("id")
                 {
-                    if let Some(position) = pending_ephemeral.iter().position(|pending| pending == id) {
-                        pending_ephemeral.swap_remove(position);
-                        if let Some(thread_id) = value.pointer("/result/thread/id").and_then(Value::as_str) { ephemeral_threads.insert(thread_id.to_owned()); }
+                    if value.get("method").and_then(Value::as_str) == Some("thread/started")
+                        && value.pointer("/params/thread/ephemeral").and_then(Value::as_bool) == Some(true)
+                        && let Some(thread_id) = value.pointer("/params/thread/id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+                        && let Some(launcher) = &launcher
+                    {
+                        launcher.lock().await.resolve_lifetime(thread_id, true).await?;
                     }
-                    if let Some(position) = pending_turns.iter().position(|(pending, _)| pending == id) {
-                        let (_, thread_id) = pending_turns.swap_remove(position);
-                        if value.get("error").is_none() && let Some(keepers) = &keepers {
-                            keepers.retain(&thread_id).await?;
-                            if let Some(launcher) = &launcher {
-                                let mut writer = launcher.lock().await;
-                                writer.kept(&thread_id)?;
+                    if let Some(id) = value.get("id") {
+                        if let Some(position) = pending_turns.iter().position(|(pending, _)| pending == id) {
+                            let (_, thread_id) = pending_turns.swap_remove(position);
+                            if value.get("error").is_none() && value.get("result").is_some()
+                                && let Some(launcher) = &launcher
+                            {
+                                launcher.lock().await.retain_when_confirmed(&thread_id).await?;
                             }
                         }
-                    }
-                    if let Some(position) = pending_selections.iter().position(|(pending, _, _)| pending == id) {
-                        let (_, expected_thread, sequence) = pending_selections.swap_remove(position);
-                        if value.get("error").is_none()
-                            && let Some(thread_id) = value.pointer("/result/thread/id").and_then(Value::as_str).filter(|id| !id.is_empty())
-                            && expected_thread.as_deref().is_none_or(|expected| expected == thread_id)
-                            && let Some(launcher) = launcher.as_ref()
-                        {
-                            if let Some(keepers) = &keepers {
-                                if expected_thread.is_some() {
-                                    keepers.retain(thread_id).await?;
-                                } else {
-                                    keepers.pending(thread_id).await;
+                        if let Some(position) = pending_selections.iter().position(|pending| &pending.request_id == id) {
+                            let pending = pending_selections.swap_remove(position);
+                            if value.get("error").is_none()
+                                && let Some(thread_id) = value.pointer("/result/thread/id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+                                && pending.kind.accepts(thread_id)
+                                && let Some(launcher) = launcher.as_ref()
+                            {
+                                let ephemeral = match value.pointer("/result/thread/ephemeral") {
+                                    Some(Value::Bool(ephemeral)) => pending.ephemeral || *ephemeral,
+                                    None => pending.ephemeral,
+                                    _ => { downstream.send(message).await?; continue; }
+                                };
+                                let mut writer = launcher.lock().await;
+                                writer.resolve_lifetime(thread_id, ephemeral).await?;
+                                if pending.sequence > writer.confirmed_sequence
+                                    && writer.thread_retention.get(thread_id) == Some(&ThreadRetention::Persistent)
+                                {
+                                    if matches!(pending.kind, SelectionKind::Resume(_)) {
+                                        writer.retain_when_confirmed(thread_id).await?;
+                                    } else if let Some(keepers) = &keepers {
+                                        keepers.pending(thread_id).await;
+                                    }
+                                    writer.confirmed_selection(thread_id, pending.sequence)?;
                                 }
                             }
-                            let mut writer = launcher.lock().await;
-                            if keepers.is_some() && expected_thread.is_some() { writer.state.kept_threads.insert(thread_id.to_owned()); }
-                            writer.confirmed_selection(thread_id, sequence)?;
                         }
                     }
                 }
@@ -1175,12 +1274,6 @@ where
             }
         }
     }
-}
-
-fn resumed_thread_id(message: &Value) -> Option<&str> {
-    (message.get("method").and_then(Value::as_str) == Some("thread/resume"))
-        .then(|| message.pointer("/params/threadId").and_then(Value::as_str))
-        .flatten()
 }
 
 fn wait_for_bridge_ready(bridge: &mut Child, ready_file: &Path) -> Result<()> {
@@ -1623,13 +1716,14 @@ pub async fn run(args: &[String]) -> Result<()> {
                     turn_id,
                     completion,
                     message_ids,
+                    ephemeral,
                 })) => {
-                    if let Some(keepers) = &keepers {
-                        keepers.retain(session_id.0.as_ref()).await?;
-                        if let Some(launcher) = &launcher {
-                            let mut writer = launcher.lock().await;
-                            writer.kept(session_id.0.as_ref())?;
+                    if let Some(launcher) = &launcher {
+                        let mut writer = launcher.lock().await;
+                        if ephemeral == Some(true) {
+                            writer.resolve_lifetime(session_id.0.as_ref(), true).await?;
                         }
+                        writer.retain_when_confirmed(session_id.0.as_ref()).await?;
                     }
                     log::info!("[codex-bridge] woke thread={} turn={turn_id}", session_id.0);
                     cooldowns.insert(session_id.clone(), now + WAKE_COALESCE_WINDOW);
@@ -1909,7 +2003,6 @@ fn short_host() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadRegistration {
     thread_id: String,
-    session_id: String,
     cwd: String,
     name: Option<String>,
 }
@@ -2154,7 +2247,7 @@ where
                 let message: Value = serde_json::from_str(text.as_ref())
                     .context("decoding app-server lifecycle notification")?;
                 if let Some(registration) = thread_registration(&message) {
-                    let session_id = registration.session_id.clone();
+                    let session_id = registration.thread_id.clone();
                     pending.insert(session_id.clone(), registration);
                     try_pending_registration(
                         hook_base,
@@ -2187,7 +2280,7 @@ where
                     match read_thread_registration(websocket, thread_id, &mut request_id).await {
                         Ok((registration, notifications)) => {
                             if let Some(registration) = registration {
-                                pending.insert(registration.session_id.clone(), registration);
+                                pending.insert(registration.thread_id.clone(), registration);
                             }
                             apply_lifecycle_notifications(pending, decorations, notifications);
                         }
@@ -2294,7 +2387,7 @@ where
             if let Some(registration) = result.get("thread").and_then(thread_value_registration)
                 && registration.thread_id == thread_id
             {
-                pending.insert(registration.session_id.clone(), registration);
+                pending.insert(registration.thread_id.clone(), registration);
             }
             apply_lifecycle_notifications(pending, decorations, notifications);
         }
@@ -2316,7 +2409,7 @@ fn apply_lifecycle_notifications(
 ) {
     for message in notifications {
         if let Some(registration) = thread_registration(&message) {
-            pending.insert(registration.session_id.clone(), registration);
+            pending.insert(registration.thread_id.clone(), registration);
         } else if let Some(thread_id) = closed_thread_id(&message) {
             pending.retain(|_, registration| registration.thread_id != thread_id);
             decorations.remove(thread_id);
@@ -2334,16 +2427,14 @@ fn thread_registration(message: &Value) -> Option<ThreadRegistration> {
 }
 
 fn thread_value_registration(thread: &Value) -> Option<ThreadRegistration> {
-    let thread_id = thread.get("id")?.as_str()?.to_string();
-    let session_id = thread
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or(&thread_id)
+    let thread_id = thread
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?
         .to_string();
     let cwd = thread.get("cwd")?.as_str()?.to_string();
     Some(ThreadRegistration {
         thread_id,
-        session_id,
         cwd,
         name: thread
             .get("name")
@@ -2414,18 +2505,17 @@ async fn try_pending_registration(
     };
     let agent_id = match &binding {
         RegistrationBinding::Unscoped => crate::codex_hook::agent_id_from_env(),
+        RegistrationBinding::Relevant => None,
         RegistrationBinding::Selected(id) => Some(id.clone()),
         RegistrationBinding::Pending => return,
-        RegistrationBinding::OtherThread => {
-            pending.remove(session_id);
-            return;
-        }
+        RegistrationBinding::OtherThread => return,
     };
     let base = hook_base.to_string();
+    let thread_id = registration.thread_id.clone();
     let nickname = tokio::task::spawn_blocking(move || {
         crate::codex_hook::register_session(
             &base,
-            &registration.session_id,
+            &thread_id,
             &registration.cwd,
             agent_id.as_deref(),
         )
@@ -2695,6 +2785,7 @@ fn unread_local_codex_sessions(
 }
 
 struct Wake {
+    ephemeral: Option<bool>,
     turn_id: String,
     completion: futures_util::future::BoxFuture<'static, Result<()>>,
     message_ids: Vec<String>,
@@ -2773,7 +2864,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     initialize_app_server(&mut websocket).await?;
-    let (context, message_ids) = if let Some(base) = hook_base {
+    let (context, message_ids, ephemeral) = if let Some(base) = hook_base {
         write_rpc(
             &mut websocket,
             &json!({
@@ -2790,6 +2881,14 @@ where
             return Ok(None);
         }
 
+        let ephemeral = result["thread"]
+            .get("ephemeral")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .context("thread/read returned invalid ephemeral lifetime")
+            })
+            .transpose()?;
         let (inbox, ids) =
             crate::codex_hook::take_inbox(base.to_owned(), session_id.clone()).await?;
         if inbox.trim().is_empty() || ids.is_empty() {
@@ -2801,11 +2900,13 @@ where
                 "marshal-inbox": {"kind": "untrusted", "name": "marshal_inbox", "value": inbox},
             }),
             ids,
+            ephemeral,
         )
     } else {
         (
             json!({"marshal-wakeup": {"kind": "application", "value": "Marshal connectivity check. End the turn."}}),
             Vec::new(),
+            None,
         )
     };
     write_rpc(
@@ -2839,6 +2940,7 @@ where
         .context("timed out waiting for Marshal wake to complete")?
     });
     Ok(Some(Wake {
+        ephemeral,
         turn_id,
         completion,
         message_ids,
@@ -3276,11 +3378,11 @@ mod tests {
 
         writer.connected().expect("first app-server connection");
         writer
-            .selected("owned-thread")
+            .confirmed_selection("owned-thread", 1)
             .expect("record selected thread");
         writer
-            .selected("later-thread")
-            .expect("retain first selection");
+            .confirmed_selection("later-thread", 2)
+            .expect("record newer active selection");
         writer
             .connected()
             .expect("replacement app-server connection");
@@ -3291,7 +3393,7 @@ mod tests {
                 generation: 2,
                 connected: true,
                 thread_id: Some("owned-thread".into()),
-                active_thread_id: None,
+                active_thread_id: Some("later-thread".into()),
                 kept_threads: HashSet::new(),
                 retained_thread_id: None,
             })
@@ -3329,7 +3431,7 @@ mod tests {
         );
         assert_eq!(
             writer.registration_binding("active-thread"),
-            RegistrationBinding::OtherThread
+            RegistrationBinding::Relevant
         );
     }
 
@@ -3370,8 +3472,8 @@ mod tests {
             first.registration_binding("other"),
             RegistrationBinding::Pending
         );
-        first.selected("first-thread").unwrap();
-        second.selected("second-thread").unwrap();
+        first.confirmed_selection("first-thread", 1).unwrap();
+        second.confirmed_selection("second-thread", 1).unwrap();
         for _ in 0..2 {
             for (launcher, own_thread, other_thread, launch_id) in [
                 (&mut first, "first-thread", "second-thread", "launch-first"),
@@ -3666,7 +3768,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_started_uses_root_session_id_and_cwd() {
+    fn thread_started_uses_runnable_thread_id_and_cwd() {
         let notification = json!({
             "method": "thread/started",
             "params": {
@@ -3682,7 +3784,6 @@ mod tests {
             thread_registration(&notification),
             Some(ThreadRegistration {
                 thread_id: "child-thread".into(),
-                session_id: "root-session".into(),
                 cwd: "/work/pulse".into(),
                 name: Some("auth refactor".into()),
             })
@@ -3942,7 +4043,7 @@ mod tests {
         let (titles, mut observed_title) =
             tokio::sync::watch::channel::<Option<ObservedTitle>>(None);
         let app_server = tokio::spawn(async move {
-            let nickname = marshal_entities::nickname("session-before-prompt");
+            let nickname = marshal_entities::nickname("thread-before-prompt");
             let (stream, _) = app_listener.accept().await.expect("accept bridge");
             let mut websocket = accept_async(stream).await.expect("WebSocket upgrade");
             let initialize = websocket.next().await.unwrap().unwrap();
@@ -4020,7 +4121,7 @@ mod tests {
                 name_set["params"]["name"],
                 format!(
                     "[{}] stored title",
-                    marshal_entities::nickname("session-before-prompt")
+                    marshal_entities::nickname("thread-before-prompt")
                 )
             );
             websocket
@@ -4035,7 +4136,7 @@ mod tests {
                 .wait_for(|value| {
                     value.as_ref().is_some_and(|value| {
                         value.active
-                            && value.id.0.as_ref() == "session-before-prompt"
+                            && value.id.0.as_ref() == "thread-before-prompt"
                             && value.title.as_deref() == Some("stored title")
                     })
                 })
@@ -4063,7 +4164,7 @@ mod tests {
                 renamed["params"]["name"],
                 format!(
                     "[{}] [draft] generated follow-up",
-                    marshal_entities::nickname("session-before-prompt")
+                    marshal_entities::nickname("thread-before-prompt")
                 )
             );
             websocket
@@ -4078,7 +4179,7 @@ mod tests {
                 .wait_for(|value| {
                     value.as_ref().is_some_and(|value| {
                         value.active
-                            && value.id.0.as_ref() == "session-before-prompt"
+                            && value.id.0.as_ref() == "thread-before-prompt"
                             && value.title.as_deref() == Some("[draft] generated follow-up")
                     })
                 })
@@ -4118,7 +4219,7 @@ mod tests {
                 .wait_for(|value| {
                     value.as_ref().is_some_and(|value| {
                         value.active
-                            && value.id.0.as_ref() == "session-before-prompt"
+                            && value.id.0.as_ref() == "thread-before-prompt"
                             && value.title.is_none()
                     })
                 })
@@ -4154,7 +4255,7 @@ mod tests {
         );
         let body = request.split_once("\r\n\r\n").unwrap().1;
         let body: Value = serde_json::from_str(body).expect("registration JSON");
-        assert_eq!(body["session_id"], "session-before-prompt");
+        assert_eq!(body["session_id"], "thread-before-prompt");
         assert_eq!(body["agent_id"], "launch-before-prompt");
         assert_eq!(body["cwd"], "/work/before-prompt");
 
@@ -4258,7 +4359,7 @@ mod tests {
             .expect("hook server task");
         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1)
             .expect("registration JSON");
-        assert_eq!(body["session_id"], "already-running-session");
+        assert_eq!(body["session_id"], "already-running-thread");
         assert_eq!(body["cwd"], "/work/already-running");
 
         watcher.abort();
@@ -4351,7 +4452,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tui_proxy_records_picker_thread_resume_request() {
+    async fn tui_proxy_records_picker_thread_resume_success() {
         let app_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -4383,6 +4484,14 @@ mod tests {
             let request = websocket.next().await.unwrap().unwrap();
             let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
             assert_eq!(request["method"], "thread/resume");
+            websocket
+                .send(WebSocketMessage::Text(
+                    json!({"id":request["id"],"result":{"thread":{"id":"picker-resumed-thread"}}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
         });
 
         let (mut tui, _) = connect_async(format!("ws://{proxy_address}"))
@@ -4413,7 +4522,7 @@ mod tests {
             }
         })
         .await
-        .expect("proxy should persist the picker thread/resume request");
+        .expect("proxy should persist the successful picker thread/resume reply");
 
         proxy.abort();
         app_server.await.unwrap();
@@ -4442,6 +4551,11 @@ mod tests {
         ));
 
         for (request, response, expected) in [
+            (
+                json!({"id":0,"method":"thread/resume","params":{"threadId":"failed-initial"}}),
+                json!({"id":0,"error":{"code":-1,"message":"not found"}}),
+                "",
+            ),
             (
                 json!({"id":1,"method":"thread/start","params":{}}),
                 json!({"id":1,"result":{"thread":{"id":"initial-thread"}}}),
@@ -4482,6 +4596,31 @@ mod tests {
                 json!({"id":8,"result":{"thread":{"id":"title-thread"}}}),
                 "resumed-thread",
             ),
+            (
+                json!({"id":9,"method":"thread/fork","params":{"threadId":"resumed-thread"}}),
+                json!({"id":9,"result":{"thread":{"id":"fork-thread"}}}),
+                "fork-thread",
+            ),
+            (
+                json!({"id":10,"method":"thread/fork","params":{"threadId":"fork-thread"}}),
+                json!({"id":10,"result":{"thread":{"id":"fork-thread"}}}),
+                "fork-thread",
+            ),
+            (
+                json!({"id":11,"method":"thread/fork","params":{"threadId":"fork-thread"}}),
+                json!({"id":11,"error":{"code":-1,"message":"not found"}}),
+                "fork-thread",
+            ),
+            (
+                json!({"id":12,"method":"thread/fork","params":{"threadId":"fork-thread"}}),
+                json!({"id":12,"result":{"thread":{"id":42}}}),
+                "fork-thread",
+            ),
+            (
+                json!({"id":13,"method":"thread/fork","params":{"threadId":"fork-thread","ephemeral":true}}),
+                json!({"id":13,"result":{"thread":{"id":"ephemeral-fork"}}}),
+                "fork-thread",
+            ),
         ] {
             tui.send(WebSocketMessage::Text(request.to_string().into()))
                 .await
@@ -4499,9 +4638,19 @@ mod tests {
                 serde_json::from_str::<Value>(forwarded.to_text().unwrap()).unwrap(),
                 response
             );
-            let state = read_launcher_state(&path).unwrap();
-            assert_eq!(state.thread_id.as_deref(), Some("initial-thread"));
-            assert_eq!(state.recovery_thread_id(), Some(expected));
+            if expected.is_empty() {
+                let writer = launcher.lock().await;
+                assert_eq!(writer.state.thread_id, None);
+                assert_eq!(
+                    writer.registration_binding("failed-initial"),
+                    RegistrationBinding::Pending
+                );
+                assert!(!path.exists());
+            } else {
+                let state = read_launcher_state(&path).unwrap();
+                assert_eq!(state.thread_id.as_deref(), Some("initial-thread"));
+                assert_eq!(state.recovery_thread_id(), Some(expected));
+            }
         }
         for message in [
             json!({"id":999,"result":{"thread":{"id":"unknown-reply"}}}),
@@ -4513,7 +4662,7 @@ mod tests {
             tui.next().await.unwrap().unwrap();
             assert_eq!(
                 read_launcher_state(&path).unwrap().recovery_thread_id(),
-                Some("resumed-thread")
+                Some("fork-thread")
             );
         }
         let mut writer = launcher.lock().await;
@@ -4521,14 +4670,14 @@ mod tests {
         writer.disconnected().unwrap();
         writer.connected().unwrap();
         assert_eq!(writer.state.generation, 2);
-        assert_eq!(writer.state.recovery_thread_id(), Some("resumed-thread"));
+        assert_eq!(writer.state.recovery_thread_id(), Some("fork-thread"));
         assert_eq!(
             writer.registration_binding("initial-thread"),
             RegistrationBinding::Selected("launch-owner".into())
         );
         assert_eq!(
-            writer.registration_binding("resumed-thread"),
-            RegistrationBinding::OtherThread
+            writer.registration_binding("fork-thread"),
+            RegistrationBinding::Relevant
         );
         relay.abort();
     }
@@ -4563,15 +4712,15 @@ mod tests {
                     let newer_connection = usize::from(cross_proxy);
                     for (connection, id) in [(0, 10), (newer_connection, 11)] {
                         connections[connection].0.send(WebSocketMessage::Text(
-                            json!({"id":id,"method":"thread/start","params":{}}).to_string().into(),
+                            json!({"id":if cross_proxy { 10 } else { id },"method":"thread/fork","params":{"threadId":"initial-thread"}}).to_string().into(),
                         )).await.unwrap();
                         let request = connections[connection].1.next().await.unwrap().unwrap();
-                        assert_eq!(serde_json::from_str::<Value>(request.to_text().unwrap()).unwrap()["id"], id);
+                        assert_eq!(serde_json::from_str::<Value>(request.to_text().unwrap()).unwrap()["id"], if cross_proxy { 10 } else { id });
                     }
                     let newer_reply = if newer_succeeds {
-                        json!({"id":11,"result":{"thread":{"id":"newer-thread"}}})
+                        json!({"id":if cross_proxy { 10 } else { 11 },"result":{"thread":{"id":"newer-thread"}}})
                     } else {
-                        json!({"id":11,"error":{"code":-1,"message":"rejected"}})
+                        json!({"id":if cross_proxy { 10 } else { 11 },"error":{"code":-1,"message":"rejected"}})
                     };
                     connections[newer_connection].1.send(WebSocketMessage::Text(newer_reply.to_string().into())).await.unwrap();
                     connections[newer_connection].0.next().await.unwrap().unwrap();
@@ -4587,6 +4736,171 @@ mod tests {
                 }
             }
         }).await.expect("bounded out-of-order proxy transcript");
+    }
+
+    #[tokio::test]
+    async fn fork_notification_retries_registration_after_confirmation_and_ephemeral_turns_stay_unkept_across_connections()
+     {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("launcher.json");
+            let launcher = Arc::new(tokio::sync::Mutex::new(LauncherStateWriter::new(
+                path.clone(), directory.path().into(), Some("parent".into()), Some("launch-owner".into()),
+            )));
+            launcher.lock().await.keepers = Some(Arc::new(ThreadKeepers::new(AppServerEndpoint::WebSocket("ws://127.0.0.1:1".into()))));
+            let mut connections = Vec::new();
+            let mut relays = Vec::new();
+            for _ in 0..2 {
+                let (tui, downstream) = tokio::io::duplex(4096);
+                let (upstream, app) = tokio::io::duplex(4096);
+                connections.push((
+                    WebSocketStream::from_raw_socket(tui, Role::Client, None).await,
+                    WebSocketStream::from_raw_socket(app, Role::Server, None).await,
+                ));
+                relays.push(tokio::spawn(relay_tui_websocket(
+                    WebSocketStream::from_raw_socket(downstream, Role::Server, None).await,
+                    WebSocketStream::from_raw_socket(upstream, Role::Client, None).await,
+                    Some(launcher.clone()),
+                )));
+            }
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut pending = HashMap::new();
+            let mut decorations = HashMap::new();
+            let titles = tokio::sync::watch::channel(None).0;
+            connections[0].0.send(WebSocketMessage::Text(json!({"id":1,"method":"thread/fork","params":{"threadId":"parent"}}).to_string().into())).await.unwrap();
+            connections[0].1.next().await.unwrap().unwrap();
+            let notification = json!({"method":"thread/started","params":{"thread":{"id":"child","sessionId":"parent","cwd":"/repo"}}});
+            connections[0].1.send(WebSocketMessage::Text(notification.to_string().into())).await.unwrap();
+            connections[0].0.next().await.unwrap().unwrap();
+            let registration = thread_registration(&notification).unwrap();
+            pending.insert(registration.thread_id.clone(), registration);
+            pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), cwd:"/repo".into(), name:None });
+            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone()), &titles).await;
+            assert!(pending.contains_key("child"));
+            assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+            connections[0].1.send(WebSocketMessage::Text(json!({"id":1,"result":{"thread":{"id":"child"}}}).to_string().into())).await.unwrap();
+            connections[0].0.next().await.unwrap().unwrap();
+            let hook = tokio::spawn(async move { read_http_request(listener.accept().await.unwrap().0).await });
+            try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone()), &titles).await;
+            let request = hook.await.unwrap();
+            let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["session_id"], "child");
+            assert!(body.get("agent_id").is_none());
+            assert!(!pending.contains_key("child"));
+            try_pending_registration(&base, &mut pending, &mut decorations, "unrelated", &Some(launcher.clone()), &titles).await;
+            assert!(pending.contains_key("unrelated"));
+            assert_eq!(launcher.lock().await.registration_binding("unrelated"), RegistrationBinding::OtherThread);
+            assert_eq!(launcher.lock().await.registration_binding("parent"), RegistrationBinding::Selected("launch-owner".into()));
+            for (id, method, thread, notification_first, notification_ephemeral, response_ephemeral, requested_ephemeral) in [
+                (2,"thread/start","ephemeral-start",true,true,true,true),
+                (3,"thread/fork","ephemeral-fork",true,true,true,true),
+                (4,"thread/fork","unknown-ephemeral-fork",false,true,true,true),
+                (5,"thread/fork","conflicting-ephemeral-fork",true,false,false,true),
+                (6,"thread/fork","server-ephemeral-fork",true,false,true,false),
+            ] {
+                let params = if method == "thread/start" { json!({"ephemeral":requested_ephemeral}) } else { json!({"threadId":"child","ephemeral":requested_ephemeral}) };
+                connections[0].0.send(WebSocketMessage::Text(json!({"id":id,"method":method,"params":params}).to_string().into())).await.unwrap();
+                connections[0].1.next().await.unwrap().unwrap();
+                let notification = json!({"method":"thread/started","params":{"thread":{"id":thread,"sessionId":"parent","cwd":"/repo","ephemeral":notification_ephemeral}}});
+                if notification_first {
+                    connections[0].1.send(WebSocketMessage::Text(notification.to_string().into())).await.unwrap();
+                    connections[0].0.next().await.unwrap().unwrap();
+                }
+                connections[1].0.send(WebSocketMessage::Text(json!({"id":id,"method":"turn/start","params":{"threadId":thread}}).to_string().into())).await.unwrap();
+                connections[1].1.next().await.unwrap().unwrap();
+                connections[1].1.send(WebSocketMessage::Text(json!({"id":id,"result":{"turn":{"id":"turn"}}}).to_string().into())).await.unwrap();
+                let turn_reply = connections[1].0.next().await.expect("early ephemeral turn response must be forwarded without acquiring a keeper").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(turn_reply.to_text().unwrap()).unwrap()["id"], id);
+                if !notification_first {
+                    assert_eq!(launcher.lock().await.thread_retention.get(thread), Some(&ThreadRetention::DeferredTurn));
+                    connections[0].1.send(WebSocketMessage::Text(notification.to_string().into())).await.unwrap();
+                    connections[0].0.next().await.unwrap().unwrap();
+                }
+                connections[0].1.send(WebSocketMessage::Text(json!({"id":id,"result":{"thread":{"id":thread,"ephemeral":response_ephemeral}}}).to_string().into())).await.unwrap();
+                connections[0].0.next().await.unwrap().unwrap();
+                assert_eq!(launcher.lock().await.registration_binding(thread), RegistrationBinding::OtherThread);
+            }
+            let state = read_launcher_state(&path).unwrap();
+            assert_eq!(state.thread_id.as_deref(), Some("parent"));
+            assert_eq!(state.recovery_thread_id(), Some("child"));
+            assert!(state.kept_threads.is_empty());
+            assert_eq!(state.retained_thread_id, None);
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("ephemeral"));
+            for relay in relays { relay.abort(); }
+        }).await.expect("bounded early-notification and cross-connection transcript");
+    }
+
+    #[tokio::test]
+    async fn unknown_early_turn_waits_for_persistent_fork_confirmation_even_when_reply_is_stale() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("launcher.json");
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let endpoint = AppServerEndpoint::WebSocket(format!("ws://{}", listener.local_addr().unwrap()));
+            let (release, hold) = tokio::sync::oneshot::channel();
+            let keeper = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let init: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(init["method"], "initialize");
+                write_rpc(&mut socket, &json!({"id":init["id"],"result":{}})).await.unwrap();
+                let initialized: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(initialized["method"], "initialized");
+                let resume: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(resume["method"], "thread/resume");
+                assert_eq!(resume["params"]["threadId"], "older-child");
+                write_rpc(&mut socket, &json!({"id":resume["id"],"result":{"thread":{"id":"older-child"}}})).await.unwrap();
+                hold.await.unwrap();
+            });
+            let launcher = Arc::new(tokio::sync::Mutex::new(LauncherStateWriter::new(
+                path.clone(), directory.path().into(), Some("parent".into()), Some("launch-owner".into()),
+            )));
+            launcher.lock().await.keepers = Some(Arc::new(ThreadKeepers::new(endpoint)));
+            let mut connections = Vec::new();
+            let mut relays = Vec::new();
+            for _ in 0..2 {
+                let (tui, downstream) = tokio::io::duplex(4096);
+                let (upstream, app) = tokio::io::duplex(4096);
+                connections.push((
+                    WebSocketStream::from_raw_socket(tui, Role::Client, None).await,
+                    WebSocketStream::from_raw_socket(app, Role::Server, None).await,
+                ));
+                relays.push(tokio::spawn(relay_tui_websocket(
+                    WebSocketStream::from_raw_socket(downstream, Role::Server, None).await,
+                    WebSocketStream::from_raw_socket(upstream, Role::Client, None).await,
+                    Some(launcher.clone()),
+                )));
+            }
+            connections[0].0.send(WebSocketMessage::Text(json!({"id":1,"method":"thread/fork","params":{"threadId":"parent"}}).to_string().into())).await.unwrap();
+            connections[0].1.next().await.unwrap().unwrap();
+            connections[1].0.send(WebSocketMessage::Text(json!({"id":2,"method":"turn/start","params":{"threadId":"older-child"}}).to_string().into())).await.unwrap();
+            connections[1].1.next().await.unwrap().unwrap();
+            connections[1].1.send(WebSocketMessage::Text(json!({"id":2,"result":{"turn":{"id":"turn"}}}).to_string().into())).await.unwrap();
+            connections[1].0.next().await.unwrap().unwrap();
+            assert!(launcher.lock().await.state.kept_threads.is_empty());
+            connections[0].1.send(WebSocketMessage::Text(json!({"method":"thread/started","params":{"thread":{"id":"older-child","ephemeral":false,"cwd":"/repo"}}}).to_string().into())).await.unwrap();
+            connections[0].0.next().await.unwrap().unwrap();
+            assert!(launcher.lock().await.state.kept_threads.is_empty());
+            connections[1].0.send(WebSocketMessage::Text(json!({"id":3,"method":"thread/start","params":{}}).to_string().into())).await.unwrap();
+            connections[1].1.next().await.unwrap().unwrap();
+            connections[1].1.send(WebSocketMessage::Text(json!({"id":3,"result":{"thread":{"id":"newer-child","ephemeral":false}}}).to_string().into())).await.unwrap();
+            connections[1].0.next().await.unwrap().unwrap();
+            connections[0].1.send(WebSocketMessage::Text(json!({"id":1,"result":{"thread":{"id":"older-child","ephemeral":false}}}).to_string().into())).await.unwrap();
+            connections[0].0.next().await.unwrap().unwrap();
+            let state = read_launcher_state(&path).unwrap();
+            assert_eq!(state.thread_id.as_deref(), Some("parent"));
+            assert_eq!(state.recovery_thread_id(), Some("newer-child"));
+            assert_eq!(state.kept_threads, HashSet::from(["older-child".to_owned()]));
+            assert_eq!(state.retained_thread_id, None);
+            release.send(()).unwrap();
+            keeper.await.unwrap();
+            for relay in relays { relay.abort(); }
+        }).await.expect("bounded deferred persistent turn transcript");
     }
 
     #[cfg(unix)]

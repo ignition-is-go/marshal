@@ -180,9 +180,12 @@ where
         };
         let targets = selection.targets();
         closed.retain(|id| targets.contains(id));
-        let missing = last_claims
-            .iter()
-            .any(|id| !sessions.get().iter().any(|row| &row.id == id));
+        let missing = last_claims.iter().any(|id| {
+            !sessions
+                .get()
+                .iter()
+                .any(|row| &row.id == id && row.managed_presence)
+        });
         if last_selection.as_ref() == Some(&selection) && !missing && Instant::now() < next_scan {
             continue;
         }
@@ -345,7 +348,7 @@ where
             "presence read returned another thread"
         );
         threads.push(ManagedThreadRegistration {
-            session_id: SessionId(Arc::from(registration.session_id)),
+            session_id: SessionId(Arc::from(registration.thread_id.clone())),
             thread_id: registration.thread_id,
             cwd: registration.cwd,
             title: registration.name,
@@ -412,7 +415,7 @@ mod tests {
                         if close_during_second_read && reads.len() == 2 {
                             socket.send(WebSocketMessage::Text(json!({"method":"thread/closed","params":{"threadId":reads[0]}}).to_string().into())).await.unwrap();
                         }
-                        let mut row = json!({"id":id,"sessionId":id,"cwd":"/repo"});
+                        let mut row = json!({"id":id,"sessionId":"shared-root","cwd":"/repo"});
                         if let Some(status) = &status {
                             row["status"] = json!({"type":status});
                         }
@@ -469,6 +472,31 @@ mod tests {
             vec!["selected"]
         );
         assert_eq!(reads, vec!["selected"]);
+    }
+
+    #[tokio::test]
+    async fn shared_root_presence_keeps_distinct_addresses_and_original_launch_binding() {
+        let (result, _) = inventory(
+            vec!["selected", "child", "unrelated"],
+            &["selected", "child"],
+            false,
+            Some("idle"),
+        )
+        .await;
+        let rows = result.unwrap();
+        assert_eq!(rows.len(), 2);
+        for id in ["selected", "child"] {
+            let row = rows.iter().find(|row| row.thread_id == id).unwrap();
+            assert_eq!(row.session_id.0.as_ref(), id);
+            assert_eq!(
+                row.agent_id.as_deref(),
+                if id == "selected" {
+                    Some("selected-launch")
+                } else {
+                    None
+                }
+            );
+        }
     }
 
     #[tokio::test]

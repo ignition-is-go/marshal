@@ -69,22 +69,38 @@ pub fn run(ep: &str, base_override: Option<&str>) {
     run_for(Harness::Codex, ep, base_override);
 }
 
+fn hook_identity(harness: Harness, value: &serde_json::Value) -> Option<&str> {
+    fn valid(value: &serde_json::Value) -> Option<&str> {
+        value.as_str().filter(|id| !id.trim().is_empty())
+    }
+    if matches!(harness, Harness::Codex) {
+        let top = value.get("agent_id").filter(|value| !value.is_null());
+        let legacy = value.get("subagent").filter(|value| !value.is_null());
+        let top = match top {
+            Some(value) => Some(valid(value)?),
+            None => None,
+        };
+        let legacy = match legacy {
+            Some(value) => Some(valid(value.get("agent_id")?)?),
+            None => None,
+        };
+        if let Some(id) = top.or(legacy) {
+            if top.zip(legacy).is_some_and(|(top, legacy)| top != legacy) {
+                return None;
+            }
+            return Some(id);
+        }
+    }
+    valid(value.get("session_id")?)
+}
+
 /// Shared hook body for both harnesses.
 pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let v: serde_json::Value =
         serde_json::from_str(input.trim()).unwrap_or(serde_json::Value::Null);
-    // Codex uses the root session ID for spawned descendants. Their thread
-    // ID is in subagent.agent_id, the same identity used by MCP tool calls.
-    let id = match (harness, v.get("subagent")) {
-        (Harness::Codex, Some(subagent)) if !subagent.is_null() => subagent.get("agent_id"),
-        _ => v.get("session_id"),
-    };
-    let Some(sid) = id
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-    else {
+    let Some(sid) = hook_identity(harness, &v) else {
         return;
     };
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
@@ -715,6 +731,39 @@ fn registration_body(session_id: &str, cwd: &str, agent_id: Option<&str>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_identity_accepts_official_and_legacy_children_and_rejects_conflicts() {
+        for child in [
+            serde_json::json!({"agent_id":"child"}),
+            serde_json::json!({"subagent":{"agent_id":"child"}}),
+            serde_json::json!({"agent_id":"child","subagent":{"agent_id":"child"}}),
+        ] {
+            let mut payload = child;
+            payload["session_id"] = "root".into();
+            assert_eq!(hook_identity(Harness::Codex, &payload), Some("child"));
+            assert_eq!(hook_identity(Harness::Claude, &payload), Some("root"));
+        }
+        for invalid in [
+            serde_json::json!({"agent_id":42}),
+            serde_json::json!({"agent_id":""}),
+            serde_json::json!({"agent_id":" "}),
+            serde_json::json!({"subagent":{}}),
+            serde_json::json!({"subagent":{"agent_id":null}}),
+            serde_json::json!({"agent_id":"child","subagent":{"agent_id":"other"}}),
+            serde_json::json!({"agent_id":42,"subagent":{"agent_id":"child"}}),
+        ] {
+            let mut payload = invalid;
+            payload["session_id"] = "root".into();
+            assert_eq!(hook_identity(Harness::Codex, &payload), None, "{payload}");
+        }
+        for payload in [
+            serde_json::json!({"session_id":"root"}),
+            serde_json::json!({"session_id":"root","agent_id":null,"subagent":null}),
+        ] {
+            assert_eq!(hook_identity(Harness::Codex, &payload), Some("root"));
+        }
+    }
 
     #[test]
     fn takeover_budget_outlasts_the_full_old_poll_and_error_backoff() {
