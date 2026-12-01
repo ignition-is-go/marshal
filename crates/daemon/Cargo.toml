@@ -1,6 +1,6 @@
 [package]
 name = "marshal-daemon"
-version = "0.62.6"
+version = "0.62.7"
 publish = false
 edition.workspace = true
 license.workspace = true
