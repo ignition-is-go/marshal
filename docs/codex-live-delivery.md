@@ -143,9 +143,9 @@ A confirmed child can register independently without copying `MARSHAL_LAUNCH_ID`
 `MARSHAL_AGENT_ID` remains optional, nonunique embedding metadata. Incoming Codex
 hook `agent_id` selects a thread and does not supply that embedding metadata.
 
-For the launcher-selected thread, the bridge sets `[nickname]` even before
-Codex has generated a title. Later title updates retain the nickname prefix.
-Naming does not depend on a `SessionStart` hook firing before the first prompt.
+For the launcher-selected thread, the bridge waits for Codex to provide a
+nonempty title, then adds the `[nickname]` prefix. Later title updates retain
+the prefix. Unnamed or explicitly cleared native names remain unchanged.
 The bridge reads the selected Codex thread's title and mirrors it in the Marshal
 roster. It omits the nickname prefix from the roster title because the roster
 already shows the nickname. The hook-only setup registers sessions by thread ID
