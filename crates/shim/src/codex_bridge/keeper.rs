@@ -175,6 +175,10 @@ mod tests {
         json!({"code":-32601,"message":"list_turns is not supported yet"})
     }
 
+    fn empty_rollout_error(path: &str) -> Value {
+        json!({"code":-32603,"message":format!("failed to read thread: thread-store internal error: failed to read session metadata {path}: rollout at {path} is empty")})
+    }
+
     async fn request(websocket: &mut Peer) -> Value {
         serde_json::from_str(websocket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
     }
@@ -310,6 +314,65 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn only_exact_thread_bound_empty_rollout_errors_are_retryable() {
+        let path = format!("/tmp/fixture home/rollout-2026-12-01T00-00-00-{THREAD_ID}.jsonl");
+        for path in [
+            path.clone(),
+            format!(r"C:\fixture home\sessions\rollout-2026-12-01T00-00-00-{THREAD_ID}.jsonl"),
+            format!(
+                "/tmp/ünicode: rollout at nested/rollout-2026-12-01T00-00-00-{THREAD_ID}.jsonl"
+            ),
+        ] {
+            let error = anyhow::Error::new(AppServerRpcError {
+                error: empty_rollout_error(&path),
+            });
+            assert!(retryable_subscription_error(&error, THREAD_ID), "{error:#}");
+        }
+        let native = empty_rollout_error(&path);
+        let message = native["message"].as_str().unwrap();
+        let other = "11111111-1111-4111-8111-111111111111";
+        let mut negative = vec![
+            empty_rollout_error(&path.replace(THREAD_ID, other)),
+            empty_rollout_error(&path.replace("rollout-", "history-")),
+            empty_rollout_error(&format!("{path}.extra")),
+            empty_rollout_error(&format!("/tmp/rollout--{THREAD_ID}.jsonl")),
+            json!({"code":-32603,"message":message.replacen(&path, "/tmp/different.jsonl", 1)}),
+            json!({"code":-32603,"message":format!("{message} suffix")}),
+            json!({"code":-32603,"message":format!("prefix {message}")}),
+            json!({"code":-32603,"message":"failed to read thread: thread-store internal error"}),
+            json!({"code":-32603,"message":"failed to read thread: thread-store internal error: failed to read session metadata é: rollout at x is empty"}),
+            json!({"code":-32603,"message":"failed to read thread: thread-store internal error: failed to read session metadata é: rollout at  is empty"}),
+            json!({"code":-32603,"message":message.replace(": rollout at ", ": rollout ")}),
+            json!({"code":-32603,"message":null}),
+            json!({"code":-32603,"message":42}),
+            json!({"code":-32603}),
+            Value::Null,
+        ];
+        for code in [
+            json!(-32600),
+            json!(-32601),
+            json!(-32603.0),
+            json!("-32603"),
+            Value::Null,
+        ] {
+            let mut value = native.clone();
+            value["code"] = code;
+            negative.push(value);
+        }
+        for value in negative {
+            let error = anyhow::Error::new(AppServerRpcError { error: value });
+            assert!(
+                !retryable_subscription_error(&error, THREAD_ID),
+                "{error:#}"
+            );
+        }
+        let error = anyhow::Error::new(AppServerRpcError {
+            error: empty_rollout_error(&path.replace(THREAD_ID, "not-a-thread")),
+        });
+        assert!(!retryable_subscription_error(&error, "not-a-thread"));
+    }
+
     #[tokio::test]
     async fn keeper_retains_paginated_thread_after_tui_leaves_without_hydrating_history() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -333,6 +396,13 @@ mod tests {
                     .await.unwrap();
                 return;
             }
+            let empty = empty_rollout_error(&format!(
+                "/tmp/fixture home/rollout-2026-12-01T00-00-00-{THREAD_ID}.jsonl"
+            ));
+            write_rpc(&mut keeper, &json!({"id":subscription["id"],"error":empty}))
+                .await
+                .unwrap();
+            assert_eq!(request(&mut keeper).await, subscription);
             write_rpc(&mut keeper, &json!({"id":subscription["id"],"result":{"thread":{"id":THREAD_ID,"historyMode":"paginated","turns":[]}}}))
                 .await.unwrap();
             assert!(matches!(
@@ -445,6 +515,9 @@ mod tests {
     #[tokio::test]
     async fn permanent_malformed_wrong_thread_and_transport_failures_are_not_retried() {
         for reply in [
+            Some(
+                json!({"id":2,"error":empty_rollout_error("/tmp/fixture/rollout-2026-12-01T00-00-00-11111111-1111-4111-8111-111111111111.jsonl")}),
+            ),
             Some(json!({"id":2,"error":{"code":-32600,"message":"permission denied"}})),
             Some(json!({"id":2,"error":{"code":-32603,"message":lineage_error()["message"]}})),
             Some(json!({"id":2,"error":{"code":"-32600","message":lineage_error()["message"]}})),
@@ -499,6 +572,14 @@ mod tests {
     #[tokio::test]
     async fn persistent_unsupported_history_never_becomes_kept_and_times_out() {
         assert_retry_deadline(unsupported_error()).await;
+    }
+
+    #[tokio::test]
+    async fn persistent_empty_rollout_never_becomes_kept_and_shares_the_total_deadline() {
+        assert_retry_deadline(empty_rollout_error(&format!(
+            "/tmp/fixture/rollout-2026-12-01T00-00-00-{THREAD_ID}.jsonl"
+        )))
+        .await;
     }
 
     async fn assert_retry_deadline(rejection: Value) {
