@@ -27,6 +27,36 @@ fn retryable_subscription_error(error: &anyhow::Error, thread_id: &str) -> bool 
                     )
         }
         Some(-32601) => message == "list_turns is not supported yet",
+        Some(-32603) => {
+            const SEPARATOR: &str = ": rollout at ";
+            let Some(paths) = message
+                .strip_prefix("failed to read thread: thread-store internal error: failed to read session metadata ")
+                .and_then(|message| message.strip_suffix(" is empty"))
+            else {
+                return false;
+            };
+            let Some(path_len) = paths
+                .len()
+                .checked_sub(SEPARATOR.len())
+                .filter(|len| len % 2 == 0)
+                .map(|len| len / 2)
+            else {
+                return false;
+            };
+            let Some(path) = paths.get(..path_len) else {
+                return false;
+            };
+            uuid::Uuid::parse_str(thread_id).is_ok()
+                && paths
+                    .get(path_len..)
+                    .and_then(|echo| echo.strip_prefix(SEPARATOR))
+                    == Some(path)
+                && path.rsplit(['/', '\\']).next().is_some_and(|name| {
+                    name.strip_prefix("rollout-")
+                        .and_then(|name| name.strip_suffix(&format!("-{thread_id}.jsonl")))
+                        .is_some_and(|timestamp| !timestamp.is_empty())
+                })
+        }
         _ => false,
     }
 }
