@@ -311,6 +311,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeper_retains_paginated_thread_after_tui_leaves_without_hydrating_history() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (retained, retained_after_tui) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut tui = accept_keeper(&listener).await;
+            let selection = request(&mut tui).await;
+            write_rpc(
+                &mut tui,
+                &json!({"id":selection["id"],"result":{"thread":{"id":THREAD_ID}}}),
+            )
+            .await
+            .unwrap();
+            let mut keeper = accept_keeper(&listener).await;
+            let subscription = request(&mut keeper).await;
+            assert_eq!(subscription["params"]["threadId"], THREAD_ID);
+            if subscription["params"]["excludeTurns"] != true {
+                write_rpc(&mut keeper, &json!({"id":subscription["id"],"error":{"code":-32603,"message":"fixture refuses full-history hydration for a paginated subscription"}}))
+                    .await.unwrap();
+                return;
+            }
+            write_rpc(&mut keeper, &json!({"id":subscription["id"],"result":{"thread":{"id":THREAD_ID,"historyMode":"paginated","turns":[]}}}))
+                .await.unwrap();
+            assert!(matches!(
+                tui.next().await.unwrap().unwrap(),
+                WebSocketMessage::Close(_)
+            ));
+            keeper
+                .send(WebSocketMessage::Ping(
+                    b"retained after TUI departure".to_vec().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                keeper.next().await.unwrap().unwrap(),
+                WebSocketMessage::Pong(b"retained after TUI departure".to_vec().into())
+            );
+            retained.send(()).unwrap();
+            finished.await.unwrap();
+        });
+        let (mut tui, _) = tokio_tungstenite::connect_async(&endpoint).await.unwrap();
+        initialize_app_server(&mut tui).await.unwrap();
+        write_rpc(&mut tui, &json!({"id":2,"method":"thread/resume","params":{"threadId":THREAD_ID,"excludeTurns":true}}))
+            .await.unwrap();
+        read_response(&mut tui, 2).await.unwrap();
+        let keepers = ThreadKeepers::new(AppServerEndpoint::WebSocket(endpoint));
+        keepers
+            .retain(THREAD_ID)
+            .await
+            .expect("paginated keeper must retain without hydrating history");
+        tui.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), retained_after_tui)
+            .await
+            .unwrap()
+            .unwrap();
+        keepers.check().await.unwrap();
+        finish.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn keeper_waits_for_resumable_thread_and_rejects_closed_subscription() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
