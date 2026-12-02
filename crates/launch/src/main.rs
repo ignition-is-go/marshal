@@ -8,7 +8,10 @@ use anyhow::{Context, Result, bail, ensure};
 use marshal_launch::{address, api, new_agent_id, tmux};
 
 const USAGE: &str =
-    "usage: marshal-launch <backend> <claude|codex> [--cwd <dir>] [--name <label>] \
+    "Client for the shared Marshal server's worker launch API.
+--daemon selects the Marshal server URL. SSH backend --host selects the worker host.
+
+usage: marshal-launch <backend> <claude|codex> [--cwd <dir>] [--name <label>] \
 [--task <text>] [--daemon <url>] [--timeout <secs>] [--no-check] [--id <launch-id>] [-- <backend options>]
        marshal-launch list [--daemon <url>]
        marshal-launch get|stop <launch-id> [--daemon <url>]
@@ -144,6 +147,10 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
         Some("list") => {
             let daemon = match &args[1..] {
                 [] => None,

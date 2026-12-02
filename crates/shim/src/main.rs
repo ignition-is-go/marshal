@@ -191,7 +191,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?
-        .block_on(serve())
+        .block_on(serve_session_mcp())
 }
 
 /// The `--help` text: the subcommands dispatched in `main`, and how the
@@ -199,7 +199,8 @@ fn main() -> Result<()> {
 fn usage() -> String {
     format!(
         "marshal-shim {version}
-Connects an agent session to the Marshal daemon.
+Host-side integration for agent sessions. Connects the local harness to
+the shared Marshal server.
 
 Usage: marshal-shim [COMMAND]
 
@@ -213,7 +214,7 @@ Commands:
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
   codex-setup   Wire Marshal into a Codex install (codex-setup --help for options)
-  codex-run     Start Codex with Marshal live delivery
+  codex-run     Start local Codex with Marshal live delivery
   codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
   codex-presence-observer  Observe one existing Linux runtime without waking it
 
@@ -222,7 +223,7 @@ Options:
   -h, --help     Print this help and exit
   -V, --version  Print the version and exit
 
-Daemon address, first match wins: the marshal/{ADDRESS_FILE} file in the
+Marshal server address, first match wins: the marshal/{ADDRESS_FILE} file in the
 per-user config directory, then {ADDRESS_ENV}, then {ADDRESS_ENV_LEGACY},
 then {DEFAULT_DAEMON_ADDRESS}.
 ",
@@ -230,7 +231,7 @@ then {DEFAULT_DAEMON_ADDRESS}.
     )
 }
 
-async fn serve() -> Result<()> {
+async fn serve_session_mcp() -> Result<()> {
     // Capture the spawner's pid FIRST — before any other startup work — so
     // the parent-death watchdog below baselines against the real spawner.
     // Captured later, a spawner that died during our own startup would have

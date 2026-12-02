@@ -264,8 +264,8 @@ async fn stop_signal() -> &'static str {
 fn usage() -> String {
     format!(
         "marshal-daemon {version}
-Marshal coordination daemon: serves the session roster, rooms and messages
-to marshal-shim, marshal-tui and the agent plugins.
+Runs the shared Marshal server. Hosts the session roster, rooms, messaging,
+and the worker launch API. Agent hosts connect through marshal-shim.
 
 Usage: marshal-daemon [OPTIONS]
 
@@ -275,7 +275,7 @@ Options:
 
 Environment:
   MARSHAL_BIND       WebSocket and MCP listen address (default {DEFAULT_BIND})
-  MARSHAL_HOOK_BIND  HTTP hook listen address (default {DEFAULT_HOOK_BIND})
+  MARSHAL_HOOK_BIND  HTTP hook and launch API listen address (default {DEFAULT_HOOK_BIND})
   MARSHAL_VIEW_BIND  Optional loopback address for read-only Myko WebSocket
   MARSHAL_MCP_AUTH_BIND  Optional loopback address for authenticated MCP
   MARSHAL_MCP_AUTH_ISSUER  Trusted Auth0 issuer
