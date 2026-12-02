@@ -48,6 +48,7 @@ const AUTO_INBOX_MIN_BODY_CHARS: usize = 256;
 /// preview, which would leave the rest acked but unseen. This leaves room
 /// for the block's own framing and SessionStart's identity line.
 const AUTO_INBOX_OUTPUT_BUDGET_UTF16: usize = 9_000;
+const RECEIPT_METADATA_BUDGET_BYTES: usize = 16 * 1024;
 
 /// The most of a peer handle (a nickname, an operator address) the inbox
 /// renders. Assigned nicknames are two short words; an email fits too.
@@ -65,13 +66,29 @@ const PEER_HANDLE_MAX_UTF16: usize = 128;
 /// a failed write leaves them unread to re-surface next turn.
 pub struct HookOutcome {
     pub body: String,
+    pub receipts: Vec<marshal_entities::MessageReceipt>,
     pub deferred_ack: Option<(SessionId, Vec<MessageId>)>,
 }
 
 impl HookOutcome {
+    pub fn response(&self, query: &str) -> (String, &'static str) {
+        if query.split('&').any(|part| part == "format=json-v1")
+            && serde_json::json!(self.receipts).to_string().len() <= RECEIPT_METADATA_BUDGET_BYTES
+        {
+            (
+                serde_json::json!({"version": 1, "context": self.body, "messages": self.receipts})
+                    .to_string(),
+                "application/json",
+            )
+        } else {
+            (self.body.clone(), "text/plain; charset=utf-8")
+        }
+    }
+
     fn text(body: String) -> Self {
         Self {
             body,
+            receipts: Vec::new(),
             deferred_ack: None,
         }
     }
@@ -256,10 +273,11 @@ fn handle_session_start(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
     };
 
     let mut out = session_identity(query, &cmd_ctx, &sid);
-    let (inbox, ids) = surface_unread(&cmd_ctx, &sid);
+    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid);
     out.push_str(&inbox);
     HookOutcome {
         body: out,
+        receipts,
         deferred_ack: (!ids.is_empty()).then(|| (SessionId(Arc::from(sid)), ids)),
     }
 }
@@ -393,7 +411,7 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         return HookOutcome::text(String::new());
     };
 
-    let (inbox, ids) = surface_unread(&cmd_ctx, &sid);
+    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid);
     let mut context = if parse_query(query).get("harness").map(String::as_str) == Some("codex") {
         session_identity(query, &cmd_ctx, &sid)
     } else {
@@ -402,6 +420,7 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
     context.push_str(&inbox);
     HookOutcome {
         body: context,
+        receipts,
         deferred_ack: (!ids.is_empty()).then(|| (SessionId(Arc::from(sid)), ids)),
     }
 }
@@ -492,9 +511,10 @@ pub fn end_wait(cmd_ctx: &CommandContext, sid: &str) {
 /// unread; otherwise the same `<marshal_inbox>` block the prompt hook would
 /// surface, with its ack deferred until the response is written.
 pub fn poll_wait(cmd_ctx: &CommandContext, sid: &str) -> Option<HookOutcome> {
-    let (inbox, ids) = surface_unread(cmd_ctx, sid);
+    let (inbox, ids, receipts) = surface_unread(cmd_ctx, sid);
     (!ids.is_empty()).then(|| HookOutcome {
         body: inbox,
+        receipts,
         deferred_ack: Some((SessionId(Arc::from(sid)), ids)),
     })
 }
@@ -553,7 +573,14 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
 /// Fetch unread messages addressed to `sid`, format them framed as
 /// untrusted context, ack them, and return the text. Empty string when
 /// there's nothing — curl then prints nothing and no context is added.
-fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId>) {
+fn surface_unread(
+    cmd_ctx: &CommandContext,
+    sid: &str,
+) -> (
+    String,
+    Vec<MessageId>,
+    Vec<marshal_entities::MessageReceipt>,
+) {
     let sid_typed = SessionId(Arc::from(sid));
     // DIRECT-ONLY auto-inject. The per-turn inbox surfaces messages addressed
     // to me *directly* (`to_session`), NOT room broadcasts — a broadcast is
@@ -567,7 +594,7 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     // locking after let a pull read a row as unread, then find its lease
     // released by an ack that landed in between, and offer it a second time.
     let Ok(mut leases) = LEASES.lock() else {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), Vec::new());
     };
     let read = ReadMessages {
         room: None,
@@ -582,7 +609,7 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     };
     let result = match read.execute(cmd_ctx.clone()) {
         Ok(r) => r,
-        Err(_) => return (String::new(), Vec::new()),
+        Err(_) => return (String::new(), Vec::new(), Vec::new()),
     };
     #[cfg(test)]
     AFTER_UNREAD_SNAPSHOT.with(|slot| {
@@ -591,7 +618,7 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         }
     });
     if result.messages.is_empty() {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), Vec::new());
     }
 
     // Automatic injection is deliberately bounded. The durable Message keeps
@@ -696,7 +723,7 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         );
     }
     if selected_ids.is_empty() {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), Vec::new());
     }
     let shown = shown_human.len() + shown_agent.len();
 
@@ -735,7 +762,26 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         .chain(&shown_agent)
         .map(|(m, _)| m.message_id.clone())
         .collect();
-    (out, ids)
+    let receipts = shown_human
+        .iter()
+        .chain(&shown_agent)
+        .map(|(message, _)| marshal_entities::MessageReceipt {
+            message_id: message.message_id.0.to_string(),
+            from: marshal_entities::MessageParticipant {
+                session_id: message.from_session_id.0.to_string(),
+                nickname: nickname_for(cmd_ctx, message.from_session_id.0.as_ref()).unwrap_or_else(
+                    |_| marshal_entities::nickname(message.from_session_id.0.as_ref()),
+                ),
+            },
+            to: marshal_entities::MessageParticipant {
+                session_id: sid.to_string(),
+                nickname: nickname_for(cmd_ctx, sid)
+                    .unwrap_or_else(|_| marshal_entities::nickname(sid)),
+            },
+            sent_at: message.sent_at,
+        })
+        .collect();
+    (out, ids, receipts)
 }
 
 /// Peer-supplied text (a body preview, a handle) as it may appear inside the
@@ -930,6 +976,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn negotiated_receipts_follow_selected_mail_without_reoffering_a_lease() {
+        use marshal_entities::SendMessage;
+        use myko_server::MykoServer;
+
+        marshal_entities::link();
+        let server = MykoServer::builder().build();
+        let ctx = Arc::new(server.ctx());
+        let cmd = internal_cmd_ctx(&ctx);
+        for id in ["receipt-sender-full", "receipt-recipient-full"] {
+            let session: Session = serde_json::from_value(
+                serde_json::json!({"id":id,"pid":0,"cwd":"/repo","connectedAt":1}),
+            )
+            .unwrap();
+            cmd.emit_set(&session).unwrap();
+        }
+        let query = "host=fixture&operator=fixture&harness=codex&ack=client&format=json-v1";
+        let body = br#"{"session_id":"receipt-recipient-full","cwd":"/repo"}"#;
+        let empty = handle_prompt_submit(query, body, &ctx);
+        assert!(empty.receipts.is_empty());
+        let sent = SendMessage {
+            to_session_id: SessionId(Arc::from("receipt-recipient-full")),
+            body: "private message body".into(),
+            response_required: false,
+            as_session: Some(SessionId(Arc::from("receipt-sender-full"))),
+        }
+        .execute(cmd)
+        .unwrap();
+        let outcome = handle_prompt_submit(query, body, &ctx);
+        assert_eq!(outcome.receipts.len(), 1);
+        assert_eq!(outcome.receipts[0].message_id, sent.message_id.0.as_ref());
+        assert_eq!(outcome.receipts[0].from.session_id, "receipt-sender-full");
+        assert_eq!(outcome.receipts[0].to.session_id, "receipt-recipient-full");
+        assert_eq!(
+            outcome.deferred_ack.as_ref().unwrap().1,
+            vec![sent.message_id]
+        );
+        let (json, content_type) = outcome.response(query);
+        assert_eq!(content_type, "application/json");
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["context"], outcome.body);
+        assert_eq!(
+            parsed["messages"][0]["from"]["sessionId"],
+            "receipt-sender-full"
+        );
+        assert_eq!(outcome.response("").0, outcome.body);
+        assert!(handle_prompt_submit(query, body, &ctx).receipts.is_empty());
+        let (session, ids) = outcome.deferred_ack.unwrap();
+        ack_surfaced(&ctx, &session, ids);
+        assert!(handle_prompt_submit(query, body, &ctx).receipts.is_empty());
+    }
+
+    #[test]
+    fn oversized_receipt_metadata_preserves_the_existing_context_delivery() {
+        let receipt = marshal_entities::MessageReceipt {
+            message_id: "message".into(),
+            from: marshal_entities::MessageParticipant {
+                session_id: "x".repeat(RECEIPT_METADATA_BUDGET_BYTES),
+                nickname: "cedar-fox".into(),
+            },
+            to: marshal_entities::MessageParticipant {
+                session_id: "recipient".into(),
+                nickname: "calm-tern".into(),
+            },
+            sent_at: 1,
+        };
+        let outcome = HookOutcome {
+            body: "private context".into(),
+            receipts: vec![receipt],
+            deferred_ack: None,
+        };
+        assert_eq!(
+            outcome.response("format=json-v1"),
+            ("private context".into(), "text/plain; charset=utf-8")
+        );
+    }
+
+    #[test]
     fn ack_after_unread_snapshot_does_not_offer_the_message_again() {
         use marshal_entities::{GetAllMessageReads, SendMessage};
         use myko_server::MykoServer;
@@ -958,7 +1081,7 @@ mod tests {
         }
         .execute(cmd_ctx.clone())
         .expect("send test message");
-        let (_, first) = surface_unread(&cmd_ctx, recipient.0.as_ref());
+        let (_, first, _) = surface_unread(&cmd_ctx, recipient.0.as_ref());
         assert_eq!(first, vec![message.message_id.clone()]);
 
         let ack_ctx = Arc::clone(&ctx);
@@ -998,7 +1121,7 @@ mod tests {
             })));
         });
 
-        let (body, duplicate) = surface_unread(&cmd_ctx, recipient.0.as_ref());
+        let (body, duplicate, _) = surface_unread(&cmd_ctx, recipient.0.as_ref());
         if let Ok(worker) = worker_rx.recv() {
             worker.join().expect("finish acknowledgment");
         }

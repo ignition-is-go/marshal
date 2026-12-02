@@ -1,22 +1,21 @@
 import { describe, expect, test } from "bun:test";
 
+import { InboxPuller } from "../src/inbox-pull.ts";
 import type { NotifyChannelMeta } from "../src/entities.ts";
 import { deliverLivePush, type LivePushTarget } from "../src/live-push.ts";
 
-// A session inbox: drainInbox reads every unread message, acks it and returns
-// the rendered block, like MarshalDaemon.drainInbox.
 function fakeSession(unread: string[]) {
   const injected: string[] = [];
   const acked: string[] = [];
+  const puller = new InboxPuller({
+    read: async () => unread.map((body, index) => ({ messageId: `m${index}`, body, fromSessionId: "sender-id", sentAt: 0n })),
+    render: messages => messages.map(message => message.body).join("\n"),
+    ack: async (_session, ids) => { acked.push(...ids); unread.length = 0; },
+  });
   const target: LivePushTarget = {
     inject: async (content) => { injected.push(content); },
     ack: async (messageId) => { acked.push(messageId); },
-    drainInbox: async () => {
-      if (unread.length === 0) return null;
-      const block = unread.join("\n");
-      unread.length = 0;
-      return block;
-    },
+    pullInbox: () => puller.pull("recipient-id"),
   };
   return { target, injected, unread, acked };
 }
@@ -80,4 +79,29 @@ describe("deliverLivePush", () => {
     await deliverLivePush({}, "alice", session.target);
     expect(session.injected).toEqual([]);
   });
+});
+
+test("failed live body injection never acknowledges the push", async () => {
+  const session = fakeSession([]);
+  session.target.inject = () => { throw new Error("injection failed"); };
+  await expect(deliverLivePush({body: "body", message_id: "m1"}, "sender", session.target)).rejects.toThrow("injection failed");
+  expect(session.acked).toEqual([]);
+});
+
+test("fallback leases typed messages until injection succeeds, releasing on failure", async () => {
+  const session = fakeSession(["body"]);
+  session.target.inject = () => { throw new Error("injection failed"); };
+  await expect(deliverLivePush({}, "sender", session.target)).rejects.toThrow("injection failed");
+  expect(session.acked).toEqual([]);
+  expect(session.unread).toEqual(["body"]);
+  session.target.inject = (text, metadata, messages) => {
+    expect(session.acked).toEqual([]);
+    expect(metadata).toBeUndefined();
+    expect(messages?.[0]?.fromSessionId).toBe("sender-id");
+    session.injected.push(text);
+  };
+  await deliverLivePush({}, "sender", session.target);
+  expect(session.injected).toEqual(["body"]);
+  expect(session.acked).toEqual(["m0"]);
+  expect(session.unread).toEqual([]);
 });

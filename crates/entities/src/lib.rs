@@ -23,6 +23,7 @@ mod message;
 mod message_read;
 mod nickname;
 mod notify;
+mod presentation;
 mod read_messages;
 mod room;
 mod room_member;
@@ -40,6 +41,7 @@ pub use message::*;
 pub use message_read::*;
 pub use nickname::*;
 pub use notify::*;
+pub use presentation::*;
 pub use read_messages::*;
 pub use room::*;
 pub use room_member::*;
@@ -77,6 +79,8 @@ myko::register_typegen_type!(
     AckMessagesResult,
     ReadMessagesResult,
     MessageView,
+    MessageParticipant,
+    MessageReceipt,
     RoomKind,
     AutoSource,
     LivePushStatus,

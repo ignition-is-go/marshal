@@ -7,7 +7,8 @@
 // the next pull hands the same messages out again.
 
 /** Unread messages read but not yet acked. */
-export interface InboxPull {
+export interface InboxPull<M extends { messageId: string } = { messageId: string }> {
+  readonly messages: readonly M[];
   /** The rendered messages, ready to inject. */
   readonly text: string;
   /** Ack the messages. Call once `text` has been shown. */
@@ -35,7 +36,7 @@ export class InboxPuller<M extends { messageId: string }> {
     this.source = source;
   }
 
-  pull(sessionId: string): Promise<InboxPull | null> {
+  pull(sessionId: string): Promise<InboxPull<M> | null> {
     const previous = this.pulling.get(sessionId) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(() => this.pullNow(sessionId));
     this.pulling.set(sessionId, next);
@@ -45,7 +46,7 @@ export class InboxPuller<M extends { messageId: string }> {
     return next;
   }
 
-  private async pullNow(sessionId: string): Promise<InboxPull | null> {
+  private async pullNow(sessionId: string): Promise<InboxPull<M> | null> {
     const held = this.held.get(sessionId) ?? new Set<string>();
     const messages = (await this.source.read(sessionId))?.filter((m) => !held.has(m.messageId));
     if (!messages?.length) return null;
@@ -57,6 +58,7 @@ export class InboxPuller<M extends { messageId: string }> {
     const settle = () => { for (const id of ids) held.delete(id); };
     return {
       text,
+      messages,
       commit: async () => {
         try {
           await this.source.ack(sessionId, ids);
@@ -74,7 +76,7 @@ export class InboxPuller<M extends { messageId: string }> {
  * A pull that lands after that is released, not acked: its messages were not
  * shown, so they stay unread for the next turn.
  */
-export async function pullForTurn(pull: () => Promise<InboxPull | null>, timeoutMs: number): Promise<InboxPull | null> {
+export async function pullForTurn<M extends { messageId: string }>(pull: () => Promise<InboxPull<M> | null>, timeoutMs: number): Promise<InboxPull<M> | null> {
   const pending = pull().catch(() => null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), timeoutMs); });
