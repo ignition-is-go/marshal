@@ -70,6 +70,7 @@ async fn main() -> Result<()> {
     let bind_addr = resolve_bind("MARSHAL_BIND", DEFAULT_BIND)?;
     let hook_bind = resolve_bind("MARSHAL_HOOK_BIND", DEFAULT_HOOK_BIND)?;
     let view_bind = optional_loopback_bind("MARSHAL_VIEW_BIND")?;
+    let launch_service = launch_service_enabled()?;
     let authenticated_mcp = optional_loopback_bind("MARSHAL_MCP_AUTH_BIND")?
         .map(|address| {
             let required = |key| {
@@ -170,6 +171,12 @@ async fn main() -> Result<()> {
     // A listener that can't bind or stops is logged, and the daemon keeps
     // running, as it always has: the hooks fail quietly within their timeout
     // when nothing answers.
+    // `MARSHAL_LAUNCH_SERVICE=off` leaves the hook listener with hooks only: a
+    // daemon whose hook port is reachable from other hosts can then not be asked
+    // to start agents on this one.
+    if !launch_service {
+        log::info!("[launch] launch service off (MARSHAL_LAUNCH_SERVICE=off)");
+    }
     let launches = std::env::var_os("MARSHAL_LAUNCH_STATE")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -181,6 +188,7 @@ async fn main() -> Result<()> {
                 .ok()
                 .map(|p| p.with_file_name("launches"))
         })
+        .filter(|_| launch_service)
         .map(|state| {
             let local = if bind_addr.ip().is_unspecified() {
                 let ip = if bind_addr.is_ipv4() {
@@ -276,6 +284,8 @@ Options:
 Environment:
   MARSHAL_BIND       WebSocket and MCP listen address (default {DEFAULT_BIND})
   MARSHAL_HOOK_BIND  HTTP hook listen address (default {DEFAULT_HOOK_BIND})
+  MARSHAL_LAUNCH_SERVICE  on (default) or off: serve the launch API
+                     (/launch/v1/*) on the hook listener
   MARSHAL_VIEW_BIND  Optional loopback address for read-only Myko WebSocket
   MARSHAL_MCP_AUTH_BIND  Optional loopback address for authenticated MCP
   MARSHAL_MCP_AUTH_ISSUER  Trusted Auth0 issuer
@@ -302,6 +312,19 @@ fn optional_loopback_bind(key: &str) -> Result<Option<SocketAddr>> {
         "{key} must be a loopback address"
     );
     Ok(Some(address))
+}
+
+/// `MARSHAL_LAUNCH_SERVICE`: unset or `on` serves `/launch/v1/*` on the hook
+/// listener, `off` does not. Anything else is refused, so a typo can't leave
+/// the service on while the operator believes it is off.
+fn launch_service_enabled() -> Result<bool> {
+    match std::env::var("MARSHAL_LAUNCH_SERVICE") {
+        Err(std::env::VarError::NotPresent) => Ok(true),
+        Ok(value) if value == "on" => Ok(true),
+        Ok(value) if value == "off" => Ok(false),
+        Ok(value) => anyhow::bail!("invalid MARSHAL_LAUNCH_SERVICE {value:?}: expected on or off"),
+        Err(error) => Err(error).context("reading MARSHAL_LAUNCH_SERVICE"),
+    }
 }
 
 fn resolve_bind(env_var: &str, default: &str) -> Result<SocketAddr> {
