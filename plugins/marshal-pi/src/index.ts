@@ -104,12 +104,12 @@ async function init(pi: ExtensionAPI) {
     }
 
     deliverLivePush(meta, who, {
-      inject: (content) =>
+      inject: (content, _metadata, messages) =>
         pi.sendMessage(
-          { customType: "marshal-channel", content, display: true },
+          { customType: "marshal-channel", content, display: true, details: messages },
           { deliverAs: "steer", triggerTurn: true },
         ),
-      drainInbox: () => (daemon ? daemon.drainInbox(sid) : Promise.resolve(null)),
+      pullInbox: () => (daemon ? daemon.pullInbox(sid) : Promise.resolve(null)),
       ack: async (messageId) => {
         if (daemon) await daemon.ackMessages(sid, [messageId]);
       },
