@@ -101,6 +101,27 @@ fn resolution_returns_owner_command_and_exact_origin_without_start_or_task_deliv
 }
 
 #[test]
+fn canonical_resolution_returns_a_canonical_attachment_command() {
+    let (base, thread) = server(vec![view("running", plan())]);
+    let output = Command::new(env!("CARGO_BIN_EXE_marshal"))
+        .args(["launch", "attachment-plan", ID, "--daemon", &base])
+        .output()
+        .unwrap();
+    thread.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resolution: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        resolution["observation"]["plan"],
+        json!({"kind":"local_process", "program":"marshal",
+            "args":["launch","attach",ID,"--daemon",base]})
+    );
+}
+
+#[test]
 fn legacy_missing_plan_is_unsupported_and_never_uses_display_text() {
     let mut legacy = view("running", Value::Null);
     legacy["launched"]

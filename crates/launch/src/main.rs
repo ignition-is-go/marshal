@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agent_attachment_protocol::Observation;
 use anyhow::{Context, Result, bail, ensure};
 use marshal_launch::{address, api, new_agent_id, tmux};
 
@@ -189,8 +190,16 @@ fn dispatch(args: &[String]) -> Result<()> {
             if attachment {
                 let view = runtime()?.block_on(marshal_launch::attachment::observe(&base, key))?;
                 return if operation == "attachment-plan" {
-                    let resolution =
+                    let mut resolution =
                         marshal_launch::attachment::resolution(&base, key, &view, &route)?;
+                    if env!("CARGO_BIN_NAME") == "marshal"
+                        && let Observation::Attachable {
+                            plan: marshal_launch::AttachmentPlan::LocalProcess { program, args, .. },
+                        } = &mut resolution.observation
+                    {
+                        *program = "marshal".into();
+                        args.insert(0, "launch".into());
+                    }
                     println!("{}", serde_json::to_string_pretty(&resolution)?);
                     Ok(())
                 } else {
