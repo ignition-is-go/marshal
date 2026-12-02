@@ -38,7 +38,9 @@ The worker's client then connects back to the server and registers the session.
 See [Launch a worker through Marshal](docs/agent-launcher.md).
 
 Existing installations can continue to use `marshal-daemon`, `marshal-shim`,
-and `marshal-launch`. Both sets of executables are built from the same source.
+and `marshal-launch`. Both sets of executables are built from the same source. Canonical
+Codex setup supplies a compatibility executable on fresh installs. Update any
+existing independently installed `marshal-shim` through its original installer.
 
 ## Install
 
@@ -442,19 +444,12 @@ escaped (`&lt;`, `&gt;`, `&amp;`, continuation lines indented), so a message
 can't close the block or pose as a sender line. Codex wakes coalesce for 30 seconds so
 a burst can join the active turn.
 
-## Architecture
+## Harness integrations
 
-```
-Claude Code ── marshal-shim (stdio MCP) ──────┐
-Codex ──────── marshal-shim hooks/bridge ─────┤
-opencode ───── marshal-opencode plugin ───────┼── ws://localhost:6155
-Pi ─────────── marshal-pi extension ──────────┤          │
-Prime Agent ── marshal-prime-agent extension ─┘          └── marshal-daemon
-                                                            (roster + event log)
-```
+Claude Code can spawn `marshal-client` as a stdio MCP server. The client
+registers the session and forwards inbound messages as channel notifications.
+Codex uses client hooks and a live-delivery bridge.
 
-- **`marshal-daemon`** owns the live roster and the event log under `~/.local/state/marshal/events.jsonl`. One daemon serves every session that points its shim at it (local or remote). Run it under your favorite supervisor (or just `marshal-server &` in a terminal).
-- **`marshal-shim`** is the per-session stdio MCP server Claude Code spawns. It announces the session to the daemon on connect, watches for inbound messages, and forwards them onto stdout as channel notifications.
 - **`marshal-pi`** is the in-process Pi extension that registers sessions, exposes native tools, and injects direct messages as steering input.
 - **`marshal-prime-agent`** is the in-process Prime Agent extension that registers conversations, exposes tools, and injects live direct messages.
 - **`marshal-opencode`** provides the equivalent in-process opencode integration.
