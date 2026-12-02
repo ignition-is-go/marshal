@@ -232,6 +232,11 @@ fn main() {
     let (command, launch_args) = if binary == "marshal" {
         match args.first().map(String::as_str) {
             Some("launch") => ("marshal launch", &args[1..]),
+            Some("-V" | "--version") => {
+                println!("marshal {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+
             None | Some("-h" | "--help") => {
                 println!(
                     "Usage: marshal launch [OPTIONS]\nRun marshal launch --help for launch commands."
