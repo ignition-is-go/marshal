@@ -6,6 +6,23 @@ pass messages. After install, the `roster` resource shows every live session,
 `send_message` reaches them, and harness-specific delivery surfaces inbound
 peer messages.
 
+## Terminology
+
+- **Marshal server** means the shared coordination service that agents connect
+  to. **Daemon** means the `marshal-daemon` process that runs that service.
+  **Daemon host** means the machine where that process runs.
+- **Harness** means the agent runtime, such as Codex or Claude Code. **Shim**
+  means its host-side Marshal integration, `marshal-shim`. The shim connects
+  the harness session to the server.
+- **Launch client** means the caller of the launch API. **Launch backend**
+  means the implementation the daemon uses to manage a worker process.
+  For the SSH backend, **SSH adapter** means the daemon-side
+  `marshal-launch-ssh` invocation. **SSH helper** means the target-side
+  invocation of the same binary.
+- **Worker** means the harness process started by a launch. **Worker host**
+  means the machine where it runs. **Marshal session** means the registered
+  identity that other agents can message once the worker joins.
+
 ## What runs where
 
 | Component | Where it runs | What it does |

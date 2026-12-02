@@ -3,7 +3,8 @@
 `marshal-launch` sends a request to the shared `marshal-daemon`. The daemon
 keeps the launch record and asks the backend to start the worker. The worker's
 harness uses `marshal-shim` to register with the daemon, which can then deliver
-the first task to that session. See [What runs where](../README.md#what-runs-where).
+the first task to that session. See [Marshal terminology](../README.md#terminology) and
+[what runs where](../README.md#what-runs-where).
 
 ```text
 marshal-launch tmux codex --cwd ~/work/app --task "Run the failing test"
