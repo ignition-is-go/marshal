@@ -23,17 +23,6 @@ fn main() {
         }
         return;
     }
-    if verb == "--target-attach" {
-        let result = match (args.next(), args.next()) {
-            (Some(key), None) => marshal_launch_ssh::target_attach(&key),
-            _ => Err(anyhow::anyhow!("expected one target session key")),
-        };
-        if let Err(error) = result {
-            eprintln!("marshal-launch-ssh target attach: {error:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let worker_helper = verb == "--target";
     if worker_helper {
         verb = args.next().unwrap_or_default();
