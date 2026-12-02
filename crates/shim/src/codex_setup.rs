@@ -280,23 +280,21 @@ fn install_self(src: &Path) -> (String, String) {
 }
 
 fn install_legacy_entry(client: &Path, legacy: &Path) -> std::io::Result<()> {
-    let mut source = std::fs::File::open(client)?;
-    let mut target = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(legacy)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let result = std::io::copy(&mut source, &mut target)
-        .and_then(|_| target.set_permissions(source.metadata()?.permissions()));
-    if result.is_err() {
-        drop(target);
-        let _ = std::fs::remove_file(legacy);
+    let directory = legacy.parent().unwrap_or_else(|| Path::new("."));
+    if legacy.symlink_metadata().is_ok() {
+        return Ok(());
     }
-    result
+    let mut source = std::fs::File::open(client)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut source, &mut staged)?;
+    staged
+        .as_file()
+        .set_permissions(source.metadata()?.permissions())?;
+    match staged.persist_noclobber(legacy) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 /// Stable per-user bin dir: `%LOCALAPPDATA%\marshal\bin` on Windows, `~/.local/bin`
@@ -594,6 +592,27 @@ the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_installs_publish_one_complete_compatibility_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("marshal-client");
+        let shim = directory.path().join("marshal-shim");
+        let image = vec![0x5a; 1024 * 1024];
+        std::fs::write(&client, &image).unwrap();
+
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    install_legacy_entry(&client, &shim).unwrap();
+                    assert_eq!(std::fs::read(&shim).unwrap(), image);
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn canonical_install_supplies_the_legacy_entry_without_replacing_an_old_install() {

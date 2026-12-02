@@ -39,6 +39,7 @@ myko = { workspace = true }
 hyphae = { workspace = true }
 marshal-entities = { workspace = true }
 gethostname = "1"
+tempfile = "3"
 # Event-driven git-branch refresh: OS fs-watch on the repo's HEAD (no polling).
 notify-debouncer-mini = { workspace = true }
 futures-util = { workspace = true }
@@ -62,4 +63,3 @@ windows-sys = { version = "0.59", features = [
 marshal-daemon = { path = "../daemon" }
 myko-server = { workspace = true }
 socket2 = "0.6"
-tempfile = "3"
