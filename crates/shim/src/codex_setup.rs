@@ -266,8 +266,37 @@ fn install_self(src: &Path) -> (String, String) {
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
         }
     }
+    if env!("CARGO_BIN_NAME") == "marshal-client" {
+        let legacy = dir.join(format!("marshal-shim{}", std::env::consts::EXE_SUFFIX));
+        if let Err(error) = install_legacy_entry(&dest, &legacy) {
+            eprintln!(
+                "warning: could not install compatibility entry {} ({error})",
+                legacy.display()
+            );
+        }
+    }
     let note = ensure_on_path(&dir);
     (dest.display().to_string(), note)
+}
+
+fn install_legacy_entry(client: &Path, legacy: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(client)?;
+    let mut target = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(legacy)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let result = std::io::copy(&mut source, &mut target)
+        .and_then(|_| target.set_permissions(source.metadata()?.permissions()));
+    if result.is_err() {
+        drop(target);
+        let _ = std::fs::remove_file(legacy);
+    }
+    result
 }
 
 /// Stable per-user bin dir: `%LOCALAPPDATA%\marshal\bin` on Windows, `~/.local/bin`
@@ -300,6 +329,7 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 /// across shells is too invasive. Never fails setup.
 fn ensure_on_path(dir: &Path) -> String {
     let dir_s = dir.display().to_string();
+    let binary = env!("CARGO_BIN_NAME");
     let sep = if cfg!(windows) { ';' } else { ':' };
     let already = std::env::var_os("PATH")
         .map(|p| p.to_string_lossy().split(sep).any(|e| e == dir_s))
@@ -325,13 +355,13 @@ fn ensure_on_path(dir: &Path) -> String {
         if ok {
             format!("  path        {dir_s} (added to your user PATH; restart your shell)\n")
         } else {
-            format!("  path        {dir_s} (add this to PATH to run `marshal-shim` by name)\n")
+            format!("  path        {dir_s} (add this to PATH to run `{binary}` by name)\n")
         }
     }
     #[cfg(not(windows))]
     {
         format!(
-            "  path        {dir_s} — add to PATH (export PATH=\"{dir_s}:$PATH\" in ~/.profile) to run `marshal-shim` by name\n"
+            "  path        {dir_s} — add to PATH (export PATH=\"{dir_s}:$PATH\" in ~/.profile) to run `{binary}` by name\n"
         )
     }
 }
@@ -564,6 +594,21 @@ the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_install_supplies_the_legacy_entry_without_replacing_an_old_install() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("marshal-client");
+        let shim = directory.path().join("marshal-shim");
+        std::fs::write(&client, "candidate").unwrap();
+        install_legacy_entry(&client, &shim).unwrap();
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), "candidate");
+
+        std::fs::write(&shim, "existing shim").unwrap();
+        install_legacy_entry(&client, &shim).unwrap();
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), "existing shim");
+        assert_eq!(std::fs::read_to_string(&client).unwrap(), "candidate");
+    }
 
     #[test]
     fn setup_keeps_user_delegation_policy_and_emits_shared_approval_guidance() {
