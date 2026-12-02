@@ -153,10 +153,23 @@ export function getAllSessionNicknames(): MarshalQuery<SessionNicknameItem> {
 
 // ── Command/query result shapes (the fields the plugin actually reads) ────
 
+export interface MessageParticipant {
+  sessionId: string;
+  nickname: string;
+}
+
+export interface MessageReceipt {
+  messageId: string;
+  from: MessageParticipant;
+  to: MessageParticipant;
+  sentAt: number;
+}
+
 export interface SendMessageResult {
   messageId: string;
   toSessionId: string;
   sentAt: number;
+  presentation?: MessageReceipt | null;
   /** Optional only for compatibility with daemons older than v0.45.0. */
   livePush?: "unknown" | "delivered" | "unavailable" | "failed";
   /** Optional only for compatibility with daemons older than v0.45.0. */
