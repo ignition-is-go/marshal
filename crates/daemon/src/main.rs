@@ -99,77 +99,6 @@ async fn main() -> Result<()> {
     // the event table grows with session lifecycle, not with heartbeats
     // (lv-6731). Late-bound to the Postgres producer after build below.
     let session_filter = Arc::new(daemon::liveness_filter::SessionLivenessFilter::new());
-    let mut builder = MykoServer::builder()
-        .with_auth_provider(daemon::auth::trusted_relay_provider())
-        .try_after_init(move |server| {
-            if let Some(address) = view_bind {
-                daemon::gateway::start(
-                    address,
-                    server,
-                    GatewayAccess::ReadOnly,
-                    daemon::auth::trusted_relay_provider(),
-                )?;
-            }
-            if let Some((address, provider)) = authenticated_mcp {
-                daemon::gateway::start(address, server, GatewayAccess::Full, provider)?;
-            }
-            Ok(())
-        })
-        .with_bind_addr(bind_addr)
-        .with_persister_override("Client", blackhole.clone())
-        .with_persister_override("Server", blackhole.clone())
-        // A wait dies with the daemon, so there's nothing to replay, and a held
-        // wait's refreshes shouldn't grow the event table.
-        .with_persister_override("WakeWatcher", blackhole.clone())
-        .with_persister_override("ManagedPresenceOwner", blackhole.clone())
-        .with_persister_override("Session", session_filter.clone())
-        .with_server_info(marshal_server_info());
-
-    // Persistence: Postgres via myko when `MYKO_POSTGRES_URL` is set — durable,
-    // latest-state-per-entity (no append-forever event log and no full-file
-    // replay on boot, which the old bespoke JSONL persister had), matching
-    // pulse-cluster / pulse-ctx. Without it, run EPHEMERAL (blackhole): the
-    // daemon is still usable in dev / CI without a database, and the roster,
-    // rooms, and messages regenerate as sessions reconnect. myko-server handles
-    // Postgres replay + live-notify internally — no manual replay/watcher here.
-    builder = match PostgresConfig::from_env() {
-        Some(pg) => {
-            log::info!(
-                "marshal-daemon persistence: postgres (events table `{}`)",
-                pg.table
-            );
-            builder.with_postgres(pg)
-        }
-        None => {
-            log::warn!(
-                "marshal-daemon persistence: EPHEMERAL — no MYKO_POSTGRES_URL set; \
-                 roster/rooms/messages will NOT survive a restart"
-            );
-            builder.with_default_persister(blackhole)
-        }
-    };
-
-    let server = builder.build();
-
-    // Bind the Session filter to the real durable persister now that the
-    // builder has constructed it. In ephemeral mode there is none and the
-    // filter keeps dropping, matching the blackhole default.
-    if let Some(handle) = server.postgres_producer.clone() {
-        session_filter.bind(Arc::new(handle));
-    }
-
-    // Spawn the periodic sweeper. WS-shim sessions reap on client loss +
-    // grace; pull/hook sessions reap on the activity backstop. See cleanup.
-    tokio::spawn(daemon::cleanup::run_sweeper(server.ctx()));
-
-    // Spawn marshal's own plain-HTTP listener for the Claude Code `/hook/*`
-    // endpoints. Shares the server ctx (same registry + event log); stock
-    // myko's MCP listener is left untouched on its own port.
-    //
-    // Set on SIGTERM or Ctrl-C, so held waits end cleanly before the daemon exits.
-    // A listener that can't bind or stops is logged, and the daemon keeps
-    // running, as it always has: the hooks fail quietly within their timeout
-    // when nothing answers.
     let providers = match std::env::var("MARSHAL_LAUNCH_PROVIDERS") {
         Ok(value) => serde_json::from_str(&value)
             .context("MARSHAL_LAUNCH_PROVIDERS must map provider names to executable paths")?,
@@ -213,15 +142,74 @@ async fn main() -> Result<()> {
         })
         .transpose()?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    {
-        let hook_ctx = Arc::new(server.ctx());
-        tokio::spawn(async move {
-            if let Err(e) =
-                daemon::http_listener::run_with_launch(hook_bind, hook_ctx, stop_rx, launches).await
-            {
-                log::error!("[hook] listener exited: {e}");
+    let mut builder = MykoServer::builder()
+        .with_auth_provider(daemon::auth::trusted_relay_provider())
+        .try_after_init(move |server| {
+            if let Some(address) = view_bind {
+                daemon::gateway::start(
+                    address,
+                    server,
+                    GatewayAccess::ReadOnly,
+                    daemon::auth::trusted_relay_provider(),
+                )?;
             }
-        });
+            if let Some((address, provider)) = authenticated_mcp {
+                daemon::gateway::start(address, server, GatewayAccess::Full, provider)?;
+            }
+            // Both tasks read and mutate durable entities, so they start after hydration.
+            tokio::spawn(daemon::cleanup::run_sweeper(server.ctx()));
+            let hook_ctx = Arc::new(server.ctx());
+            tokio::spawn(async move {
+                if let Err(e) =
+                    daemon::http_listener::run_with_launch(hook_bind, hook_ctx, stop_rx, launches)
+                        .await
+                {
+                    log::error!("[hook] listener exited: {e}");
+                }
+            });
+            Ok(())
+        })
+        .with_bind_addr(bind_addr)
+        .with_persister_override("Client", blackhole.clone())
+        .with_persister_override("Server", blackhole.clone())
+        // A wait dies with the daemon, so there's nothing to replay, and a held
+        // wait's refreshes shouldn't grow the event table.
+        .with_persister_override("WakeWatcher", blackhole.clone())
+        .with_persister_override("ManagedPresenceOwner", blackhole.clone())
+        .with_persister_override("Session", session_filter.clone())
+        .with_server_info(marshal_server_info());
+
+    // Persistence: Postgres via myko when `MYKO_POSTGRES_URL` is set — durable,
+    // latest-state-per-entity (no append-forever event log and no full-file
+    // replay on boot, which the old bespoke JSONL persister had), matching
+    // pulse-cluster / pulse-ctx. Without it, run EPHEMERAL (blackhole): the
+    // daemon is still usable in dev / CI without a database, and the roster,
+    // rooms, and messages regenerate as sessions reconnect. myko-server handles
+    // Postgres replay + live-notify internally — no manual replay/watcher here.
+    builder = match PostgresConfig::from_env() {
+        Some(pg) => {
+            log::info!(
+                "marshal-daemon persistence: postgres (events table `{}`)",
+                pg.table
+            );
+            builder.with_postgres(pg)
+        }
+        None => {
+            log::warn!(
+                "marshal-daemon persistence: EPHEMERAL — no MYKO_POSTGRES_URL set; \
+                 roster/rooms/messages will NOT survive a restart"
+            );
+            builder.with_default_persister(blackhole)
+        }
+    };
+
+    let server = builder.build();
+
+    // Bind the Session filter to the real durable persister now that the
+    // builder has constructed it. In ephemeral mode there is none and the
+    // filter keeps dropping, matching the blackhole default.
+    if let Some(handle) = server.postgres_producer.clone() {
+        session_filter.bind(Arc::new(handle));
     }
 
     log::info!("marshal-daemon listening on ws://{bind_addr}, hooks on http://{hook_bind}");

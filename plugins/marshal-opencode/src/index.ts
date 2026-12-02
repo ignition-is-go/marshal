@@ -25,6 +25,7 @@ import type { Event } from "@opencode-ai/sdk";
 import { MarshalDaemon } from "./daemon.js";
 import { resolveIdentity } from "./identity.js";
 import { pushText } from "./push.js";
+import { incomingSummary, sendResultText } from "./presentation.js";
 
 const DEFAULT_ADDRESS = "ws://localhost:6155";
 
@@ -84,7 +85,7 @@ export const MarshalPlugin: Plugin = async (input) => {
     const who = meta.from_nickname ?? meta.from_session ?? "a sibling session";
     daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
     void client.tui
-      .showToast({ body: { message: `marshal: new message from ${who}`, variant: "info" } })
+      .showToast({ body: { message: incomingSummary(meta), variant: "info" } })
       .catch(() => {});
     const sid = meta.to_session;
     if (!sid) return;
@@ -194,9 +195,7 @@ export const MarshalPlugin: Plugin = async (input) => {
         async execute(args, ctx) {
           daemon.registerSession(ctx.sessionID);
           const r = await daemon.sendMessage(ctx.sessionID, args.to, args.body, args.response_required);
-          const livePush = r.livePush ?? (r.deliveredLive ? "delivered" : "unknown");
-          const wake = r.wake ?? (r.deliveredLive ? "not_needed" : "unobserved");
-          return `sent (message ${r.messageId}; persisted=true; live_push=${livePush}; wake=${wake})`;
+          return sendResultText(r);
         },
       }),
 

@@ -14,6 +14,7 @@ async function loadExtension() {
   const pi = {
     on: (name: string, handler: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
     registerTool: () => {},
+    registerMessageRenderer: () => {},
     registerCommand: () => {},
     sendMessage: () => {},
   };

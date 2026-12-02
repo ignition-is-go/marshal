@@ -199,11 +199,20 @@ async fn handle_conn(
             // it arrived: the hook may be killed at its timeout, or a proxy hop
             // may drop it.
             let client_acks = query.split('&').any(|kv| kv == "ack=client");
-            if client_acks && let Some((_, ids)) = &outcome.deferred_ack {
-                let header = ack_header(ids);
-                return write_response_with(&mut stream, 200, &header, &outcome.body).await;
+            let header = if client_acks {
+                outcome
+                    .deferred_ack
+                    .as_ref()
+                    .map(|(_, ids)| ack_header(ids))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let (response, content_type) = outcome.response(query);
+            write_response_type(&mut stream, 200, &header, &response, content_type).await?;
+            if client_acks {
+                return Ok(());
             }
-            write_response(&mut stream, 200, &outcome.body).await?;
             // At-least-once inbox: ack the surfaced messages ONLY after the
             // response was successfully written + flushed above. If that write
             // failed (curl gone / `--max-time` elapsed), the `?` bailed and we

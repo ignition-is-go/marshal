@@ -80,6 +80,9 @@ pub struct SendMessageResult {
     /// disambiguate by host+cwd in edge cases the client couldn't see).
     pub to_session_id: SessionId,
     pub sent_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub presentation: Option<crate::MessageReceipt>,
     /// Outcome of the synchronous `NotifyChannel` path. This says nothing
     /// about a later wake bridge attempt.
     #[serde(default)]
@@ -308,10 +311,25 @@ impl SendMessage {
             }
         }
 
+        let presentation = crate::MessageReceipt {
+            message_id: msg.id.0.to_string(),
+            from: crate::MessageParticipant {
+                session_id: msg.from_session_id.0.to_string(),
+                nickname: crate::nickname_for(ctx, msg.from_session_id.0.as_ref())
+                    .unwrap_or_else(|_| crate::nickname(msg.from_session_id.0.as_ref())),
+            },
+            to: crate::MessageParticipant {
+                session_id: recipient.id.0.to_string(),
+                nickname: crate::nickname_for(ctx, recipient.id.0.as_ref())
+                    .unwrap_or_else(|_| crate::nickname(recipient.id.0.as_ref())),
+            },
+            sent_at: msg.sent_at,
+        };
         Ok(SendMessageResult {
             message_id: msg.id,
             to_session_id: recipient.id.clone(),
             sent_at: msg.sent_at,
+            presentation: Some(presentation),
             live_push,
             wake,
             delivered_live,
@@ -353,6 +371,7 @@ impl CommandHandler for SendLaunchTask {
                 message_id: id,
                 to_session_id: self.to_session_id,
                 sent_at: existing.sent_at,
+                presentation: None,
                 live_push: LivePushStatus::Unknown,
                 wake: WakeStatus::Unobserved,
                 delivered_live: false,

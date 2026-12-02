@@ -19,6 +19,8 @@
 // MARSHAL_OPERATOR (optional) in the environment pi runs under.
 
 import { createHash, randomUUID } from "node:crypto";
+import { Text } from "@earendil-works/pi-tui";
+import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingSummary, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -78,6 +80,8 @@ export default async function (pi: ExtensionAPI) {
 }
 
 async function init(pi: ExtensionAPI) {
+  pi.registerMessageRenderer("marshal-channel", incomingRenderer);
+  pi.registerMessageRenderer("marshal-inbox", incomingRenderer);
   const cwd = process.cwd();
   const address = process.env.MARSHAL_DAEMON_ADDRESS || process.env.MYKO_ADDRESS || DEFAULT_ADDRESS;
   const identity = await resolveIdentity(cwd);
@@ -100,16 +104,16 @@ async function init(pi: ExtensionAPI) {
     daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
 
     if (sessionCtx?.hasUI) {
-      sessionCtx.ui.notify(`marshal: new message from ${who}`, "info");
+      sessionCtx.ui.notify(incomingSummary(incomingFromPush(meta)), "info");
     }
 
     deliverLivePush(meta, who, {
-      inject: (content) =>
+      inject: (content, metadata, messages) =>
         pi.sendMessage(
-          { customType: "marshal-channel", content, display: true },
+          { customType: "marshal-channel", content, display: true, details: messages ? incomingFromMessages(messages, id => daemon!.nicknameFor(id)) : metadata ? incomingFromPush(metadata) : undefined },
           { deliverAs: "steer", triggerTurn: true },
         ),
-      drainInbox: () => (daemon ? daemon.drainInbox(sid) : Promise.resolve(null)),
+      pullInbox: () => (daemon ? daemon.pullInbox(sid) : Promise.resolve(null)),
       ack: async (messageId) => {
         if (daemon) await daemon.ackMessages(sid, [messageId]);
       },
@@ -302,7 +306,7 @@ async function init(pi: ExtensionAPI) {
   // ── Per-turn context injection ─────────────────────────────────────────
 
   pi.on("before_agent_start", async (event, _ctx) => {
-    const result: { systemPrompt?: string; message?: { customType: string; content: string; display: boolean } } = {};
+    const result: { systemPrompt?: string; message?: { customType: string; content: string; display: boolean; details: IncomingDetails } } = {};
 
     // Add marshal system prompt context (once per turn, before the LLM call).
     result.systemPrompt = event.systemPrompt + "\n\n" + SYSTEM_PROMPT_BLOCK;
@@ -320,6 +324,7 @@ async function init(pi: ExtensionAPI) {
           customType: "marshal-inbox",
           content: pull.text,
           display: true,
+          details: incomingFromMessages(pull.messages, (id) => d.nicknameFor(id)),
         };
         void pull.commit().catch(() => log("inbox ack failed"));
       }
@@ -387,6 +392,8 @@ async function init(pi: ExtensionAPI) {
   pi.registerTool({
     name: "marshal_send_message",
     label: "Marshal Send Message",
+    renderCall: (args, _theme, context) => new Text(context.isPartial ? pendingSendSummary(args.to) : "", 0, 0),
+    renderResult: (result, options, _theme, context) => sendResultComponent(result, options, context),
     description: "Send a direct message to a sibling agent session via marshal. Address it by the recipient's session id or nickname (find ids with marshal_roster, find nicknames there too).",
     promptSnippet: "Send a marshal direct message to a peer session",
     parameters: Type.Object({
@@ -407,7 +414,7 @@ async function init(pi: ExtensionAPI) {
         const wake = r.wake ?? (r.deliveredLive ? "not_needed" : "unobserved");
         return {
           content: [{ type: "text", text: `sent (message ${r.messageId}; persisted=true; live_push=${livePush}; wake=${wake})` }],
-          details: { messageId: r.messageId, livePush, wake },
+          details: { accepted: true, presentation: r.presentation, recipientSessionId: r.toSessionId, body: params.body, messageId: r.messageId, livePush, wake },
         };
       } catch (e: unknown) {
         throw new Error(`marshal_send_message failed: ${String(e)}`);

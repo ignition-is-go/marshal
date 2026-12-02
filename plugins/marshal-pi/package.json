@@ -34,6 +34,7 @@
   "name": "@agent-marshal/marshal-pi",
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": ">=0.83.0 <0.85.0",
     "typebox": "*"
   },
   "pi": {
@@ -51,5 +52,5 @@
     "gen": "cargo run -p marshal-entities --no-default-features --features codegen --bin typegen -- src/generated"
   },
   "type": "module",
-  "version": "0.62.10"
+  "version": "0.63.1"
 }
