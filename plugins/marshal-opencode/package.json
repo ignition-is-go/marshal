@@ -38,5 +38,5 @@
     "check": "tsc --noEmit"
   },
   "type": "module",
-  "version": "0.62.10"
+  "version": "0.63.0"
 }
