@@ -1,13 +1,13 @@
-//! marshal-shim — stdio MCP server backed by a MykoClient.
-//!
-//! On startup the shim:
-//! 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
-//!    ws://localhost:6155),
-//! 2. SETs a `Session` entity describing this Claude session,
-//! 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
-//!    (currently: peer messages via `MessageNotifySaga`) are forwarded as
-//!    `notifications/claude/channel` MCP events,
-//! 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
+// marshal-shim — stdio MCP server backed by a MykoClient.
+//
+// On startup the shim:
+// 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
+//    ws://localhost:6155),
+// 2. SETs a `Session` entity describing this Claude session,
+// 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
+//    (currently: peer messages via `MessageNotifySaga`) are forwarded as
+//    `notifications/claude/channel` MCP events,
+// 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
 mod channels;
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!("marshal-shim {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("--check") if argv.next().is_none() => {
@@ -198,11 +198,11 @@ fn main() -> Result<()> {
 /// default MCP-server mode finds the daemon.
 fn usage() -> String {
     format!(
-        "marshal-shim {version}
+        "{binary} {version}
 Host-side integration for agent sessions. Connects the local harness to
 the shared Marshal server.
 
-Usage: marshal-shim [COMMAND]
+Usage: {binary} [COMMAND]
 
 With no command, serves MCP on stdio for the agent session that started it.
 
@@ -227,6 +227,7 @@ Marshal server address, first match wins: the marshal/{ADDRESS_FILE} file in the
 per-user config directory, then {ADDRESS_ENV}, then {ADDRESS_ENV_LEGACY},
 then {DEFAULT_DAEMON_ADDRESS}.
 ",
+        binary = env!("CARGO_BIN_NAME"),
         version = env!("CARGO_PKG_VERSION"),
     )
 }

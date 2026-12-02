@@ -241,12 +241,11 @@ fn install_self(src: &Path) -> (String, String) {
             return (src.display().to_string(), String::new());
         }
     };
-    let name = if cfg!(windows) {
-        "marshal-shim.exe"
-    } else {
-        "marshal-shim"
-    };
-    let dest = dir.join(name);
+    let dest = dir.join(format!(
+        "{}{}",
+        env!("CARGO_BIN_NAME"),
+        std::env::consts::EXE_SUFFIX
+    ));
     // Skip the copy when we're already running the installed copy (can't copy onto
     // self); still refresh PATH.
     let is_self =

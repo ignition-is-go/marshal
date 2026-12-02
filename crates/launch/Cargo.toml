@@ -18,6 +18,10 @@ path = "src/lib.rs"
 name = "marshal-launch"
 path = "src/main.rs"
 
+[[bin]]
+name = "marshal"
+path = "src/canonical.rs"
+
 [package.metadata.flux]
 tasks = ["check", "build", "test", "lint", "publish"]
 

@@ -15,6 +15,10 @@ exclude = ["tests/claude_hook.rs", "tests/codex_bridge_e2e.rs"]
 name = "marshal-shim"
 path = "src/main.rs"
 
+[[bin]]
+name = "marshal-client"
+path = "src/canonical.rs"
+
 [package.metadata.flux]
 tasks = ["check", "build", "test", "lint", "publish"]
 

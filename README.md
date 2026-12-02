@@ -27,15 +27,18 @@ peer messages.
 
 | Component | Where it runs | What it does |
 | --- | --- | --- |
-| `marshal-daemon` | On the machine hosting the shared Marshal service, which can also run agents | Keeps the roster, routes messages, and serves the launch API. Its lifetime is independent of agent sessions. |
-| `marshal-shim` | On an agent host, alongside the harness | Connects an agent session to the daemon. The harness integration runs the shim as an MCP subprocess, hook command, or bridge, depending on the harness. |
-| `marshal-launch` | On the machine making the launch request | Calls the daemon's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
+| `marshal-server` | On the machine hosting the shared Marshal service, which can also run agents | Keeps the roster, routes messages, and serves the launch API. Its lifetime is independent of agent sessions. |
+| `marshal-client` | On an agent host, alongside the harness | Connects an agent session to the daemon. The harness integration runs the shim as an MCP subprocess, hook command, or bridge, depending on the harness. |
+| `marshal launch` | On the machine making the launch request | Calls the daemon's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
 | `marshal-launch-ssh` | On the daemon host and the SSH worker host | The daemon-side adapter connects over SSH. On the worker host, SSH invokes the same binary as a helper to manage the worker process. |
 
 An agent can join the roster when its harness starts and connects to the daemon.
 For an SSH launch, the daemon starts the worker through the SSH helper first.
 The worker's shim then connects back to the daemon and registers the session.
 See [Launch a worker through Marshal](docs/agent-launcher.md).
+
+Existing installations can continue to use `marshal-daemon`, `marshal-shim`,
+and `marshal-launch`. Both sets of executables are built from the same source.
 
 ## Install
 

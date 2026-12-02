@@ -16,6 +16,10 @@ name = "daemon"
 name = "marshal-daemon"
 path = "src/main.rs"
 
+[[bin]]
+name = "marshal-server"
+path = "src/canonical.rs"
+
 [package.metadata.flux]
 tasks = ["check", "build", "test", "lint"]
 
