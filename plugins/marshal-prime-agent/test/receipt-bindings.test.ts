@@ -26,6 +26,9 @@ test("extension registers native receipts and does not claim an offline send suc
   initTheme("dark", false);
   const row = new ToolExecutionComponent(tool.name, "fixture-call", { to: "requested-alias", body: "secret body" }, {}, tool, { requestRender() {} } as never, process.cwd());
   expect(row.render(200).join("\n")).toContain("Marshal · Sending to requested-alias");
+  row.setArgsComplete();
+  row.markExecutionStarted();
+  expect(row.render(200).join("\n")).toContain("Marshal · Sending to requested-alias");
   row.updateResult({
     isError: false, content: [{ type: "text", text: "unchanged model result" }],
     details: { accepted: true, recipientSessionId: "recipient-canonical", body: "secret body", livePush: "delivered", wake: "not_needed" },
