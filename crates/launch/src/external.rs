@@ -233,6 +233,27 @@ impl LaunchBackend for ExternalBackend {
         }
     }
 
+    fn submit_first_task(&self, handle: &str, idempotency_key: &str, task: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            receipt_id: String,
+        }
+        let receipt: Receipt = self.call(
+            "submit-first-task",
+            &json!({
+                "version": PROTOCOL_VERSION,
+                "handle": handle,
+                "idempotency_key": idempotency_key,
+                "task": task
+            }),
+        )?;
+        anyhow::ensure!(
+            !receipt.receipt_id.is_empty(),
+            "provider returned an empty task receipt"
+        );
+        Ok(receipt.receipt_id)
+    }
+
     fn stop(&self, handle: &str) -> Result<StopReceipt> {
         let receipt = self.call::<Stop>(
             "stop",

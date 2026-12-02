@@ -56,6 +56,8 @@ pub enum TaskState {
     DeliveryUncertain { message_id: String },
     Stored { message_id: String },
     Acknowledged { message_id: String },
+    ProviderDeliveryUncertain { idempotency_key: String },
+    ProviderDelivered { receipt_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -376,6 +378,29 @@ impl Service {
             entry.view.process,
             ProcessState::Absent | ProcessState::Exited
         ) {
+            return Ok(());
+        }
+        if matches!(entry.request.intent, LaunchIntent::Managed(_)) {
+            if let Some(task) = &entry.request.first_task
+                && matches!(
+                    entry.view.task,
+                    TaskState::Pending | TaskState::ProviderDeliveryUncertain { .. }
+                )
+            {
+                let idempotency_key = match &entry.view.task {
+                    TaskState::ProviderDeliveryUncertain { idempotency_key } => {
+                        idempotency_key.clone()
+                    }
+                    _ => format!("{}:first-task", entry.request.launch_id),
+                };
+                entry.view.task = TaskState::ProviderDeliveryUncertain {
+                    idempotency_key: idempotency_key.clone(),
+                };
+                Self::save(path, entry)?;
+                let receipt_id =
+                    backend.submit_first_task(&entry.handle, &idempotency_key, task)?;
+                entry.view.task = TaskState::ProviderDelivered { receipt_id };
+            }
             return Ok(());
         }
         if entry.view.session_id.is_some() && entry.view.task != TaskState::Pending {

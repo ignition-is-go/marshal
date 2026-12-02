@@ -145,6 +145,14 @@ esac
         .await
         .unwrap();
     assert_eq!(providers, ["fixture"]);
+    let request = StartLaunch {
+        intent: marshal_launch::LaunchIntent::Process {
+            harness: "claude".into(),
+            cwd: "/work".into(),
+            options: vec![],
+        },
+        ..request
+    };
     let uncertain: LaunchView = api::call(&base, LAUNCH_PATH, &request).await.unwrap();
     assert_eq!(uncertain.process, ProcessState::Unknown);
     assert!(uncertain.error.is_some());
@@ -152,13 +160,8 @@ esac
     let backend_request: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("request-launch.json")).unwrap())
             .unwrap();
-    assert_eq!(
-        backend_request["intent"],
-        json!({
-            "kind": "managed", "provider": "fixture", "environment_id": "development",
-            "preset_id": "codex-account", "workspace": {"provider": "session"}
-        })
-    );
+    assert_eq!(backend_request["intent"]["kind"], "process");
+    assert_eq!(backend_request["intent"]["harness"], "claude");
     assert_eq!(
         backend_request["context"]["daemon_address"],
         "ws://marshal.example:6155"
@@ -209,18 +212,7 @@ esac
     let reconciled: LaunchView = api::call(&base, GET_LAUNCH_PATH, &key).await.unwrap();
     assert_eq!(reconciled.task, recovered.task);
     let different = StartLaunch {
-        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent {
-            provider: "fixture".into(),
-            options: [
-                ("environment_id".into(), serde_json::json!("development")),
-                ("preset_id".into(), serde_json::json!("another-preset")),
-                (
-                    "workspace".into(),
-                    serde_json::json!({"provider":"session"}),
-                ),
-            ]
-            .into(),
-        }),
+        name: "different worker".into(),
         ..request.clone()
     };
     let rejected = api::call::<_, LaunchView>(&base, LAUNCH_PATH, &different)

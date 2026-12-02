@@ -209,15 +209,27 @@ policy. Its workspace selector follows Pulse's typed `WorkspaceRequest`,
 including `pulseRoot`, `existingDirectory`, and `pulse` with a named or Levi-task
 identity. Pulse validates those selections and owns workspace mechanics.
 
-`first_task` remains an optional field of the outer Marshal API request. It is
-persisted by Marshal and never sent to a backend. After the backend returns its
-resolved host and working directory, Marshal requires one roster row matching
-that location and the launch id before sending the task through the existing
-message path. Task storage and acknowledgment retain their separate receipts.
-An uncertain startup retains its pre-start handle and never repeats launch.
+For a managed launch, the daemon persists the optional `first_task` but
+excludes it from the startup request. Once the provider confirms startup,
+Marshal sends a separate `submit-first-task` request to the adapter.
 
-The contract and dispatch are available for external backend implementations.
-A Pulse backend and Pulse's durable admission endpoint are separate work; this
-change does not provision or call a Pulse service. Built-in tmux and the SSH
-backend accept only process intent. Wire version 3 replaces the unreleased
-version 2 shape; there is no compatibility translation.
+```json
+{
+  "version": 3,
+  "handle": "<opaque provider handle>",
+  "idempotency_key": "<launch ID>:first-task",
+  "task": "Run the failing test"
+}
+```
+
+The adapter must deliver the task to the conversation bound to the handle and
+return `{"version":3,"receipt_id":"<provider receipt ID>"}`. If the reply is
+lost, retry the original launch request. Marshal sends the same idempotency key
+and the provider must return the original receipt without starting a second turn.
+The launch record reports `provider_delivery_uncertain` until it receives the
+receipt, then reports `provider_delivered`.
+
+Managed startup and first-task delivery do not wait for Marshal roster
+registration. A provider receipt identifies delivery in the provider's
+conversation. It does not identify a Marshal roster session. Process launches
+continue to deliver the first task through the Marshal inbox.

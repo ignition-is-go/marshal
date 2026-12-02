@@ -243,7 +243,10 @@ fn launch_response(
             TaskState::DeliveryUncertain { message_id } | TaskState::Stored { message_id } => {
                 message_id.clone()
             }
-            TaskState::NotRequested | TaskState::Acknowledged { .. } => return view,
+            TaskState::NotRequested
+            | TaskState::Acknowledged { .. }
+            | TaskState::ProviderDeliveryUncertain { .. }
+            | TaskState::ProviderDelivered { .. } => return view,
         };
         let reads = reads.get_or_init(|| {
             cmd.exec_query(marshal_entities::GetAllMessageReads {})
