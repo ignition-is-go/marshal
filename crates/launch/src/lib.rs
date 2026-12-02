@@ -11,10 +11,7 @@ pub mod external;
 pub mod first_task;
 pub mod intent;
 pub mod join;
-pub use intent::{
-    BackendIntent, LaunchContext, LaunchIntent, LaunchRequest, ManagedIntent, PulseWorkspace,
-    WorkspaceIdentity,
-};
+pub use intent::{BackendIntent, LaunchContext, LaunchIntent, LaunchRequest, ManagedIntent};
 pub mod record;
 pub mod tmux;
 

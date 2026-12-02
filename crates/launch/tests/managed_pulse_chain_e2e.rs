@@ -17,7 +17,7 @@ use common::daemon::RealDaemon;
 use hyphae::Gettable;
 use marshal_entities::{GetAllMessageReads, GetAllMessages, GetAllSessions};
 use marshal_launch::api::{ProcessState, Service, StartLaunch, TaskState};
-use marshal_launch::{LaunchIntent, ManagedIntent, PulseWorkspace};
+use marshal_launch::{LaunchIntent, ManagedIntent};
 use serde_json::{Value, json};
 
 fn wait(what: &str, mut condition: impl FnMut() -> bool) {
@@ -123,10 +123,17 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
         check: true,
         timeout_secs: 30,
         first_task: Some("owned first task token".into()),
-        intent: LaunchIntent::Managed(ManagedIntent::Pulse {
-            environment_id: "fixture".into(),
-            preset_id: "hook-worker".into(),
-            workspace: PulseWorkspace::Session {},
+        intent: LaunchIntent::Managed(ManagedIntent {
+            provider: "pulse".into(),
+            options: [
+                ("environment_id".into(), serde_json::json!("fixture")),
+                ("preset_id".into(), serde_json::json!("hook-worker")),
+                (
+                    "workspace".into(),
+                    serde_json::json!({"provider":"session"}),
+                ),
+            ]
+            .into(),
         }),
     };
     let uncertain = runtime.block_on(service().start(request.clone())).unwrap();

@@ -100,10 +100,17 @@ esac
     let daemon = start_daemon().await;
     let base = format!("http://{hooks}");
     let request = StartLaunch {
-        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent::Pulse {
-            environment_id: "development".into(),
-            preset_id: "codex-account".into(),
-            workspace: marshal_launch::PulseWorkspace::Session {},
+        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent {
+            provider: "pulse".into(),
+            options: [
+                ("environment_id".into(), serde_json::json!("development")),
+                ("preset_id".into(), serde_json::json!("codex-account")),
+                (
+                    "workspace".into(),
+                    serde_json::json!({"provider":"session"}),
+                ),
+            ]
+            .into(),
         }),
         launch_id: marshal_launch::new_agent_id(),
         backend: "fixture".into(),
@@ -179,10 +186,17 @@ esac
     let reconciled: LaunchView = api::call(&base, GET_LAUNCH_PATH, &key).await.unwrap();
     assert_eq!(reconciled.task, recovered.task);
     let different = StartLaunch {
-        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent::Pulse {
-            environment_id: "development".into(),
-            preset_id: "another-preset".into(),
-            workspace: marshal_launch::PulseWorkspace::Session {},
+        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent {
+            provider: "pulse".into(),
+            options: [
+                ("environment_id".into(), serde_json::json!("development")),
+                ("preset_id".into(), serde_json::json!("another-preset")),
+                (
+                    "workspace".into(),
+                    serde_json::json!({"provider":"session"}),
+                ),
+            ]
+            .into(),
         }),
         ..request.clone()
     };
