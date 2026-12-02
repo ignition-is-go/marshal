@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::daemon::RealDaemon;
 use hyphae::Gettable;
-use marshal_entities::{GetAllMessageReads, GetAllMessages, GetAllSessions};
+use marshal_entities::{GetAllMessages, GetAllSessions};
 use marshal_launch::api::{ProcessState, Service, StartLaunch, TaskState};
 use marshal_launch::{LaunchIntent, ManagedIntent};
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ fn binary(key: &str) -> PathBuf {
 
 #[test]
 #[ignore = "requires actual candidate Pulse adapter, daemon, shim; isolated Linux network namespace"]
-fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
+fn managed_pulse_chain_recovers_start_and_provider_task_independently_of_roster() {
     let adapter = binary("PULSE_MARSHAL_ADAPTER");
     let shim = binary("MARSHAL_E2E_SHIM");
     binary("MARSHAL_E2E_DAEMON");
@@ -157,6 +157,15 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
     let admitted = proof();
     assert_eq!(admitted["starts"], 1);
     assert_eq!(admitted["receipt"]["turnSubmitted"], false);
+    let lost_task = runtime.block_on(service().start(request.clone())).unwrap();
+    assert!(lost_task.error.is_some());
+    assert_eq!(lost_task.process, ProcessState::Running);
+    assert!(matches!(
+        lost_task.task,
+        TaskState::ProviderDeliveryUncertain { .. }
+    ));
+    assert_eq!(lost_task.session_id, None);
+    assert_eq!(proof()["turns"].as_array().unwrap().len(), 1);
     let first = runtime.block_on(service().start(request.clone())).unwrap();
     assert_eq!(
         first.error,
@@ -166,20 +175,23 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
         std::fs::read_to_string(&worker_log).unwrap_or_default()
     );
     assert_eq!(first.process, ProcessState::Running);
-    let session_id = first.session_id.clone().expect("joined worker");
-    let TaskState::Stored { message_id } = first.task.clone() else {
-        panic!("{:?}", first.task)
-    };
+    assert_eq!(first.session_id, None);
+    assert_eq!(
+        first.task,
+        TaskState::ProviderDelivered {
+            receipt_id: "fixture-turn".into()
+        }
+    );
     marshal_entities::link();
     let observer = myko::client::MykoClient::new();
     let sessions = observer.watch_query::<GetAllSessions>(GetAllSessions {});
     let messages = observer.watch_query::<GetAllMessages>(GetAllMessages {});
-    let reads = observer.watch_query::<GetAllMessageReads>(GetAllMessageReads {});
     observer.set_address(Some(daemon.address.clone()));
-    wait("first task acknowledgment through actual shim", || {
-        reads.get().iter().any(|read| {
-            read.message_id.0.as_ref() == message_id && read.session_id.0.as_ref() == session_id
-        })
+    wait("worker independently registers through actual shim", || {
+        sessions
+            .get()
+            .iter()
+            .any(|row| row.agent_id.as_deref() == Some(&launch_id))
     });
     assert_eq!(
         sessions
@@ -188,27 +200,6 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
             .filter(|row| row.agent_id.as_deref() == Some(&launch_id))
             .count(),
         1
-    );
-    let matching = messages.get();
-    assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0].id.0.as_ref(), message_id);
-    assert_eq!(
-        matching[0].to_session_id.as_ref().unwrap().0.as_ref(),
-        session_id
-    );
-    assert!(matching[0].body.ends_with("] owned first task token"));
-    assert_eq!(
-        reads
-            .get()
-            .iter()
-            .filter(|read| read.message_id.0.as_ref() == message_id)
-            .count(),
-        1
-    );
-    assert!(
-        std::fs::read_to_string(&worker_log)
-            .unwrap()
-            .contains("owned first task token")
     );
     let record: Value = serde_json::from_slice(
         &std::fs::read(service_dir.join(format!("{launch_id}.json"))).unwrap(),
@@ -231,15 +222,10 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
     assert_eq!(after["receipt"], before["receipt"]);
     assert_eq!(after["starts"], 1);
     assert_eq!(after["posts"].as_array().unwrap().len(), 1);
-    assert_eq!(messages.get().len(), 1);
-    assert_eq!(
-        reads
-            .get()
-            .iter()
-            .filter(|read| read.message_id.0.as_ref() == message_id)
-            .count(),
-        1
-    );
+    assert!(messages.get().is_empty());
+    assert_eq!(after["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(after["task_posts"].as_array().unwrap().len(), 2);
+    assert_eq!(after["task_posts"][0], after["task_posts"][1]);
     let stopped = runtime.block_on(service().stop(&launch_id)).unwrap();
     assert_eq!(stopped.error, None);
     assert_eq!(stopped.process, ProcessState::Stopped);
@@ -247,16 +233,14 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
         !sessions
             .get()
             .iter()
-            .any(|row| row.id.0.as_ref() == session_id)
+            .any(|row| row.agent_id.as_deref() == Some(&launch_id))
     });
     assert_eq!(proof()["worker_live"], false);
     assert_eq!(proof()["worker_group_live"], false);
-    assert_eq!(
-        std::fs::read_to_string(&worker_log)
+    assert!(
+        !std::fs::read_to_string(&worker_log)
             .unwrap()
-            .matches("owned first task token")
-            .count(),
-        1
+            .contains("owned first task token")
     );
     assert_eq!(
         service().get(&launch_id).unwrap().process,
@@ -268,7 +252,7 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
     );
     assert_eq!(proof()["starts"], 1);
     eprintln!(
-        "PASS actual Service -> ExternalBackend(pulse) -> {} -> owned HTTP fixture -> {} -> daemon {}; exactly one task and acknowledgment; worker stopped",
+        "PASS actual Service -> ExternalBackend(pulse) -> {} -> owned HTTP fixture -> {} -> daemon {}; one provider turn across replay; separate roster registration; worker stopped",
         adapter.display(),
         shim.display(),
         daemon.address
