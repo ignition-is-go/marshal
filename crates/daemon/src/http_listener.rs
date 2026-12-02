@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use marshal_launch::api::{
     GET_LAUNCH_PATH, LAUNCH_PATH, LIST_LAUNCHES_PATH, LaunchKey, LaunchView, STOP_LAUNCH_PATH,
-    Service, TaskState,
+    Service as LaunchService, TaskState,
 };
 use myko::server::MykoServerContext;
 use tokio::{
@@ -65,7 +65,7 @@ pub async fn run_with_launch(
     bind: SocketAddr,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     serve(listener, ctx, stopping, launches).await
@@ -75,7 +75,7 @@ pub async fn serve(
     listener: TcpListener,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let bind = listener.local_addr()?;
     log::info!("marshal hook listener on http://{bind} (/hook/*)");
@@ -102,7 +102,7 @@ async fn handle_conn(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
@@ -230,7 +230,7 @@ async fn handle_conn(
 fn launch_response(
     path: &str,
     body: &[u8],
-    launches: &Service,
+    launches: &LaunchService,
     ctx: &Arc<MykoServerContext>,
     runtime: &tokio::runtime::Handle,
     mut stopping: watch::Receiver<bool>,
