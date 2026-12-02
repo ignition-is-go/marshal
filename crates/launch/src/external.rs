@@ -50,6 +50,22 @@ pub struct ExternalBackend {
 }
 
 impl ExternalBackend {
+    pub(crate) fn configured(name: String, program: PathBuf) -> Result<Self> {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && name != crate::address::LOCAL_BACKEND,
+            "invalid managed provider name {name:?}"
+        );
+        anyhow::ensure!(
+            program.is_absolute() && is_executable(&program),
+            "managed provider {name:?} must name an absolute executable path"
+        );
+        Ok(Self { name, program })
+    }
+
     /// Find `marshal-launch-<name>` on `PATH`.
     pub fn find(name: &str) -> Result<ExternalBackend> {
         let path = std::env::var_os("PATH").unwrap_or_default();

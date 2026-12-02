@@ -115,6 +115,8 @@ fn managed_pulse_chain_joins_delivers_once_recovers_and_stops() {
             daemon.address.clone(),
             Some(daemon.hook_url.clone()),
         )
+        .with_providers([("pulse".into(), adapter.clone())].into())
+        .unwrap()
     };
     let request = StartLaunch {
         launch_id: launch_id.clone(),

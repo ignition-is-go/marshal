@@ -170,6 +170,12 @@ async fn main() -> Result<()> {
     // A listener that can't bind or stops is logged, and the daemon keeps
     // running, as it always has: the hooks fail quietly within their timeout
     // when nothing answers.
+    let providers = match std::env::var("MARSHAL_LAUNCH_PROVIDERS") {
+        Ok(value) => serde_json::from_str(&value)
+            .context("MARSHAL_LAUNCH_PROVIDERS must map provider names to executable paths")?,
+        Err(std::env::VarError::NotPresent) => Default::default(),
+        Err(error) => return Err(error).context("reading MARSHAL_LAUNCH_PROVIDERS"),
+    };
     let launches = std::env::var_os("MARSHAL_LAUNCH_STATE")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -201,13 +207,11 @@ async fn main() -> Result<()> {
                 .ok()
                 .filter(|value| !value.is_empty())
                 .or_else(|| marshal_launch::api::hook_url(&launch_address, hook_bind.port()).ok());
-            Arc::new(marshal_launch::api::Service::new(
-                state,
-                local,
-                launch_address,
-                hook_base,
-            ))
-        });
+            marshal_launch::api::Service::new(state, local, launch_address, hook_base)
+                .with_providers(providers)
+                .map(Arc::new)
+        })
+        .transpose()?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     {
         let hook_ctx = Arc::new(server.ctx());
@@ -276,6 +280,7 @@ Options:
 Environment:
   MARSHAL_BIND       WebSocket and MCP listen address (default {DEFAULT_BIND})
   MARSHAL_HOOK_BIND  HTTP hook listen address (default {DEFAULT_HOOK_BIND})
+  MARSHAL_LAUNCH_PROVIDERS  JSON map of managed provider names to absolute executable paths
   MARSHAL_VIEW_BIND  Optional loopback address for read-only Myko WebSocket
   MARSHAL_MCP_AUTH_BIND  Optional loopback address for authenticated MCP
   MARSHAL_MCP_AUTH_ISSUER  Trusted Auth0 issuer

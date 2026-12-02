@@ -36,6 +36,7 @@ listener's existing trust model.
 | `/launch/v1/start` | Launch ID, backend, typed intent, display name, preflight choice, join timeout, optional first task | Launch record |
 | `/launch/v1/get` | `{"launch_id":"launch-…"}` | Launch record with backend status and any observed task acknowledgment |
 | `/launch/v1/list` | `{}` | Launch records with their last recorded process state |
+| `/launch/v1/providers` | `{}` | Names of configured managed providers |
 | `/launch/v1/stop` | `{"launch_id":"launch-…"}` | Launch record |
 
 ```json
@@ -180,7 +181,14 @@ release boundaries.
 
 The launch API accepts a typed intent. Process intent selects `harness`, `cwd`,
 and backend `options`; Marshal resolves the executable and coordination wiring.
-Managed intent selects a provider-owned launch policy. The Pulse selection is:
+Managed intent selects a provider-owned launch policy. The daemon resolves
+managed launches through `MARSHAL_LAUNCH_PROVIDERS`, a JSON map from provider
+names to absolute adapter executable paths. For example, set
+`{"pulse":"/usr/local/bin/marshal-launch-pulse"}` to enable Pulse. The
+`backend` and `intent.provider` fields must name the same provider. An unset
+map exposes no managed providers.
+
+The Pulse adapter accepts this selector:
 
 ```json
 {
@@ -192,7 +200,7 @@ Managed intent selects a provider-owned launch policy. The Pulse selection is:
 }
 ```
 
-The same managed selector reaches the external backend inside `intent`.
+The provider validates the options. Marshal forwards them in `intent`.
 Marshal supplies the common launch id, label, shim version, and trusted
 `context` containing the daemon address and optional hook base. The selector
 accepts no executable, argv, environment map, endpoint, credential, or first
