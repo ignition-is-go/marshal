@@ -50,6 +50,22 @@ pub struct ExternalBackend {
 }
 
 impl ExternalBackend {
+    pub(crate) fn configured(name: String, program: PathBuf) -> Result<Self> {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && name != crate::address::LOCAL_BACKEND,
+            "invalid managed provider name {name:?}"
+        );
+        anyhow::ensure!(
+            program.is_absolute() && is_executable(&program),
+            "managed provider {name:?} must name an absolute executable path"
+        );
+        Ok(Self { name, program })
+    }
+
     /// Find `marshal-launch-<name>` on `PATH`.
     pub fn find(name: &str) -> Result<ExternalBackend> {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -215,6 +231,27 @@ impl LaunchBackend for ExternalBackend {
             Err(error) if error.downcast_ref::<UnknownVerb>().is_some() => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    fn submit_first_task(&self, handle: &str, idempotency_key: &str, task: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            receipt_id: String,
+        }
+        let receipt: Receipt = self.call(
+            "submit-first-task",
+            &json!({
+                "version": PROTOCOL_VERSION,
+                "handle": handle,
+                "idempotency_key": idempotency_key,
+                "task": task
+            }),
+        )?;
+        anyhow::ensure!(
+            !receipt.receipt_id.is_empty(),
+            "provider returned an empty task receipt"
+        );
+        Ok(receipt.receipt_id)
     }
 
     fn stop(&self, handle: &str) -> Result<StopReceipt> {

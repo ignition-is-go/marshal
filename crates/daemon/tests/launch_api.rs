@@ -73,37 +73,50 @@ esac
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
     ))
     .unwrap();
-    let start_daemon = || async {
-        let daemon = Daemon(
-            Command::new(env!("CARGO_BIN_EXE_marshal-daemon"))
+    let start_daemon = |configured: bool| {
+        let providers = configured.then(|| json!({"fixture": backend}).to_string());
+        let worker_path = &worker_path;
+        let root = &root;
+        async move {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_marshal-daemon"));
+            command
                 .env_clear()
-                .env("PATH", &worker_path)
+                .env("PATH", worker_path)
                 .env("FIXTURE", root.path())
                 .env("MARSHAL_LAUNCH_STATE", root.path().join("state"))
                 .env("MARSHAL_LAUNCH_ADDRESS", "ws://marshal.example:6155")
                 .env("MARSHAL_BIND", ws.to_string())
                 .env("MARSHAL_HOOK_BIND", hooks.to_string())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while tokio::net::TcpStream::connect(hooks).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                .stderr(Stdio::null());
+            if let Some(providers) = providers {
+                command.env("MARSHAL_LAUNCH_PROVIDERS", providers);
             }
-        })
-        .await
-        .unwrap();
-        daemon
+            let daemon = Daemon(command.spawn().unwrap());
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while tokio::net::TcpStream::connect(hooks).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            daemon
+        }
     };
-    let daemon = start_daemon().await;
+
     let base = format!("http://{hooks}");
     let request = StartLaunch {
-        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent::Pulse {
-            environment_id: "development".into(),
-            preset_id: "codex-account".into(),
-            workspace: marshal_launch::PulseWorkspace::Session {},
+        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent {
+            provider: "fixture".into(),
+            options: [
+                ("environment_id".into(), serde_json::json!("development")),
+                ("preset_id".into(), serde_json::json!("codex-account")),
+                (
+                    "workspace".into(),
+                    serde_json::json!({"provider":"session"}),
+                ),
+            ]
+            .into(),
         }),
         launch_id: marshal_launch::new_agent_id(),
         backend: "fixture".into(),
@@ -115,6 +128,31 @@ esac
     let key = LaunchKey {
         launch_id: request.launch_id.clone(),
     };
+    let unconfigured = start_daemon(false).await;
+    let providers: Vec<String> = api::call(&base, api::LIST_PROVIDERS_PATH, &json!({}))
+        .await
+        .unwrap();
+    assert!(providers.is_empty());
+    let error = api::call::<_, LaunchView>(&base, LAUNCH_PATH, &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not configured"));
+    assert!(!root.path().join("request-recover.json").exists());
+    drop(unconfigured);
+
+    let daemon = start_daemon(true).await;
+    let providers: Vec<String> = api::call(&base, api::LIST_PROVIDERS_PATH, &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(providers, ["fixture"]);
+    let request = StartLaunch {
+        intent: marshal_launch::LaunchIntent::Process {
+            harness: "claude".into(),
+            cwd: "/work".into(),
+            options: vec![],
+        },
+        ..request
+    };
     let uncertain: LaunchView = api::call(&base, LAUNCH_PATH, &request).await.unwrap();
     assert_eq!(uncertain.process, ProcessState::Unknown);
     assert!(uncertain.error.is_some());
@@ -122,13 +160,8 @@ esac
     let backend_request: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("request-launch.json")).unwrap())
             .unwrap();
-    assert_eq!(
-        backend_request["intent"],
-        json!({
-            "kind": "managed", "provider": "pulse", "environment_id": "development",
-            "preset_id": "codex-account", "workspace": {"provider": "session"}
-        })
-    );
+    assert_eq!(backend_request["intent"]["kind"], "process");
+    assert_eq!(backend_request["intent"]["harness"], "claude");
     assert_eq!(
         backend_request["context"]["daemon_address"],
         "ws://marshal.example:6155"
@@ -141,7 +174,7 @@ esac
     }
 
     drop(daemon);
-    let daemon = start_daemon().await;
+    let daemon = start_daemon(true).await;
     let observed: LaunchView = api::call(&base, GET_LAUNCH_PATH, &key).await.unwrap();
     assert_eq!(observed.process, ProcessState::Running);
 
@@ -179,11 +212,7 @@ esac
     let reconciled: LaunchView = api::call(&base, GET_LAUNCH_PATH, &key).await.unwrap();
     assert_eq!(reconciled.task, recovered.task);
     let different = StartLaunch {
-        intent: marshal_launch::LaunchIntent::Managed(marshal_launch::ManagedIntent::Pulse {
-            environment_id: "development".into(),
-            preset_id: "another-preset".into(),
-            workspace: marshal_launch::PulseWorkspace::Session {},
-        }),
+        name: "different worker".into(),
         ..request.clone()
     };
     let rejected = api::call::<_, LaunchView>(&base, LAUNCH_PATH, &different)
@@ -242,7 +271,7 @@ esac
 
     drop(daemon);
     lose_send_reply();
-    let _daemon = start_daemon().await;
+    let _daemon = start_daemon(true).await;
     register().await.unwrap().error_for_status().unwrap();
     let retry: LaunchView = api::call(&base, LAUNCH_PATH, &request).await.unwrap();
     assert_eq!(retry.task, uncertain_task);
