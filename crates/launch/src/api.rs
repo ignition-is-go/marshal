@@ -377,7 +377,8 @@ impl Service {
         if matches!(
             entry.view.process,
             ProcessState::Absent | ProcessState::Exited
-        ) {
+        ) && !matches!(entry.view.task, TaskState::ProviderDeliveryUncertain { .. })
+        {
             return Ok(());
         }
         if matches!(entry.request.intent, LaunchIntent::Managed(_)) {
