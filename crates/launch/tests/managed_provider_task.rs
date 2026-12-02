@@ -25,7 +25,7 @@ case "$1" in
         printf x >> "$state/starts"
         printf '{"version":3,"handle":"opaque-worker","host":"provider-host","cwd":"/remote","where":"provider"}'
         ;;
-    status) printf '{"version":3,"running":true}' ;;
+    status) printf '{"version":3,"running":false}' ;;
     submit-first-task)
         if [ ! -f "$state/first-receipt" ]; then
             cat > "$state/first-receipt"
@@ -78,6 +78,7 @@ esac
     );
 
     let recovered = service().start(request.clone()).await.unwrap();
+    assert_eq!(recovered.process, ProcessState::Exited);
     assert_eq!(recovered.session_id, None);
     assert_eq!(recovered.error, None);
     let delivered = TaskState::ProviderDelivered {
