@@ -95,8 +95,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     write_managed(&agents_path, MD_BEGIN, MD_END, &agents_block)?;
 
     println!("marshal wired into Codex:");
-    println!("  daemon      {ws}");
-    println!("  shim        {exe}");
+    println!("  server      {ws}");
+    println!("  client      {exe}");
     if !install_note.is_empty() {
         print!("{install_note}");
     }

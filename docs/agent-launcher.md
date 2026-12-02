@@ -1,32 +1,32 @@
 # Launch a worker through Marshal
 
-`marshal-launch` sends a request to the shared `marshal-daemon`. The daemon
+`marshal launch` sends a request to the shared `marshal-server`. The server
 keeps the launch record and asks the backend to start the worker. The worker's
-harness uses `marshal-shim` to register with the daemon, which can then deliver
+harness uses the Marshal client to register with the server, which can then deliver
 the first task to that session. See [Marshal terminology](../README.md#terminology) and
 [what runs where](../README.md#what-runs-where).
 
 ```text
-marshal-launch tmux codex --cwd ~/work/app --task "Run the failing test"
-marshal-launch ssh claude --cwd /home/agent/app --task "Run the failing test" -- --host build-03
-marshal-launch get launch-<uuid>
-marshal-launch list
-marshal-launch stop launch-<uuid>
+marshal launch tmux codex --cwd ~/work/app --task "Run the failing test"
+marshal launch ssh claude --cwd /home/agent/app --task "Run the failing test" -- --host build-03
+marshal launch get launch-<uuid>
+marshal launch list
+marshal launch stop launch-<uuid>
 ```
 
-The tmux backend starts the worker on the daemon host. For an SSH launch, the
-daemon runs `marshal-launch-ssh` as an adapter. The adapter uses the daemon
+The tmux backend starts the worker on the server host. For an SSH launch, the
+daemon runs `marshal-launch-ssh` as an adapter. The adapter uses the server
 service account's SSH access to invoke the worker-side helper. The helper starts
 a detached session using tmux. SSH carries process
-operations to the worker host. The worker's shim connects back to the daemon
+operations to the worker host. The worker's client connects back to the server
 over the advertised Marshal endpoints for registration and messaging.
-Install the same version of `marshal-launch-ssh` on the daemon's PATH
+Install the same version of `marshal-launch-ssh` on the server's PATH
 and on each target's login PATH. Set up the repo, harness login, and
 Marshal wiring on the target. SSH accepts `--oauth-token-file`
 after `--` when Claude needs to read a login token from a target file.
 Use `--daemon http://host:6156` or `MARSHAL_LAUNCH_API` to point the CLI
 at the launch API. A WebSocket URL selects the hook port of the
-same host. Configure `MARSHAL_LAUNCH_ADDRESS` on the daemon to advertise the
+same host. Configure `MARSHAL_LAUNCH_ADDRESS` on the server to advertise the
 WebSocket URL workers can reach and `MARSHAL_BASE_URL` for a custom hook URL.
 
 On macOS, Local Network privacy can prevent processes launched by an SSH

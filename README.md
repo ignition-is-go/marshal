@@ -9,14 +9,14 @@ peer messages.
 ## Terminology
 
 - **Marshal server** means the shared coordination service that agents connect
-  to. **Daemon** means the `marshal-daemon` process that runs that service.
-  **Daemon host** means the machine where that process runs.
-- **Harness** means the agent runtime, such as Codex or Claude Code. **Shim**
-  means its host-side Marshal integration, `marshal-shim`. The shim connects
+  to. **Server process** means the `marshal-server` process that runs that service.
+  **Server host** means the machine where that process runs.
+- **Harness** means the agent runtime, such as Codex or Claude Code. **Client**
+  means its host-side Marshal integration, `marshal-client`. The client connects
   the harness session to the server.
 - **Launch client** means the caller of the launch API. **Launch backend**
-  means the implementation the daemon uses to manage a worker process.
-  For the SSH backend, **SSH adapter** means the daemon-side
+  means the implementation the server uses to manage a worker process.
+  For the SSH backend, **SSH adapter** means the server-side
   `marshal-launch-ssh` invocation. **SSH helper** means the target-side
   invocation of the same binary.
 - **Worker** means the harness process started by a launch. **Worker host**
@@ -28,13 +28,13 @@ peer messages.
 | Component | Where it runs | What it does |
 | --- | --- | --- |
 | `marshal-server` | On the machine hosting the shared Marshal service, which can also run agents | Keeps the roster, routes messages, and serves the launch API. Its lifetime is independent of agent sessions. |
-| `marshal-client` | On an agent host, alongside the harness | Connects an agent session to the daemon. The harness integration runs the shim as an MCP subprocess, hook command, or bridge, depending on the harness. |
-| `marshal launch` | On the machine making the launch request | Calls the daemon's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
-| `marshal-launch-ssh` | On the daemon host and the SSH worker host | The daemon-side adapter connects over SSH. On the worker host, SSH invokes the same binary as a helper to manage the worker process. |
+| `marshal-client` | On an agent host, alongside the harness | Connects an agent session to the server. The harness integration runs the client as an MCP subprocess, hook command, or bridge, depending on the harness. |
+| `marshal launch` | On the machine making the launch request | Calls the server's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
+| `marshal-launch-ssh` | On the server host and the SSH worker host | The server-side adapter connects over SSH. On the worker host, SSH invokes the same binary as a helper to manage the worker process. |
 
-An agent can join the roster when its harness starts and connects to the daemon.
-For an SSH launch, the daemon starts the worker through the SSH helper first.
-The worker's shim then connects back to the daemon and registers the session.
+An agent can join the roster when its harness starts and connects to the server.
+For an SSH launch, the server starts the worker through the SSH helper first.
+The worker's client then connects back to the server and registers the session.
 See [Launch a worker through Marshal](docs/agent-launcher.md).
 
 Existing installations can continue to use `marshal-daemon`, `marshal-shim`,
@@ -52,9 +52,10 @@ cargo install marshal-shim
 cargo install marshal-tui
 ```
 
-This puts `marshal-shim` on your `PATH`, typically `~/.cargo/bin`. Download
-`marshal-daemon-x86_64-unknown-linux-gnu` from the [same release](https://github.com/ignition-is-go/marshal/releases/latest),
-make it executable, and install it as `marshal-daemon` on the server. The daemon is also available as a source build.
+The `marshal-shim` Cargo package installs both `marshal-client` and
+`marshal-shim` on your PATH. Download
+`marshal-server-x86_64-unknown-linux-gnu` from the [same release](https://github.com/ignition-is-go/marshal/releases/latest),
+make it executable, and install it as `marshal-server` on the server. The daemon is also available as a source build.
 
 ### 2. Start the daemon
 
@@ -63,10 +64,10 @@ foreground, in the background, or under a supervisor.
 
 ```bash
 # foreground in its own terminal
-marshal-daemon
+marshal-server
 
 # or backgrounded under your shell job control
-marshal-daemon &
+marshal-server &
 
 # or under your favorite supervisor (systemd user unit, launchd, tmux pane, ...)
 ```
@@ -228,9 +229,9 @@ curl -fsSL \
 On Windows x64, run this from PowerShell:
 
 ```powershell
-$download = Join-Path $env:TEMP 'marshal-shim.exe'
+$download = Join-Path $env:TEMP 'marshal-client.exe'
 Invoke-WebRequest `
-  -Uri 'https://github.com/ignition-is-go/marshal/releases/latest/download/marshal-shim-x86_64-pc-windows-gnu.exe' `
+  -Uri 'https://github.com/ignition-is-go/marshal/releases/latest/download/marshal-client-x86_64-pc-windows-gnu.exe' `
   -OutFile $download
 & $download codex-setup --daemon 'ws://<marshal-host>:6155'
 ```
@@ -452,7 +453,7 @@ Prime Agent ── marshal-prime-agent extension ─┘          └── marsh
                                                             (roster + event log)
 ```
 
-- **`marshal-daemon`** owns the live roster and the event log under `~/.local/state/marshal/events.jsonl`. One daemon serves every session that points its shim at it (local or remote). Run it under your favorite supervisor (or just `marshal-daemon &` in a terminal).
+- **`marshal-daemon`** owns the live roster and the event log under `~/.local/state/marshal/events.jsonl`. One daemon serves every session that points its shim at it (local or remote). Run it under your favorite supervisor (or just `marshal-server &` in a terminal).
 - **`marshal-shim`** is the per-session stdio MCP server Claude Code spawns. It announces the session to the daemon on connect, watches for inbound messages, and forwards them onto stdout as channel notifications.
 - **`marshal-pi`** is the in-process Pi extension that registers sessions, exposes native tools, and injects direct messages as steering input.
 - **`marshal-prime-agent`** is the in-process Prime Agent extension that registers conversations, exposes tools, and injects live direct messages.
