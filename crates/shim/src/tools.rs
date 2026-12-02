@@ -526,7 +526,7 @@ fn send_message_output(result: &SendMessageResult) -> Value {
     // returns, so `wake=unobserved` is an observation boundary, not a failure.
     let live_push = result.effective_live_push();
     let wake = result.effective_wake();
-    json!({
+    let mut output = json!({
         "message_id": result.message_id.0.as_ref(),
         "to_session_id": result.to_session_id.0.as_ref(),
         "sent_at": result.sent_at,
@@ -538,7 +538,12 @@ fn send_message_output(result: &SendMessageResult) -> Value {
         "delivered": true,
         "delivery": if result.delivered_live { "live" } else { "inbox" },
         "delivered_live": result.delivered_live,
-    })
+    });
+    if let Some(presentation) = &result.presentation {
+        output["summary"] = json!(presentation.sent_summary());
+        output["presentation"] = json!(presentation);
+    }
+    output
 }
 
 async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolError> {
@@ -1163,6 +1168,7 @@ mod tests {
             message_id: MessageId(Arc::from("message-1")),
             to_session_id: SessionId(Arc::from("recipient-1")),
             sent_at: 123,
+            presentation: None,
             live_push,
             wake,
             delivered_live,

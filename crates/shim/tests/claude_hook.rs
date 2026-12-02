@@ -112,6 +112,114 @@ fn additional_context(stdout: &str, event: &str) -> String {
     out["additionalContext"].as_str().unwrap().to_string()
 }
 
+fn successful_send_hook_input() -> String {
+    let result = serde_json::json!({
+        "persisted":true,"message_id":"receipt-message","to_session_id":"recipient-full-id",
+        "presentation":{
+            "messageId":"receipt-message","sentAt":1,
+            "from":{"sessionId":"itest-claude","nickname":"cedar-fox"},
+            "to":{"sessionId":"recipient-full-id","nickname":"calm-tern"}
+        }
+    });
+    serde_json::json!({
+        "session_id":"itest-claude","cwd":"/repo","tool_name":"mcp__marshal__send_message",
+        "tool_response":{"isError":false,"content":[{"type":"text","text":result.to_string()}]}
+    })
+    .to_string()
+}
+
+#[test]
+fn a_completed_send_receipt_is_not_lost_to_a_stalled_inbox_request() {
+    let input = successful_send_hook_input();
+    for harness in ["codex-hook", "claude-hook"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            assert!(request.starts_with(b"POST /hook/prompt-submit?"));
+        });
+        let start = Instant::now();
+        let stdout = run_hook_with_input(&[harness, "post-tool-use"], &base, None, &input);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "receipt missed native hook deadline"
+        );
+        let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            output["systemMessage"],
+            "Marshal · Sent to calm-tern · session recipien…"
+        );
+        assert!(output.get("hookSpecificOutput").is_none());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_completed_send_receipt_does_not_wait_out_the_native_timeout_acking_inbox_mail() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut request = vec![0; length];
+        reader.read_exact(&mut request).unwrap();
+        let reply = serde_json::json!({"version":1,"context":"private inbox context","messages":[{
+            "messageId":"incoming-message","sentAt":1,
+            "from":{"sessionId":"other-sender-full","nickname":"north-wren"},
+            "to":{"sessionId":"itest-claude","nickname":"cedar-fox"}
+        }]})
+        .to_string();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Marshal-Ack-V1: [\"incoming-message\"]\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+        stream.flush().unwrap();
+        let (mut ack, _) = listener.accept().unwrap();
+        ack.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut request = Vec::new();
+        let _ = ack.read_to_end(&mut request);
+        assert!(request.starts_with(b"POST /hook/ack "));
+    });
+    let started = Instant::now();
+    let stdout = run_hook_with_input(
+        &["codex-hook", "post-tool-use"],
+        &base,
+        None,
+        &successful_send_hook_input(),
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        output["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Marshal · Sent to calm-tern · session recipien…")
+    );
+    assert_eq!(
+        output["hookSpecificOutput"]["additionalContext"],
+        "private inbox context"
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn codex_hooks_route_by_the_active_descendant_thread() {
     let input = r#"{"session_id":"parent","cwd":"/repo","subagent":{"agent_id":"fork","agent_type":"default"}}"#;
