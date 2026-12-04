@@ -512,8 +512,15 @@ fn codex_child(codex: &str) -> Command {
 }
 
 fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
-    if launch_id_from_env().is_some() {
-        let daemon = crate::daemon_address();
+    let managed_launch = launch_id_from_env().is_some();
+    let daemon = if managed_launch {
+        crate::daemon_address()
+    } else {
+        crate::codex_setup::configured_daemon()
+            .context("reading the Marshal endpoint from Codex configuration")?
+            .unwrap_or_else(crate::daemon_address)
+    };
+    if managed_launch {
         let hook_base = crate::codex_hook::registration_base(&daemon);
         crate::codex_setup::check_launch_wiring(&daemon, &hook_base)
             .context("Codex launch requires working Marshal inbox wiring")?;
@@ -553,6 +560,7 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
     let cwd = std::env::current_dir().context("getting codex-run cwd")?;
     let thread_cwd = codex_thread_cwd(args, &cwd);
     let mut bridge_args = app_server.bridge_args.clone();
+    bridge_args.extend(["--daemon".to_owned(), daemon]);
     bridge_args.push("--ready-file".to_string());
     bridge_args.push(ready_file.to_string_lossy().into_owned());
     bridge_args.push("--launcher-state-file".to_string());
