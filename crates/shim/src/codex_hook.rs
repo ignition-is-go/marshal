@@ -152,7 +152,8 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
         && matches!(event, "SessionStart" | "UserPromptSubmit")
         && let Some(nickname) = context_nickname(context, sid)
     {
-        notices.push(format!("Marshal · {nickname}"));
+        let display_id: String = sid.chars().filter(|ch| !ch.is_control()).collect();
+        notices.push(format!("Marshal · {nickname} · session {display_id}"));
     }
     if let Some((_, receipts)) = &incoming {
         let notice = marshal_entities::received_summary(receipts);
@@ -357,7 +358,7 @@ mod receipt_tests {
         let output = hook_output("PostToolUse", "", &receipt().sent_summary()).unwrap();
         assert_eq!(
             output["systemMessage"],
-            "Marshal · Sent to calm-tern · session recipien…"
+            "Marshal · Sent to calm-tern · session recipient-full-id"
         );
         assert!(output.get("hookSpecificOutput").is_none());
         let combined = hook_output("UserPromptSubmit", "private context", "human receipt").unwrap();
