@@ -159,6 +159,11 @@ fn main() -> Result<()> {
             codex_bridge::run_codex(&rest)?;
             return Ok(());
         }
+        #[cfg(windows)]
+        Some("codex-server") => {
+            let rest: Vec<String> = argv.collect();
+            return codex_bridge::run_server_command(&rest);
+        }
         // Long-lived local half of Codex live delivery. Normally started by
         // `codex-run`; exposed as a subcommand so services and tests can run it
         // independently.
