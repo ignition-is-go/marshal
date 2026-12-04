@@ -416,6 +416,18 @@ that path. A fleet launcher or explicit wrapper command is stable across Codex
 updates and avoids recursion when `codex-run` delegates back to the real
 binary.
 
+## Reload Marshal MCP configuration
+
+When setup changes the Marshal MCP configuration, it requests a refresh from
+the running shared app-server for that Codex home. On Unix this uses the Codex
+daemon control socket. On Windows it uses Marshal's authenticated server
+connection. An externally managed Windows server follows its own reload
+procedure.
+
+Use `marshal-shim codex-setup --reload-mcp` to refresh the running server
+without editing configuration. Setup reports a rejected automatic reload as an
+error after saving the configuration.
+
 ## Platform boundary
 
 Linux and macOS use the Codex daemon and its Unix-domain control socket.

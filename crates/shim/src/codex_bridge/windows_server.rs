@@ -316,6 +316,14 @@ impl SharedServer {
     }
 }
 
+pub(super) fn owned_reload_request(home: &Path) -> Result<Option<super::Request>> {
+    let server = SharedServer::locate(home.to_path_buf())?;
+    server
+        .connection()?
+        .map(|connection| authenticated_request(&connection.endpoint, Some(&connection.token)))
+        .transpose()
+}
+
 pub(super) fn connect_or_start(codex: &str) -> Result<(Connection, PathBuf)> {
     let home = crate::codex_setup::codex_home(None)?;
     fs::create_dir_all(&home).context("creating CODEX_HOME")?;

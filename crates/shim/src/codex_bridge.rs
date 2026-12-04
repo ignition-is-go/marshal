@@ -2054,14 +2054,87 @@ fn required_value<'a>(it: &mut impl Iterator<Item = &'a String>, option: &str) -
         .with_context(|| format!("{option} requires a value"))
 }
 
+pub(crate) fn reload_mcp_for_home(home: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    let socket = app_server_control_socket(home);
+    #[cfg(windows)]
+    let request = windows_server::owned_reload_request(home)?;
+    #[cfg(unix)]
+    if !socket.try_exists()? {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let Some(request) = request else {
+        return Ok(false);
+    };
+
+    let expected_home = home.canonicalize()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            #[cfg(unix)]
+            let mut websocket = connect_unix_app_server(&socket).await?;
+            #[cfg(windows)]
+            let (mut websocket, _) =
+                connect_async_with_config(request, Some(app_server_websocket_config()), false)
+                    .await?;
+            let initialized = initialize_app_server(&mut websocket).await?;
+            let server_home = initialized["codexHome"]
+                .as_str()
+                .context("Codex app-server did not identify its home")?;
+            anyhow::ensure!(
+                Path::new(server_home).canonicalize()? == expected_home,
+                "Codex app-server belongs to a different Codex home"
+            );
+            write_rpc(
+                &mut websocket,
+                &json!({
+                    "id": 2, "method": "config/mcpServer/reload",
+                }),
+            )
+            .await?;
+            read_response(&mut websocket, 2).await?;
+            Ok(true)
+        })
+        .await
+        .context("timed out refreshing Codex MCP configuration")?
+    })
+}
+
+#[cfg(unix)]
+async fn connect_unix_app_server(socket: &Path) -> Result<WebSocketStream<tokio::net::UnixStream>> {
+    use tokio::net::UnixStream;
+
+    let stream = tokio::time::timeout(RPC_TIMEOUT, UnixStream::connect(socket))
+        .await
+        .context("timed out connecting to Codex app-server")?
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    let request = "ws://localhost/"
+        .into_client_request()
+        .context("building app-server WebSocket request")?;
+    let (websocket, _) = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client_async_with_config(request, stream, Some(app_server_websocket_config())),
+    )
+    .await
+    .context("timed out upgrading Codex app-server connection")?
+    .context("upgrading Codex app-server Unix socket to WebSocket")?;
+    Ok(websocket)
+}
+
+fn app_server_control_socket(home: &Path) -> PathBuf {
+    home.join("app-server-control")
+        .join("app-server-control.sock")
+}
+
 fn default_socket() -> PathBuf {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
         .unwrap_or_else(|| PathBuf::from(".codex"));
-    codex_home
-        .join("app-server-control")
-        .join("app-server-control.sock")
+    app_server_control_socket(&codex_home)
 }
 
 fn loopback_address(endpoint: &str) -> Result<SocketAddr> {
@@ -2225,22 +2298,7 @@ async fn monitor_registrations_over_unix(
     launcher: &Option<SharedLauncherState>,
     titles: &TitleObservations,
 ) -> Result<()> {
-    use tokio::net::UnixStream;
-
-    let stream = tokio::time::timeout(RPC_TIMEOUT, UnixStream::connect(socket))
-        .await
-        .context("timed out connecting to Codex app-server")?
-        .with_context(|| format!("connecting to {}", socket.display()))?;
-    let request = "ws://localhost/"
-        .into_client_request()
-        .context("building app-server WebSocket request")?;
-    let (mut websocket, _) = tokio::time::timeout(
-        RPC_TIMEOUT,
-        client_async_with_config(request, stream, Some(app_server_websocket_config())),
-    )
-    .await
-    .context("timed out upgrading Codex app-server connection")?
-    .context("upgrading Codex app-server Unix socket to WebSocket")?;
+    let mut websocket = connect_unix_app_server(socket).await?;
     monitor_registration_connection(
         &mut websocket,
         hook_base,
@@ -3072,7 +3130,7 @@ where
     unreachable!("turn polling is bounded by the caller's deadline")
 }
 
-async fn initialize_app_server<S>(websocket: &mut WebSocketStream<S>) -> Result<()>
+async fn initialize_app_server<S>(websocket: &mut WebSocketStream<S>) -> Result<Value>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -3091,9 +3149,9 @@ where
         }),
     )
     .await?;
-    let _ = read_response(websocket, 1).await?;
+    let initialized = read_response(websocket, 1).await?;
     write_rpc(websocket, &json!({ "method": "initialized" })).await?;
-    Ok(())
+    Ok(initialized)
 }
 
 async fn write_rpc<S>(websocket: &mut WebSocketStream<S>, value: &Value) -> Result<()>
