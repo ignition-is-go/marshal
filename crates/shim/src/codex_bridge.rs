@@ -2267,7 +2267,7 @@ where
             }
             _ = retry.tick() => {
                 let selected = if let Some(launcher) = launcher.as_ref() {
-                    launcher.lock().await.state.thread_id.clone()
+                    launcher.lock().await.state.recovery_thread_id().map(str::to_owned)
                 } else {
                     None
                 };
@@ -2301,7 +2301,12 @@ where
             }
         }
         let selected = if let Some(launcher) = launcher {
-            launcher.lock().await.state.thread_id.clone()
+            launcher
+                .lock()
+                .await
+                .state
+                .recovery_thread_id()
+                .map(str::to_owned)
         } else {
             None
         };
@@ -2490,13 +2495,14 @@ async fn try_pending_registration(
     let Some(registration) = pending.get(session_id).cloned() else {
         return;
     };
-    let binding = if let Some(launcher) = launcher {
-        launcher
-            .lock()
-            .await
-            .registration_binding(&registration.thread_id)
+    let (binding, project_title) = if let Some(launcher) = launcher {
+        let launcher = launcher.lock().await;
+        (
+            launcher.registration_binding(&registration.thread_id),
+            launcher.state.recovery_thread_id() == Some(registration.thread_id.as_str()),
+        )
     } else {
-        RegistrationBinding::Unscoped
+        (RegistrationBinding::Unscoped, false)
     };
     let agent_id = match &binding {
         RegistrationBinding::Unscoped => crate::codex_hook::agent_id_from_env(),
@@ -2518,7 +2524,7 @@ async fn try_pending_registration(
     .await
     .unwrap_or(None);
     if let Some(nickname) = nickname {
-        if matches!(binding, RegistrationBinding::Selected(_)) {
+        if project_title {
             decorations.insert(
                 registration.thread_id.clone(),
                 ThreadNameDecoration {
@@ -4029,6 +4035,58 @@ mod tests {
             .await
             .expect("reply to hook request");
         String::from_utf8(request).expect("UTF-8 hook request")
+    }
+
+    #[tokio::test]
+    async fn personal_launcher_decorates_its_active_fork() {
+        let hook = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let hook_base = format!("http://{}", hook.local_addr().unwrap());
+        let hook_request = tokio::spawn(async move {
+            let (stream, _) = hook.accept().await.unwrap();
+            read_http_request(stream).await
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = LauncherStateWriter::new(
+            directory.path().join("launcher.json"),
+            PathBuf::from("/work"),
+            Some("parent".into()),
+            None,
+        );
+        writer.state.active_thread_id = Some("fork".into());
+        let launcher = Some(Arc::new(tokio::sync::Mutex::new(writer)));
+        let mut pending = HashMap::from([(
+            "fork".to_owned(),
+            ThreadRegistration {
+                thread_id: "fork".into(),
+                cwd: "/work".into(),
+                name: Some("Fork title".into()),
+            },
+        )]);
+        let mut decorations = HashMap::new();
+
+        try_pending_registration(
+            &hook_base,
+            &mut pending,
+            &mut decorations,
+            "fork",
+            &launcher,
+        )
+        .await;
+
+        let request = tokio::time::timeout(Duration::from_secs(3), hook_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["session_id"], "fork");
+        assert_eq!(
+            decorations["fork"].current_name.as_deref(),
+            Some("Fork title")
+        );
+        assert!(!decorations.contains_key("parent"));
     }
 
     #[tokio::test]
