@@ -103,22 +103,26 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     println!("  config      {}", config_path.display());
     println!("  agents      {}", agents_path.display());
     println!();
-    println!("Restart Codex (or start a new session) to pick up the marshal MCP server + hooks.");
+    #[cfg(windows)]
+    if !no_install {
+        println!("Open a new PowerShell window to pick up the updated PATH.");
+    }
+    let launcher = if cfg!(windows) {
+        format!("& '{}'", exe.replace('\'', "''"))
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    println!("Launch Codex through Marshal to receive messages while idle.");
+    println!("  {launcher} codex-run");
     println!(
-        "The marshal TOOLS and the auto-inbox HOOKS both work immediately: codex-setup\n\
-         pre-trusts the marshal hooks for this install (Codex skips untrusted command\n\
-         hooks, and the desktop app has no trust bypass). If Codex ever reports them as\n\
-         untrusted (e.g. a Codex update changes the hook-trust hash), re-run codex-setup\n\
-         or trust the marshal hooks once in the app's hook settings."
+        "To resume your most recent conversation, exit its current TUI and run the following command."
     );
+    println!("  {launcher} codex-run resume --last");
     println!();
+    println!("Plain `codex` receives messages at prompt and tool boundaries.");
     println!(
-        "For immediate idle-session delivery, launch the CLI as:\n\
-         \n\
-           {exe} codex-run [CODEX_ARGS...]\n\
-         \n\
-         This attaches the TUI to a local Codex app-server and runs Marshal's\n\
-         wake bridge. Plain `codex` keeps hook-boundary inbox delivery."
+        "Setup pre-trusts the Marshal hooks. If Codex reports them as untrusted,\n\
+         rerun codex-setup or trust the Marshal hooks in Codex's hook settings."
     );
     Ok(())
 }
