@@ -152,7 +152,7 @@ fn a_completed_send_receipt_is_not_lost_to_a_stalled_inbox_request() {
         let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(
             output["systemMessage"],
-            "Marshal · Sent to calm-tern · session recipien…"
+            "Marshal · Sent to calm-tern · session recipient-full-id"
         );
         assert!(output.get("hookSpecificOutput").is_none());
         server.join().unwrap();
@@ -211,7 +211,13 @@ fn a_completed_send_receipt_does_not_wait_out_the_native_timeout_acking_inbox_ma
         output["systemMessage"]
             .as_str()
             .unwrap()
-            .contains("Marshal · Sent to calm-tern · session recipien…")
+            .contains("Marshal · Sent to calm-tern · session recipient-full-id")
+    );
+    assert!(
+        output["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Marshal · Received from north-wren · session other-sender-full")
     );
     assert_eq!(
         output["hookSpecificOutput"]["additionalContext"],
@@ -222,24 +228,25 @@ fn a_completed_send_receipt_does_not_wait_out_the_native_timeout_acking_inbox_ma
 
 #[test]
 fn codex_shows_the_current_nickname_at_start_and_prompt_submit() {
-    const CONTEXT: &str =
-        "<marshal_session nickname=\"calm-tern\" id=\"itest-claude\">Identity</marshal_session>\n";
+    const CONTEXT: &str = "<marshal_session nickname=\"calm-tern\" id=\"01a24219-3ab6-72c1-9ba9-df3b053bd47f\">Identity</marshal_session>\n";
+    const INPUT: &str =
+        r#"{"session_id":"01a24219-3ab6-72c1-9ba9-df3b053bd47f","cwd":"/tmp/proj"}"#;
     for (hook, event) in [
         ("session-start", "SessionStart"),
         ("prompt-submit", "UserPromptSubmit"),
     ] {
         let (base, _) = fake_hook_listener(CONTEXT);
-        let output = run_hook(&["codex-hook", hook], &base);
+        let output = run_hook_with_input(&["codex-hook", hook], &base, None, INPUT);
         assert_eq!(additional_context(&output, event), CONTEXT.trim_end());
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"],
-            "Marshal · calm-tern"
+            "Marshal · calm-tern · session 01a24219-3ab6-72c1-9ba9-df3b053bd47f"
         );
     }
     let (base, _) = fake_hook_listener(
         "<marshal_session nickname=\"other-tern\" id=\"other-thread\">Identity</marshal_session>",
     );
-    let output = run_hook(&["codex-hook", "prompt-submit"], &base);
+    let output = run_hook_with_input(&["codex-hook", "prompt-submit"], &base, None, INPUT);
     assert!(serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"].is_null());
 }
 
