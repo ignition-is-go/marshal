@@ -221,6 +221,29 @@ fn a_completed_send_receipt_does_not_wait_out_the_native_timeout_acking_inbox_ma
 }
 
 #[test]
+fn codex_shows_the_current_nickname_at_start_and_prompt_submit() {
+    const CONTEXT: &str =
+        "<marshal_session nickname=\"calm-tern\" id=\"itest-claude\">Identity</marshal_session>\n";
+    for (hook, event) in [
+        ("session-start", "SessionStart"),
+        ("prompt-submit", "UserPromptSubmit"),
+    ] {
+        let (base, _) = fake_hook_listener(CONTEXT);
+        let output = run_hook(&["codex-hook", hook], &base);
+        assert_eq!(additional_context(&output, event), CONTEXT.trim_end());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"],
+            "Marshal · calm-tern"
+        );
+    }
+    let (base, _) = fake_hook_listener(
+        "<marshal_session nickname=\"other-tern\" id=\"other-thread\">Identity</marshal_session>",
+    );
+    let output = run_hook(&["codex-hook", "prompt-submit"], &base);
+    assert!(serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"].is_null());
+}
+
+#[test]
 fn codex_hooks_route_by_the_active_descendant_thread() {
     let input = r#"{"session_id":"parent","cwd":"/repo","subagent":{"agent_id":"fork","agent_type":"default"}}"#;
     for input in [
