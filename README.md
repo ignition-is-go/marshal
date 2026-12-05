@@ -341,6 +341,9 @@ delivery and trust model.
 
 ## What you get
 
+See [Marshal interaction examples](docs/interaction-examples.md) for hook output,
+MCP tool calls, receipts, and the context an agent receives.
+
 Reads are MCP **resources**; writes are MCP **tools**. Every session has a
 daemon-assigned adjective-noun nickname that stays stable for that session.
 Address peers by nickname, full or unique-prefix session id, or operator
