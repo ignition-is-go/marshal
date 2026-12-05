@@ -231,11 +231,13 @@ bridge after the frontend exits. The same raw tmux attach command reopens the
 retained live thread without replaying the original prompt. Explicit managed
 stop ends that runtime; Ctrl+C still interrupts an active turn.
 
-Ordinary Linux and macOS invocations attach the TUI to Codex's managed app-server. On
-native Windows it supervises a per-TUI app-server on an ephemeral loopback-only
-port. The bridge starts an idle turn with the inbox as untrusted context. It
-acknowledges the batch after that turn completes successfully. Hooks still
-deliver messages at prompt and tool boundaries.
+Interactive launchers reuse a local Codex app-server. Linux and macOS use
+Codex's managed daemon. On Windows, Marshal starts an authenticated shared
+app-server for the current user and `CODEX_HOME` when one is needed. Closing a
+terminal leaves the shared server running. The bridge starts an idle turn with
+the inbox as untrusted context and acknowledges the batch after the turn
+completes successfully. Hooks also deliver messages at prompt and tool
+boundaries.
 The launcher waits for the bridge's lifecycle subscription before attaching
 the TUI, so `thread/started` registers new and resumed sessions on the Marshal
 roster before their first prompt. This registration-only path never consumes
@@ -246,10 +248,13 @@ title with its stable Marshal handle, for example
 user renames keep the handle and preserve the new title. The bridge does not
 name an empty thread, because doing so would prevent Codex from generating its
 normal title.
-When several Unix TUIs share the managed app-server, their bridges elect one
-wake leader; every bridge still observes lifecycle events, and leadership
-fails over automatically when a launcher exits. Windows app-servers are
-per-TUI, so their bridges do not share wake ownership.
+When several terminals share an app-server, their bridges elect one wake
+leader. Each bridge still observes lifecycle events. Wake leadership passes to
+another bridge when the leader exits.
+
+On Windows, use `marshal-shim codex-server status` to inspect the
+Marshal-managed server. Use `marshal-shim codex-server stop` to stop that
+server and its attached sessions for the current `CODEX_HOME`.
 
 #### 2. Make idle wake the default for interactive Codex
 
