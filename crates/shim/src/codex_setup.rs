@@ -149,6 +149,23 @@ fn validate_hook_base(base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn configured_daemon() -> anyhow::Result<Option<String>> {
+    daemon_from_codex_config(&codex_home(None)?.join("config.toml"))
+}
+
+fn daemon_from_codex_config(path: &Path) -> anyhow::Result<Option<String>> {
+    let config = match std::fs::read_to_string(path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let wiring = parse_wiring(&config)?;
+    Ok(wiring.mcp_servers["marshal"]["env"][crate::ADDRESS_ENV]
+        .as_str()
+        .filter(|address| !address.trim().is_empty())
+        .map(str::to_owned))
+}
+
 pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Result<()> {
     validate_hook_base(hook_base)?;
     let path = codex_home(None)?.join("config.toml");
@@ -161,16 +178,21 @@ pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Resu
     })
 }
 
+#[derive(serde::Deserialize)]
+struct Wiring {
+    #[serde(default)]
+    mcp_servers: serde_json::Value,
+    #[serde(default)]
+    hooks: serde_json::Value,
+}
+
+fn parse_wiring(config: &str) -> anyhow::Result<Wiring> {
+    toml_edit::de::from_str(config)
+        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))
+}
+
 fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Wiring {
-        #[serde(default)]
-        mcp_servers: serde_json::Value,
-        #[serde(default)]
-        hooks: serde_json::Value,
-    }
-    let wiring: Wiring = toml_edit::de::from_str(config)
-        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))?;
+    let wiring = parse_wiring(config)?;
     let mcp = &wiring.mcp_servers["marshal"];
     anyhow::ensure!(
         mcp["command"]
@@ -621,6 +643,27 @@ mod tests {
         );
         assert!(validate_hook_base("https://host:26156").is_err());
         assert!(validate_hook_base("http://host;false").is_err());
+    }
+
+    #[test]
+    fn codex_run_reads_the_endpoint_written_by_setup() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        assert_eq!(daemon_from_codex_config(&path).unwrap(), None);
+
+        let daemon = "ws://fixture:26155";
+        let hooks = hook_commands("marshal-shim", "http://fixture:26156", cfg!(windows));
+        write_managed(
+            &path,
+            CFG_BEGIN,
+            CFG_END,
+            &config_block("marshal-shim", daemon, &hooks),
+        )
+        .unwrap();
+        assert_eq!(
+            daemon_from_codex_config(&path).unwrap().as_deref(),
+            Some(daemon)
+        );
     }
 
     #[test]

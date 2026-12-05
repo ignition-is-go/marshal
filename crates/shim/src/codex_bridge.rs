@@ -512,8 +512,15 @@ fn codex_child(codex: &str) -> Command {
 }
 
 fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
-    if launch_id_from_env().is_some() {
-        let daemon = crate::daemon_address();
+    let managed_launch = launch_id_from_env().is_some();
+    let daemon = if managed_launch {
+        crate::daemon_address()
+    } else {
+        crate::codex_setup::configured_daemon()
+            .context("reading the Marshal endpoint from Codex configuration")?
+            .unwrap_or_else(crate::daemon_address)
+    };
+    if managed_launch {
         let hook_base = crate::codex_hook::registration_base(&daemon);
         crate::codex_setup::check_launch_wiring(&daemon, &hook_base)
             .context("Codex launch requires working Marshal inbox wiring")?;
@@ -553,6 +560,7 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
     let cwd = std::env::current_dir().context("getting codex-run cwd")?;
     let thread_cwd = codex_thread_cwd(args, &cwd);
     let mut bridge_args = app_server.bridge_args.clone();
+    bridge_args.extend(["--daemon".to_owned(), daemon]);
     bridge_args.push("--ready-file".to_string());
     bridge_args.push(ready_file.to_string_lossy().into_owned());
     bridge_args.push("--launcher-state-file".to_string());
@@ -2003,6 +2011,7 @@ fn short_host() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadRegistration {
     thread_id: String,
+    forked_from_id: Option<String>,
     cwd: String,
     name: Option<String>,
 }
@@ -2010,6 +2019,7 @@ struct ThreadRegistration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadNameDecoration {
     session_id: SessionId,
+    forked_from_id: Option<String>,
     nickname: String,
     current_name: Option<String>,
     name_hydrated: bool,
@@ -2259,7 +2269,7 @@ where
             }
             _ = retry.tick() => {
                 let selected = if let Some(launcher) = launcher.as_ref() {
-                    launcher.lock().await.state.thread_id.clone()
+                    launcher.lock().await.state.recovery_thread_id().map(str::to_owned)
                 } else {
                     None
                 };
@@ -2293,7 +2303,12 @@ where
             }
         }
         let selected = if let Some(launcher) = launcher {
-            launcher.lock().await.state.thread_id.clone()
+            launcher
+                .lock()
+                .await
+                .state
+                .recovery_thread_id()
+                .map(str::to_owned)
         } else {
             None
         };
@@ -2424,6 +2439,10 @@ fn thread_value_registration(thread: &Value) -> Option<ThreadRegistration> {
     let cwd = thread.get("cwd")?.as_str()?.to_string();
     Some(ThreadRegistration {
         thread_id,
+        forked_from_id: thread
+            .get("forkedFromId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         cwd,
         name: thread
             .get("name")
@@ -2482,13 +2501,14 @@ async fn try_pending_registration(
     let Some(registration) = pending.get(session_id).cloned() else {
         return;
     };
-    let binding = if let Some(launcher) = launcher {
-        launcher
-            .lock()
-            .await
-            .registration_binding(&registration.thread_id)
+    let (binding, project_title) = if let Some(launcher) = launcher {
+        let launcher = launcher.lock().await;
+        (
+            launcher.registration_binding(&registration.thread_id),
+            launcher.state.recovery_thread_id() == Some(registration.thread_id.as_str()),
+        )
     } else {
-        RegistrationBinding::Unscoped
+        (RegistrationBinding::Unscoped, false)
     };
     let agent_id = match &binding {
         RegistrationBinding::Unscoped => crate::codex_hook::agent_id_from_env(),
@@ -2510,11 +2530,12 @@ async fn try_pending_registration(
     .await
     .unwrap_or(None);
     if let Some(nickname) = nickname {
-        if matches!(binding, RegistrationBinding::Selected(_)) {
+        if project_title {
             decorations.insert(
                 registration.thread_id.clone(),
                 ThreadNameDecoration {
                     session_id: SessionId(Arc::from(session_id)),
+                    forked_from_id: registration.forked_from_id,
                     nickname,
                     current_name: registration.name.clone(),
                     name_hydrated: registration.name.is_some(),
@@ -2553,6 +2574,11 @@ async fn project_selected_thread_name<S>(
             }
         }
     }
+    let parent_nickname = decorations
+        .get(thread_id)
+        .and_then(|decoration| decoration.forked_from_id.as_deref())
+        .and_then(|id| decorations.get(id))
+        .map(|parent| parent.nickname.clone());
     let Some(decoration) = decorations
         .get_mut(thread_id)
         .filter(|decoration| decoration.name_hydrated)
@@ -2560,7 +2586,13 @@ async fn project_selected_thread_name<S>(
         return;
     };
     let current = decoration.current_name.as_deref();
-    if let Some(desired) = marshal_decorated_thread_name(current, &decoration.nickname)
+    let title = current.map(|name| {
+        let name = strip_marshal_thread_name_prefix(name, &decoration.nickname);
+        parent_nickname.as_deref().map_or(name, |nickname| {
+            strip_marshal_thread_name_prefix(name, nickname)
+        })
+    });
+    if let Some(desired) = marshal_decorated_thread_name(title, &decoration.nickname)
         && current != Some(desired.as_str())
     {
         match set_thread_name(websocket, thread_id, &desired, request_id).await {
@@ -3750,6 +3782,7 @@ mod tests {
             thread_registration(&notification),
             Some(ThreadRegistration {
                 thread_id: "child-thread".into(),
+                forked_from_id: None,
                 cwd: "/work/pulse".into(),
                 name: Some("auth refactor".into()),
             })
@@ -3764,15 +3797,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unnamed_threads_wait_for_native_titles_before_decoration() {
+    async fn title_decoration_preserves_native_names_and_replaces_inherited_nicknames() {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
-        for (native_name, expected) in [
-            (None, None),
-            (Some(""), Some("")),
+        for (native_name, parent, expected) in [
+            (None, None, None),
+            (Some(""), None, Some("")),
             (
                 Some("Fix login timeout"),
+                None,
                 Some("[sunny-summit] Fix login timeout"),
+            ),
+            (
+                Some("[parent-nickname] [draft] Fix login timeout"),
+                Some("parent"),
+                Some("[sunny-summit] [draft] Fix login timeout"),
             ),
         ] {
             let (client, server) = tokio::io::duplex(4096);
@@ -3808,11 +3847,22 @@ mod tests {
                 "thread".to_owned(),
                 ThreadNameDecoration {
                     session_id: SessionId(Arc::from("thread")),
+                    forked_from_id: parent.map(str::to_owned),
                     nickname: "sunny-summit".into(),
                     current_name: None,
                     name_hydrated: false,
                 },
             )]);
+            decorations.insert(
+                "parent".into(),
+                ThreadNameDecoration {
+                    session_id: SessionId(Arc::from("parent")),
+                    forked_from_id: None,
+                    nickname: "parent-nickname".into(),
+                    current_name: None,
+                    name_hydrated: true,
+                },
+            );
             let titles = tokio::sync::watch::channel(None).0;
             project_selected_thread_name(
                 &mut client,
@@ -3827,7 +3877,7 @@ mod tests {
             assert_eq!(
                 authority.await.unwrap().as_deref(),
                 expected,
-                "an empty native name must remain available for Codex automatic title generation"
+                "unexpected title for {native_name:?}"
             );
         }
     }
@@ -4021,6 +4071,59 @@ mod tests {
             .await
             .expect("reply to hook request");
         String::from_utf8(request).expect("UTF-8 hook request")
+    }
+
+    #[tokio::test]
+    async fn personal_launcher_decorates_its_active_fork() {
+        let hook = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let hook_base = format!("http://{}", hook.local_addr().unwrap());
+        let hook_request = tokio::spawn(async move {
+            let (stream, _) = hook.accept().await.unwrap();
+            read_http_request(stream).await
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = LauncherStateWriter::new(
+            directory.path().join("launcher.json"),
+            PathBuf::from("/work"),
+            Some("parent".into()),
+            None,
+        );
+        writer.state.active_thread_id = Some("fork".into());
+        let launcher = Some(Arc::new(tokio::sync::Mutex::new(writer)));
+        let mut pending = HashMap::from([(
+            "fork".to_owned(),
+            ThreadRegistration {
+                thread_id: "fork".into(),
+                forked_from_id: Some("parent".into()),
+                cwd: "/work".into(),
+                name: Some("Fork title".into()),
+            },
+        )]);
+        let mut decorations = HashMap::new();
+
+        try_pending_registration(
+            &hook_base,
+            &mut pending,
+            &mut decorations,
+            "fork",
+            &launcher,
+        )
+        .await;
+
+        let request = tokio::time::timeout(Duration::from_secs(3), hook_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["session_id"], "fork");
+        assert_eq!(
+            decorations["fork"].current_name.as_deref(),
+            Some("Fork title")
+        );
+        assert!(!decorations.contains_key("parent"));
     }
 
     #[tokio::test]
@@ -4768,7 +4871,7 @@ mod tests {
             connections[0].0.next().await.unwrap().unwrap();
             let registration = thread_registration(&notification).unwrap();
             pending.insert(registration.thread_id.clone(), registration);
-            pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), cwd:"/repo".into(), name:None });
+            pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), forked_from_id:None, cwd:"/repo".into(), name:None });
             try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone())).await;
             assert!(pending.contains_key("child"));
             assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
