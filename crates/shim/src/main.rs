@@ -14,6 +14,7 @@ mod channels;
 mod codex_bridge;
 mod codex_hook;
 mod codex_setup;
+mod grok_setup;
 mod link;
 mod mcp;
 mod session_discovery;
@@ -126,6 +127,20 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+        // Grok, including Cursor-hosted Grok. Tool and stop hooks inject mail.
+        // Idle wake is `watch` under Grok's monitor, armed by grok-setup's
+        // instructions. See `grok_setup`.
+        Some("grok-hook") => {
+            let ep = argv.next().unwrap_or_else(|| "post-tool-use".to_string());
+            let base = argv.next();
+            codex_hook::run_for(codex_hook::Harness::Grok, &ep, base.as_deref());
+            return Ok(());
+        }
+        Some("grok-setup") => {
+            let rest: Vec<String> = argv.collect();
+            grok_setup::run(&rest)?;
+            return Ok(());
+        }
         // Live inbox without the channels flag: Claude runs `marshal-shim watch
         // <session_id>` under its Monitor tool, and each message the daemon
         // hands back is printed as a Monitor event that wakes the session.
@@ -213,6 +228,9 @@ Commands:
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
   codex-setup   Wire Marshal into a Codex install (codex-setup --help for options)
+  grok-hook     Forward a Grok or Cursor hook:
+                grok-hook <session-start|session-end|pre-tool-use|post-tool-use|stop> [base-url]
+  grok-setup    Wire Marshal into Grok and Cursor (grok-setup --help for options)
   codex-run     Start Codex with Marshal live delivery
   codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
   codex-presence-observer  Observe one existing Linux runtime without waking it
@@ -296,9 +314,18 @@ async fn serve() -> Result<()> {
     // block. Adopting the same id the daemon's `/hook/*` endpoints receive
     // keeps shim + hooks on a single Session row; we hard-fail rather than
     // register under a synthetic id and silently break peer routing.
-    let is_codex = std::env::var("MARSHAL_HARNESS")
-        .map(|h| h.eq_ignore_ascii_case("codex"))
-        .unwrap_or(false);
+    let harness_env = std::env::var("MARSHAL_HARNESS").unwrap_or_default();
+    let harness_key = harness_env.to_ascii_lowercase();
+    // Codex and Grok both leave the mailbox with the hook session id. The MCP
+    // process is shared and is not that id, so callers pass asSession.
+    let is_codex = matches!(harness_key.as_str(), "codex" | "grok");
+    let harness_label: &'static str = if harness_key == "grok" {
+        "grok"
+    } else if is_codex {
+        "codex"
+    } else {
+        "claude"
+    };
 
     let (session_id, git_branch) = if is_codex {
         // Codex requests bind identity from host-provided params._meta.threadId.
@@ -507,6 +534,7 @@ async fn serve() -> Result<()> {
         pid,
         cwd: cwd.clone(),
         is_codex,
+        harness: harness_label,
         session: Arc::clone(&session),
         sessions_cell,
         rooms_cell,
@@ -533,7 +561,15 @@ async fn serve() -> Result<()> {
     // (its `session_id` here is a placeholder), so asserting it would tell the
     // agent the WRONG identity — defer to the authoritative <marshal_session>
     // block the latest hook injects. Claude's shim owns the real id.
-    let identity_line = if is_codex {
+    let identity_line = if harness_label == "grok" {
+        format!(
+            "You are a marshal-connected Grok session in {cwd}. Use the id from the latest \
+             <marshal_session> as `asSession` on writes and `?asSession=` on \
+             caller-relative reads. Direct messages arrive on PreToolUse, PostToolUse, and, \
+             when mail is waiting, Stop. While idle, arm a persistent monitor on \
+             `marshal-shim watch <id>` with that same id; each line it prints starts a turn."
+        )
+    } else if is_codex {
         format!(
             "You are a marshal-connected Codex session in {cwd}. Use the id from the latest \
              <marshal_session> as `asSession` on writes and `?asSession=` on \

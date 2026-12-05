@@ -138,7 +138,7 @@ fn codex_home(override_: Option<String>) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".codex"))
 }
 
-fn validate_hook_base(base: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_hook_base(base: &str) -> anyhow::Result<()> {
     let valid = base.strip_prefix("http://").is_some_and(|authority| {
         !authority.is_empty()
             && authority
@@ -233,7 +233,7 @@ fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::
 /// PATH, returning `(exe_path_for_config, summary_note)`. The Codex config then
 /// references a durable path instead of wherever the download ran from. Falls back
 /// to the current path (with a warning) if anything fails — setup still succeeds.
-fn install_self(src: &Path) -> (String, String) {
+pub(crate) fn install_self(src: &Path) -> (String, String) {
     let dir = match install_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -339,7 +339,7 @@ fn ensure_on_path(dir: &Path) -> String {
 
 /// TOML basic-string quote+escape (backslashes in Windows paths must be escaped).
 /// JSON string escaping is a valid TOML basic-string escape, so borrow serde_json's.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
 }
 
@@ -370,7 +370,7 @@ fn hook_commands(exe: &str, hook_base: &str, windows: bool) -> HookCmds {
     }
 }
 
-fn shell_quote_executable(exe: &str, windows: bool) -> String {
+pub(crate) fn shell_quote_executable(exe: &str, windows: bool) -> String {
     if windows {
         // Avoid quotes for simple paths. Codex delegates hooks to cmd.exe and
         // some Windows builds mishandle the nested outer+inner quote form even
@@ -507,7 +507,12 @@ fn hook_hash(event_label: &str, matcher: Option<&str>, command: &str, timeout: u
 }
 
 /// Replace (or append) the marker-delimited managed block in `path`.
-fn write_managed(path: &PathBuf, begin: &str, end: &str, body: &str) -> anyhow::Result<()> {
+pub(crate) fn write_managed(
+    path: &PathBuf,
+    begin: &str,
+    end: &str,
+    body: &str,
+) -> anyhow::Result<()> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let stripped = strip_block(&existing, begin, end);
     let mut out = stripped.trim_end().to_string();
