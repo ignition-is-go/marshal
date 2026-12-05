@@ -75,6 +75,8 @@ fn help_names_every_subcommand_and_exits() {
             "statusline",
             "codex-hook",
             "codex-setup",
+            "grok-hook",
+            "grok-setup",
             "codex-run",
             "codex-bridge",
             "MARSHAL_DAEMON_ADDRESS",

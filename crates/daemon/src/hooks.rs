@@ -295,6 +295,13 @@ fn session_identity(query: &str, cmd_ctx: &CommandContext, sid: &str) -> String 
              ?asSession= on caller-relative reads. Host-provided MCP thread metadata takes \
              precedence over tool arguments.</marshal_session>\n"
         )
+    } else if q.get("harness").map(String::as_str) == Some("grok") {
+        format!(
+            "<marshal_session nickname=\"{nick}\" id=\"{sid}\">Current session identity. \
+             Use id as asSession on writes and ?asSession= on caller-relative reads. \
+             While idle, a Grok monitor on `marshal-shim watch {sid}` wakes this session \
+             when mail arrives.</marshal_session>\n"
+        )
     } else {
         format!(
             "<marshal_session nickname=\"{nick}\" id=\"{sid}\">Marshal tools attach this \
@@ -412,7 +419,10 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
     };
 
     let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid);
-    let mut context = if parse_query(query).get("harness").map(String::as_str) == Some("codex") {
+    let mut context = if matches!(
+        parse_query(query).get("harness").map(String::as_str),
+        Some("codex" | "grok")
+    ) {
         session_identity(query, &cmd_ctx, &sid)
     } else {
         String::new()
@@ -1025,6 +1035,22 @@ mod tests {
         let (session, ids) = outcome.deferred_ack.unwrap();
         ack_surfaced(&ctx, &session, ids);
         assert!(handle_prompt_submit(query, body, &ctx).receipts.is_empty());
+    }
+
+    #[test]
+    fn grok_prompt_submit_carries_the_session_id_and_idle_watch() {
+        use myko_server::MykoServer;
+
+        marshal_entities::link();
+        let server = MykoServer::builder().build();
+        let ctx = Arc::new(server.ctx());
+        let query = "host=fixture&operator=fixture&harness=grok&ack=client&format=json-v1";
+        let body = br#"{"session_id":"grok-session","cwd":"/repo"}"#;
+        let outcome = handle_prompt_submit(query, body, &ctx);
+        assert!(outcome.receipts.is_empty());
+        assert!(outcome.body.contains("id=\"grok-session\""));
+        assert!(outcome.body.contains("asSession"));
+        assert!(outcome.body.contains("marshal-shim watch grok-session"));
     }
 
     #[test]
