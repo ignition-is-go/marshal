@@ -30,18 +30,21 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut daemon: Option<String> = None;
     let mut home_override: Option<String> = None;
     let mut no_install = false;
+    let mut reload_mcp = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--daemon" => daemon = it.next().cloned(),
             "--codex-home" => home_override = it.next().cloned(),
             "--no-install" => no_install = true,
+            "--reload-mcp" => reload_mcp = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: marshal-shim codex-setup [--daemon ws://host:6155] [--codex-home DIR] [--no-install]\n\
+                    "usage: marshal-shim codex-setup [--daemon ws://host:6155] [--codex-home DIR] [--no-install] [--reload-mcp]\n\
                      \n\
                      Setup installs persistent per-user binaries and adds the launcher\n\
-                     directory to PATH. --no-install wires up the binary at its current path."
+                     directory to PATH. --no-install wires up the binary at its current path.\n\
+                     --reload-mcp refreshes the running app-server without changing configuration."
                 );
                 return Ok(());
             }
@@ -49,14 +52,36 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
+    let home = codex_home(home_override)?;
+    if reload_mcp {
+        anyhow::ensure!(
+            daemon.is_none() && !no_install,
+            "--reload-mcp only accepts --codex-home"
+        );
+        if crate::codex_bridge::reload_mcp_for_home(&home)? {
+            println!("Requested MCP refresh on the running Codex app-server.");
+        } else {
+            println!("No supported shared Codex app-server is running for this home.");
+        }
+        return Ok(());
+    }
+    let config_path = home.join("config.toml");
+    let previous = match std::fs::read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let previous_wiring = parse_wiring(&previous).ok();
+    let previous_mcp = previous_wiring
+        .as_ref()
+        .map(|wiring| &wiring.mcp_servers["marshal"]);
+
     let ws = daemon
         .or_else(|| std::env::var(crate::ADDRESS_ENV).ok())
         .or_else(crate::read_address_from_config_file)
         .unwrap_or_else(|| "ws://localhost:6155".to_string());
     let hook_base = crate::codex_hook::registration_base(&ws);
     validate_hook_base(&hook_base)?;
-
-    let home = codex_home(home_override)?;
     std::fs::create_dir_all(&home)?;
 
     // Install to a stable per-user location so the config references a durable
@@ -76,7 +101,6 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let exe = &install.launcher;
     let install_note = &install.note;
 
-    let config_path = home.join("config.toml");
     let agents_path = home.join("AGENTS.md");
 
     // The exact command strings Codex will run (and hash). Quote the executable
@@ -94,6 +118,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let hooks = hook_commands(exe, &hook_base, cfg!(windows));
     let block =
         config_block(&install.mcp, &ws, &hooks) + trust_block(&config_path, &hooks).as_str();
+    let next_wiring = parse_wiring(&block)?;
+    let mcp_changed = previous_mcp != Some(&next_wiring.mcp_servers["marshal"]);
     write_managed(&config_path, CFG_BEGIN, CFG_END, &block)?;
     let agents_block = format!(
         "{AGENTS_BLOCK}\n{}\n",
@@ -110,9 +136,16 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     println!("  config      {}", config_path.display());
     println!("  agents      {}", agents_path.display());
     println!();
-    println!("Restart Codex (or start a new session) to pick up the marshal MCP server + hooks.");
+    if mcp_changed {
+        use anyhow::Context;
+        if crate::codex_bridge::reload_mcp_for_home(&home).context(
+            "Codex configuration was saved, but MCP reload failed. Retry with codex-setup --reload-mcp",
+        )? {
+            println!("Requested MCP refresh on the running Codex app-server.");
+        }
+    }
     println!(
-        "The marshal TOOLS and the auto-inbox HOOKS both work immediately: codex-setup\n\
+        "For new Codex sessions, codex-setup\n\
          pre-trusts the marshal hooks for this install (Codex skips untrusted command\n\
          hooks, and the desktop app has no trust bypass). If Codex ever reports them as\n\
          untrusted (e.g. a Codex update changes the hook-trust hash), re-run codex-setup\n\
