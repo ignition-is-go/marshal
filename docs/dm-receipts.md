@@ -23,7 +23,8 @@ The completed recipient comes from the daemon result. `Sent` does not mean the r
 
 ## Presentation data
 
-`SendMessageResult.presentation` is optional for compatibility with older daemons. It contains a `MessageReceipt` with the message ID, both participants' full session IDs and nicknames, and the send timestamp. Receipts display the full session ID. The existing message body is not copied into this metadata.
+`SendMessageResult.presentation` is optional for compatibility with older daemons. It contains a `MessageReceipt` with the message ID, both participants' full session IDs and nicknames, and the send timestamp. The Rust shim and daemon receipts display the full session ID. The TypeScript
+native integrations can abbreviate IDs in compact views. The existing message body is not copied into this metadata.
 
 The MCP shim retains its first parseable JSON text block and existing result fields. When presentation is available, that JSON also includes `summary` and `presentation`. Object results additionally expose the same data through MCP `structuredContent`. Generic MCP clients still control their tool-call headers.
 
