@@ -3,7 +3,7 @@
 These examples follow one direct message from a Codex sender to a Codex recipient.
 Names, IDs, and message text are synthetic. The terminal examples show the Codex
 TUI. Desktop and IDE clients control their own presentation. See the
-[harness gallery](harness-gallery.md) for screenshots of synthetic fixtures.
+[harness gallery](harness-gallery.md) for end-to-end terminal captures with synthetic messages.
 
 ## Session identity and hook timing
 
