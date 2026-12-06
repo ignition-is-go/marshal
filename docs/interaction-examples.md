@@ -7,12 +7,17 @@ TUI. Desktop and IDE clients control their own presentation. See the
 
 ## Session identity and hook timing
 
-| Codex hook | What Marshal does |
-| --- | --- |
-| `SessionStart` | Registers the thread and supplies its Marshal identity. |
-| `UserPromptSubmit` | Refreshes identity and checks the inbox before the user turn. |
-| `PreToolUse` and `PostToolUse` | Refresh identity and check the inbox at tool boundaries. A successful Marshal send can also produce a receipt at `PostToolUse`. |
-| `SessionEnd` | Reports the session end to Marshal. Managed runtime presence follows the app-server lifecycle. |
+| Codex hook | What Marshal does | Terminal notice |
+| --- | --- | --- |
+| `SessionStart` | Registers the thread and supplies its Marshal identity. | The local nickname and full session ID, plus any incoming receipts. |
+| `UserPromptSubmit` | Refreshes identity and checks the inbox before the user turn. | Incoming receipts. |
+| `PreToolUse` | Refreshes identity and checks the inbox before a tool call. | Incoming receipts. |
+| `PostToolUse` | Refreshes identity and checks the inbox after a tool call. | Incoming receipts and the receipt for a successful Marshal send. |
+| `SessionEnd` | Reports the session end to Marshal. Managed runtime presence follows the app-server lifecycle. | |
+
+Marshal sends model context as `additionalContext` and terminal notices as
+`systemMessage`. A prompt or tool hook can supply updated context without
+adding a Marshal notice to the transcript.
 
 The agent receives an identity block like this. Use the full ID from the latest
 block as `asSession` on writes and on caller-relative resource reads. Codex
