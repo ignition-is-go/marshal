@@ -18,6 +18,7 @@ They use a local fixture in place of a hosted model provider.
 | Claude Code 2.1.268 | Inbox hook on the next user prompt | `47c7627e-bd0a-4068-b8c1-5ef109d9485e` | `01a24a28-2965-77f1-be51-e36d826d968b` |
 | Pi 0.84.0 | Idle live push, receipt reported `delivered` | `pi-8b253d637b36` | `01a24a24-0427-7111-bfcd-00792105a69f` |
 | Prime Agent 0.7.0 | Idle live push, receipt reported `delivered` | `01a24a25-a7c8-7599-b479-154a1b88eea1` | `01a24a25-ae3f-7f41-aae6-4bfdb8398ba4` |
+| OpenCode 1.17.11 | Idle live push, receipt reported `delivered` | `ses_db5bee285ffej3in8Vzb78SE69` | `01a24a41-47ec-70c2-ac2a-15685121a7b4` |
 
 ## Codex
 
@@ -51,8 +52,15 @@ integration.
 
 ## OpenCode
 
-OpenCode 1.17.11 stalled during startup in the isolated capture environment
-before the initial fixture turn. Delivery remains unverified for OpenCode.
+OpenCode ran the Marshal plugin from a source checkout. The capture shows the
+incoming toast, the injected message, and the reply in the live terminal.
+OpenCode started the receiving turn without another user prompt. The toast
+shows a sender ID prefix. The full sender ID from the send receipt is
+`4ca38223-eca7-44e4-b06b-10da95a2e1e4`.
+
+![OpenCode terminal showing the Marshal toast, injected message, and automatically triggered reply](images/interaction/opencode.png)
+
+[Install the Marshal plugin from source](../plugins/marshal-opencode/README.md#install)
 
 ## Refreshing the evidence
 
