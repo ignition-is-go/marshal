@@ -2,27 +2,30 @@
 
 These captures show real Linux harness sessions delivering a synthetic direct
 message through an isolated Marshal v0.64.0 daemon. The sender called
-`send_message` through the released Marshal shim over MCP. The daemon
-returned `persisted: true` for each message. The recipient harness sent the
+`send_message` through the Marshal shim over MCP. The daemon returned
+`persisted: true` for each message. The recipient harness sent the
 message text to a local model fixture, which returned the visible reply only
 after finding the expected message in the actual request.
 
-The PNGs render the terminal buffers captured from those running sessions.
+The Codex PNG shows the running terminal window. The other PNGs render
+terminal buffers captured from the running sessions.
 The message, sender identities, and response are test data. These runs cover
 delivery into the harness's model request and display of the completed turn.
 They use a local fixture in place of a hosted model provider.
 
 | Harness | Delivery exercised | Recipient session ID | Marshal message ID |
 | --- | --- | --- | --- |
-| Codex 0.174.0 | Inbox hook on the next user prompt | `01a24a23-5980-7713-9eaf-201b5abe682b` | `01a24a23-5c1d-7640-a5bf-b19377f7790e` |
+| Codex 0.174.0 | Inbox hook on the next user prompt | `01a24a3f-5269-73f1-9cb4-92ad15fc75d9` | `01a24a3f-54e9-7f22-bf89-abd9bdc20db0` |
 | Claude Code 2.1.268 | Inbox hook on the next user prompt | `47c7627e-bd0a-4068-b8c1-5ef109d9485e` | `01a24a28-2965-77f1-be51-e36d826d968b` |
 | Pi 0.84.0 | Idle live push, receipt reported `delivered` | `pi-8b253d637b36` | `01a24a24-0427-7111-bfcd-00792105a69f` |
 | Prime Agent 0.7.0 | Idle live push, receipt reported `delivered` | `01a24a25-a7c8-7599-b479-154a1b88eea1` | `01a24a25-ae3f-7f41-aae6-4bfdb8398ba4` |
 
 ## Codex
 
-The terminal shows the receiving hook with the sender's nickname and full
-session ID. The next user prompt triggered this run with `--no-daemon`.
+The startup hook shows the local nickname and full session ID once. The next
+user prompt after the send shows the receipt with the sender’s nickname and
+full session ID. This run uses a development build of the shim and the Codex
+TUI with `--no-daemon`.
 
 ![Codex terminal showing the Marshal receiving hook and the subsequent reply](images/interaction/codex.png)
 
