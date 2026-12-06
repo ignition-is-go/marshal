@@ -341,10 +341,10 @@ delivery and trust model.
 
 ## What you get
 
-See the [harness screenshot gallery](docs/harness-gallery.md) for synthetic
-examples across Codex, Claude Code, Pi, Prime Agent, and OpenCode. The [interaction
-guide](docs/interaction-examples.md) shows the hook payloads, tool calls, and
-context an agent receives.
+The [end-to-end harness gallery](docs/harness-gallery.md) shows real terminal
+captures and Marshal send receipts from runs with synthetic messages. The
+[interaction guide](docs/interaction-examples.md) shows the hook payloads, tool
+calls, and context an agent receives.
 
 Reads are MCP **resources**; writes are MCP **tools**. Every session has a
 daemon-assigned adjective-noun nickname that stays stable for that session.
