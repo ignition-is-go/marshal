@@ -52,7 +52,7 @@ function sessionLabel(peer: Peer): string {
   return oneLine(peer.sessionId) || "unavailable";
 }
 
-export function incomingSummary(details: IncomingDetails): string {
+function formatIncoming(details: IncomingDetails, showSessionId: boolean): string {
   const groups = new Map<string | symbol, { peer: Peer; count: number }>();
   details.messages.forEach((message) => {
     const key = message.from.sessionId ?? Symbol();
@@ -60,9 +60,18 @@ export function incomingSummary(details: IncomingDetails): string {
     if (group) group.count++;
     else groups.set(key, { peer: message.from, count: 1 });
   });
-  return [...groups.values()].map(({ peer, count }) =>
-    `Marshal · ${count === 1 ? "Message" : `${count} messages`} from ${peerLabel(peer)}`,
-  ).join("\n") || "Marshal · Message received · session unavailable";
+  return [...groups.values()].map(({ peer, count }) => {
+    const summary = `Marshal · ${count === 1 ? "Message" : `${count} messages`} from ${peerLabel(peer)}`;
+    return showSessionId ? `${summary}\nsession ${sessionLabel(peer)}` : summary;
+  }).join("\n") || "Marshal · Message received · session unavailable";
+}
+
+export function incomingSummary(details: IncomingDetails): string {
+  return formatIncoming(details, false);
+}
+
+export function incomingNotice(details: IncomingDetails): string {
+  return formatIncoming(details, true);
 }
 
 export function incomingFromPush(meta: NotifyChannelMeta): IncomingDetails {

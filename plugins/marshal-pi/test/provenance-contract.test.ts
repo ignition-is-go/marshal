@@ -50,7 +50,11 @@ test("each transcript uses sender provenance on receive and recipient provenance
     prime.sentSummary(details),
     opencode.sendResultText(sent).split("\n")[0],
   ]).toEqual([outbound, outbound, outbound]);
-  expect(opencode.incomingSummary(push)).toContain(`session ${sender.sessionId}`);
+  expect([
+    pi.incomingNotice(pi.incomingFromPush(push)),
+    prime.incomingNotice(prime.incomingFromPush(push)),
+    opencode.incomingSummary(push),
+  ]).toEqual(Array(3).fill(`${inbound}\nsession ${sender.sessionId}`));
   expect(opencode.sendResultText(sent)).toContain(`session ${recipient.sessionId}`);
 });
 

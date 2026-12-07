@@ -11,7 +11,7 @@ A receipt shows the peer's nickname, reported host, and operator. The host and o
 Marshal · Received from cedar-fox · host fixture-sender-15 · operator gallery@example.invalid
 ```
 
-When the harness supports expansion, the full session ID is in the expanded view. Plain-text receipts show the full ID with the provenance. Incoming batches group receipts by the sender's exact session ID.
+When the harness supports expansion, the full session ID is in the expanded view. Plain-text receipts, including notifications, show the full ID with the provenance. Incoming batches group receipts by the sender's exact session ID.
 
 Native tool renderers show `Marshal · Sending to <address>` while a send is pending. An address can be a nickname, operator, or ID prefix, so an exact recipient ID may not be known until the daemon resolves it. A completed successful send uses:
 

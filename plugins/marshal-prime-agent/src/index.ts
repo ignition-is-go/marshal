@@ -22,7 +22,7 @@
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
-import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingSummary, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
+import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotice, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
 
 import { MarshalDaemon } from "./daemon.ts";
 import { pullForTurn } from "./inbox-pull.ts";
@@ -99,7 +99,7 @@ async function init(pi: ExtensionAPI) {
     daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
 
     if (sessionCtx?.hasUI) {
-      sessionCtx.ui.notify(incomingSummary(incomingFromPush(meta)), "info");
+      sessionCtx.ui.notify(incomingNotice(incomingFromPush(meta)), "info");
     }
 
     const text = meta.body ? `new message from ${who} [response_required=${meta.response_required ?? false}]: ${meta.body}` : undefined;
