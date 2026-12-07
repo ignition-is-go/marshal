@@ -1170,6 +1170,7 @@ async fn run_tcp_tui_proxy(
                     handshake::server::{ErrorResponse, Request, Response},
                     http::{StatusCode, header::AUTHORIZATION},
                 };
+                #[allow(clippy::result_large_err)] // Tungstenite requires this callback error type.
                 let check = move |request: &Request, response: Response| {
                     let Some(expected) = proxy_token.as_deref() else {
                         return Ok(response);
