@@ -5,7 +5,7 @@ import type { SendMessageResult } from "../src/entities.js";
 describe("supported OpenCode receipt surfaces", () => {
   test("incoming toast uses metadata and hides the body", () => {
     const text = incomingSummary({ from_session: "sender-123456789", from_nickname: "helpful-otter", body: "private body" });
-    expect(text).toBe("Marshal · Message from helpful-otter · session sender-1…");
+    expect(text).toBe("Marshal · Message from helpful-otter\nsession sender-123456789");
     expect(text).not.toContain("private body");
     expect(incomingSummary({ from_nickname: "nickname-without-id" })).toContain("session unavailable");
   });
@@ -21,12 +21,12 @@ describe("supported OpenCode receipt surfaces", () => {
       },
     };
     const text = sendResultText(result);
-    expect(text).toStartWith("Marshal · Sent to steady-fox · session recipien…");
+    expect(text).toStartWith("Marshal · Sent to steady-fox\nsession recipient-987654321");
     expect(text).toContain("sender-123456789");
     expect(text).toContain("recipient-987654321");
     expect(text).toContain("persisted=true; live_push=failed; wake=unobserved");
     const legacy = sendResultText({ ...result, presentation: undefined });
-    expect(legacy).toContain("Sent to agent · session recipien…");
+    expect(legacy).toContain("Sent to agent\nsession recipient-987654321");
     expect(legacy).not.toContain("steady-fox");
   });
 });

@@ -17,6 +17,7 @@
 // simply doesn't exist here.
 
 import { ConnectionStatus, MykoClient } from "@myko/core";
+import { sessionDescription } from "./presentation.js";
 import type { MEvent } from "@myko/core";
 
 import {
@@ -343,7 +344,7 @@ export class MarshalDaemon {
   /** One-line render of a message for the read-history tool, with its id so the
    *  caller can ack it. */
   formatMessageLine(m: MessageView): string {
-    return `- [${m.messageId}] ${this.senderLabel(m.fromSessionId)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
+    return `- [${m.messageId}] ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
   }
 
   drainInbox(sessionId: string): Promise<string | null> {
@@ -407,11 +408,11 @@ export class MarshalDaemon {
   private renderInbox(messages: MessageView[]): string {
     if (messages.length === 1) {
       const m = messages[0];
-      return `new message from ${this.senderLabel(m.fromSessionId)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
+      return `new message from ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
     }
     const lines = [`${messages.length} new messages from sibling agents:`];
     for (const m of messages) {
-      lines.push(`- ${this.senderLabel(m.fromSessionId)} [response_required=${m.responseRequired ?? false}]: ${m.body}`);
+      lines.push(`- ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`);
     }
     return lines.join("\n");
   }
@@ -444,12 +445,18 @@ export class MarshalDaemon {
       .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
   }
 
-  private senderLabel(sessionId: string): string {
-    const nick = this.nicknameFor(sessionId);
-    const s = this.roster.find((r) => r.id === sessionId);
-    if (!s) return nick;
-    const ctx = [s.operator, s.host?.name].filter(Boolean).join("@");
-    return ctx ? `${nick} (${ctx})` : nick;
+  private senderLabel(message: MessageView): string {
+    const sessionId = message.fromSessionId;
+    if (message.fromParticipant?.sessionId === sessionId) {
+      return sessionDescription(message.fromParticipant);
+    }
+    const session = this.roster.find((row) => row.id === sessionId);
+    return sessionDescription({
+      sessionId,
+      nickname: this.nicknameFor(sessionId),
+      host: session?.host?.name,
+      operator: session?.operator,
+    });
   }
 
   private ensureLivenessTimer(): void {

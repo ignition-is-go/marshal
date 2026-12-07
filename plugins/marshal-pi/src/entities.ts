@@ -17,6 +17,7 @@ import type {
   BroadcastMessageResult,
   JoinRoomResult,
   LeaveRoomResult,
+  MessageParticipant,
   MessageView,
   ReadMessagesArgs,
   ReadMessagesResult,
@@ -73,6 +74,7 @@ export interface NotifyChannelMeta {
   message_id?: string;
   from_session?: string;
   from_nickname?: string;
+  from_participant?: MessageParticipant;
   to_session?: string;
   response_required?: boolean;
   /** A preview capped at `CONTEXT_BODY_MAX_CHARS`; see `body_truncated`. */

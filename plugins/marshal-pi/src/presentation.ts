@@ -1,12 +1,9 @@
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentToolResult, MessageRenderer } from "@earendil-works/pi-coding-agent";
-import type { MessageReceipt, MessageView } from "./generated/index.ts";
+import type { MessageParticipant, MessageReceipt, MessageView } from "./generated/index.ts";
 import type { NotifyChannelMeta } from "./entities.ts";
 
-interface Peer {
-  sessionId?: string;
-  nickname?: string;
-}
+type Peer = Partial<MessageParticipant>;
 
 export interface IncomingMessage {
   messageId?: string;
@@ -30,40 +27,52 @@ export interface SendDetails {
   wake: string;
 }
 
-function oneLine(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim();
+function oneLine(value: unknown): string {
+  return typeof value === "string"
+    ? value.replace(/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, "")
+    : "";
 }
 
-function shortSession(sessionId: string): string {
-  const characters = [...oneLine(sessionId)];
-  return characters.length > 8 ? characters.slice(0, 8).join("") + "…" : characters.join("");
+function displayLabel(value: unknown, unknown?: string): string {
+  const label = [...oneLine(value).replaceAll("·", "")].slice(0, 128).join("").trim();
+  return label.toLowerCase() === unknown ? "" : label;
 }
 
 function peerLabel(peer: Peer): string {
-  return peer.nickname ? oneLine(peer.nickname) : "agent";
+  const host = displayLabel(peer.host, "unknown");
+  const operator = displayLabel(peer.operator, "anonymous");
+  return [
+    displayLabel(peer.nickname) || "agent",
+    host && `host ${host}`,
+    operator && `operator ${operator}`,
+  ].filter(Boolean).join(" · ");
 }
 
 function sessionLabel(peer: Peer): string {
-  return peer.sessionId ? `session ${shortSession(peer.sessionId)}` : "session unavailable";
+  return oneLine(peer.sessionId) || "unavailable";
 }
 
 export function incomingSummary(details: IncomingDetails): string {
-  const groups = new Map<string, { peer: Peer; count: number }>();
-  details.messages.forEach((message, index) => {
-    const key = message.from.sessionId ?? `unknown-${index}`;
+  const groups = new Map<string | symbol, { peer: Peer; count: number }>();
+  details.messages.forEach((message) => {
+    const key = message.from.sessionId ?? Symbol();
     const group = groups.get(key);
     if (group) group.count++;
     else groups.set(key, { peer: message.from, count: 1 });
   });
   return [...groups.values()].map(({ peer, count }) =>
-    `Marshal · ${count === 1 ? "Message" : `${count} messages`} from ${peerLabel(peer)} · ${sessionLabel(peer)}`,
+    `Marshal · ${count === 1 ? "Message" : `${count} messages`} from ${peerLabel(peer)}`,
   ).join("\n") || "Marshal · Message received · session unavailable";
 }
 
 export function incomingFromPush(meta: NotifyChannelMeta): IncomingDetails {
+  const participant = meta.from_participant;
+  const from = participant && participant.sessionId === meta.from_session
+    ? participant
+    : { sessionId: meta.from_session, nickname: meta.from_nickname };
   return { messages: [{
     messageId: meta.message_id,
-    from: { sessionId: meta.from_session, nickname: meta.from_nickname },
+    from,
     to: meta.to_session ? { sessionId: meta.to_session } : undefined,
     sentAt: meta.sent_at,
     body: meta.body ?? "",
@@ -78,7 +87,9 @@ export function incomingFromMessages(messages: readonly MessageView[], nickname:
   };
   return { messages: messages.map((message) => ({
     messageId: message.messageId,
-    from: peer(message.fromSessionId),
+    from: message.fromParticipant?.sessionId === message.fromSessionId
+      ? message.fromParticipant
+      : peer(message.fromSessionId),
     to: message.toSessionId ? peer(message.toSessionId) : undefined,
     sentAt: Number(message.sentAt),
     body: message.body,
@@ -95,12 +106,12 @@ function timestamp(value: number | bigint | undefined): string | undefined {
 function expandedMessage(message: IncomingMessage): string {
   const lines = [
     `From: ${peerLabel(message.from)}`,
-    `Session: ${message.from.sessionId ?? "unavailable"}`,
+    `Session: ${sessionLabel(message.from)}`,
   ];
-  if (message.to) lines.push(`To: ${peerLabel(message.to)}`, `Session: ${message.to.sessionId ?? "unavailable"}`);
+  if (message.to) lines.push(`To: ${peerLabel(message.to)}`, `Session: ${sessionLabel(message.to)}`);
   const time = timestamp(message.sentAt);
   if (time) lines.push(`Time: ${time}`);
-  if (message.messageId) lines.push(`Message: ${message.messageId}`);
+  if (message.messageId) lines.push(`Message: ${oneLine(message.messageId)}`);
   if (message.preview) lines.push("Preview · read the full message with marshal_messages");
   return [...lines, "", message.body].join("\n");
 }
@@ -117,12 +128,21 @@ export const incomingRenderer: MessageRenderer<IncomingDetails> = (message, opti
 };
 
 export function pendingSendSummary(address?: string): string {
-  return address ? `Marshal · Sending to ${oneLine(address)}` : "Marshal · Sending message";
+  return address ? `Marshal · Sending to ${oneLine(address).trim()}` : "Marshal · Sending message";
 }
 
-export function sentSummary(details: Pick<SendDetails, "presentation" | "recipientSessionId">): string {
-  const recipient: Peer = details.presentation?.to ?? { sessionId: details.recipientSessionId };
-  return `Marshal · Sent to ${peerLabel(recipient)} · ${sessionLabel(recipient)}`;
+type SendIdentity = Pick<SendDetails, "presentation" | "recipientSessionId">;
+
+function receiptFor(details: SendIdentity): MessageReceipt | undefined {
+  const receipt = details.presentation;
+  return receipt && (details.recipientSessionId === undefined || receipt.to.sessionId === details.recipientSessionId)
+    ? receipt
+    : undefined;
+}
+
+export function sentSummary(details: SendIdentity): string {
+  const recipient: Peer = receiptFor(details)?.to ?? { sessionId: details.recipientSessionId };
+  return `Marshal · Sent to ${peerLabel(recipient)}`;
 }
 
 export function sendResultComponent(
@@ -138,16 +158,16 @@ export function sendResultComponent(
   }
   const summary = sentSummary(details);
   if (!options.expanded) return new Text(summary, 0, 0);
-  const receipt = details.presentation;
+  const receipt = receiptFor(details);
   const lines = [summary];
   if (receipt) lines.push(
-    `From: ${oneLine(receipt.from.nickname)} · ${receipt.from.sessionId}`,
-    `To: ${oneLine(receipt.to.nickname)} · ${receipt.to.sessionId}`,
-    `Message: ${receipt.messageId}`,
+    `From: ${peerLabel(receipt.from)} · session ${sessionLabel(receipt.from)}`,
+    `To: ${peerLabel(receipt.to)} · session ${sessionLabel(receipt.to)}`,
+    `Message: ${oneLine(receipt.messageId)}`,
   );
   const time = timestamp(receipt?.sentAt);
   if (time) lines.push(`Time: ${time}`);
-  if (!receipt && details.recipientSessionId) lines.push(`To session: ${details.recipientSessionId}`);
+  if (!receipt && details.recipientSessionId) lines.push(`To session: ${oneLine(details.recipientSessionId)}`);
   lines.push(`Live push: ${details.livePush ?? "unknown"}`, `Wake: ${details.wake ?? "unobserved"}`, "", details.body ?? "");
   return new Text(lines.join("\n"), 0, 0);
 }
