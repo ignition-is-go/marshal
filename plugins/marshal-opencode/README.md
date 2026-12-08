@@ -32,17 +32,29 @@ pending-send row on this surface.
 ## Requirements
 
 - A reachable `marshal-daemon` (see the [top-level README](../../README.md)). The plugin defaults to `ws://localhost:6155`.
-- opencode (the plugin runs under opencode's Bun runtime).
+- OpenCode 2.4.6 or the existing OpenCode 1.17.11 integration.
 
 ## Install
 
-Install from a Marshal checkout. The OpenCode 1.17.11 installation below uses the plugin
-source from this repository.
-From `plugins/marshal-opencode`, install the locked plugin dependencies:
+Install from a Marshal checkout. From `plugins/marshal-opencode`, install the locked plugin dependencies:
 
 ```bash
 npm ci --workspaces=false --ignore-scripts
 ```
+
+### OpenCode 2.4.6
+
+In `opencode.json` or `opencode.jsonc`, point `plugins` at the V2 entry directory.
+OpenCode 2 resolves local plugin directories itself.
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{ "package": "/absolute/path/to/marshal/plugins/marshal-opencode/v2" }]
+}
+```
+
+### OpenCode 1.17.11
 
 Preinstall OpenCode's own plugin SDK in its global config directory. OpenCode
 checks this separate dependency before loading even a local plugin. Preparing
@@ -84,13 +96,17 @@ Tools (call them like any other opencode tool):
 - `marshal_join_room` / `marshal_leave_room`
 - `marshal_set_status` — set the status peers see on the roster
 
-Live delivery shows a TUI toast and starts a turn in the receiving session.
+Live delivery starts a turn in the receiving session. OpenCode 2 records it as
+a synthetic message. OpenCode 1 also shows an inbound toast.
 Unread messages that could not be pushed appear in the next user turn.
 
 Marshal is optional enrichment, not a turn dependency. If the daemon is
 disconnected or an inbox command does not complete promptly, the hook skips
 inbox injection and lets the OpenCode turn continue; unread messages remain in
 Marshal for a later connected turn.
+
+The assigned nickname prefixes the saved conversation title once OpenCode
+has a title, for example `petite-tarn · Fix inbox wake`.
 
 ## Testing
 
