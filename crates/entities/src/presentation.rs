@@ -23,7 +23,7 @@ impl MessageReceipt {
         format!(
             "Marshal · Sent to {} · session {}",
             display_name(&self.to.nickname),
-            short_session_id(&self.to.session_id)
+            display_session_id(&self.to.session_id)
         )
     }
 }
@@ -44,14 +44,14 @@ pub fn received_summary(receipts: &[MessageReceipt]) -> String {
         .into_iter()
         .map(|(party, count)| {
             let message = if count == 1 {
-                "Message".to_string()
+                "Received".to_string()
             } else {
-                format!("{count} messages")
+                format!("Received {count} messages")
             };
             format!(
                 "Marshal · {message} from {} · session {}",
                 display_name(&party.nickname),
-                short_session_id(&party.session_id)
+                display_session_id(&party.session_id)
             )
         })
         .collect::<Vec<_>>()
@@ -66,13 +66,8 @@ fn display_name(value: &str) -> String {
         .collect()
 }
 
-fn short_session_id(value: &str) -> String {
-    let mut chars = value.chars().filter(|ch| !ch.is_control());
-    let mut short: String = chars.by_ref().take(8).collect();
-    if chars.next().is_some() {
-        short.push('…');
-    }
-    short
+fn display_session_id(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_control()).collect()
 }
 
 #[cfg(test)]
@@ -100,12 +95,12 @@ mod tests {
         let second = receipt("sender-two-full-id");
         assert_eq!(
             received_summary(&[first.clone(), first.clone(), second]),
-            "Marshal · 2 messages from cedar-fox · session sender-o…\nMarshal · Message from cedar-fox · session sender-t…"
+            "Marshal · Received 2 messages from cedar-fox · session sender-one-full-id\nMarshal · Received from cedar-fox · session sender-two-full-id"
         );
         assert_eq!(first.from.session_id, "sender-one-full-id");
         assert_eq!(
             first.sent_summary(),
-            "Marshal · Sent to calm-tern · session recipien…"
+            "Marshal · Sent to calm-tern · session recipient-full-id"
         );
         assert_eq!(received_summary(&[]), "");
     }
@@ -116,7 +111,7 @@ mod tests {
         value.from.nickname = "cedar\nfox\u{1b}".into();
         assert_eq!(
             received_summary(&[value]),
-            "Marshal · Message from cedarfox · session ab"
+            "Marshal · Received from cedarfox · session ab"
         );
     }
 }

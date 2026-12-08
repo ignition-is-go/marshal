@@ -30,20 +30,21 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut daemon: Option<String> = None;
     let mut home_override: Option<String> = None;
     let mut no_install = false;
+    let mut reload_mcp = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--daemon" => daemon = it.next().cloned(),
             "--codex-home" => home_override = it.next().cloned(),
             "--no-install" => no_install = true,
+            "--reload-mcp" => reload_mcp = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: marshal-shim codex-setup [--daemon ws://host:6155] [--codex-home DIR] [--no-install]\n\
+                    "usage: marshal-shim codex-setup [--daemon ws://host:6155] [--codex-home DIR] [--no-install] [--reload-mcp]\n\
                      \n\
-                     By default the binary installs itself to a stable per-user location\n\
-                     (added to PATH) and the Codex config references that copy, so the\n\
-                     integration survives deleting the download. --no-install wires up the\n\
-                     binary at its current path instead."
+                     Setup installs persistent per-user binaries and adds the launcher\n\
+                     directory to PATH. --no-install wires up the binary at its current path.\n\
+                     --reload-mcp refreshes the running app-server without changing configuration."
                 );
                 return Ok(());
             }
@@ -51,26 +52,55 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
+    let home = codex_home(home_override)?;
+    if reload_mcp {
+        anyhow::ensure!(
+            daemon.is_none() && !no_install,
+            "--reload-mcp only accepts --codex-home"
+        );
+        if crate::codex_bridge::reload_mcp_for_home(&home)? {
+            println!("Requested MCP refresh on the running Codex app-server.");
+        } else {
+            println!("No supported shared Codex app-server is running for this home.");
+        }
+        return Ok(());
+    }
+    let config_path = home.join("config.toml");
+    let previous = match std::fs::read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let previous_wiring = parse_wiring(&previous).ok();
+    let previous_mcp = previous_wiring
+        .as_ref()
+        .map(|wiring| &wiring.mcp_servers["marshal"]);
+
     let ws = daemon
         .or_else(|| std::env::var(crate::ADDRESS_ENV).ok())
         .or_else(crate::read_address_from_config_file)
         .unwrap_or_else(|| "ws://localhost:6155".to_string());
     let hook_base = crate::codex_hook::registration_base(&ws);
     validate_hook_base(&hook_base)?;
-
-    let home = codex_home(home_override)?;
     std::fs::create_dir_all(&home)?;
 
     // Install to a stable per-user location so the config references a durable
     // path (not wherever the download landed) and `marshal-shim` is on PATH.
     let src_exe = std::env::current_exe()?;
-    let (exe, install_note) = if no_install {
-        (src_exe.display().to_string(), String::new())
+    #[cfg(windows)]
+    let _install_lock = if no_install {
+        None
     } else {
-        install_self(&src_exe)
+        Some(lock_windows_install(&install_dir()?)?)
     };
+    let install = if no_install {
+        InstalledShim::at(&src_exe, String::new())
+    } else {
+        install_self(&src_exe)?
+    };
+    let exe = &install.launcher;
+    let install_note = &install.note;
 
-    let config_path = home.join("config.toml");
     let agents_path = home.join("AGENTS.md");
 
     // The exact command strings Codex will run (and hash). Quote the executable
@@ -85,8 +115,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // the two tool-use hooks between tool calls so an actively-working agent picks
     // up peer messages mid-task. `codex-run` adds true idle-turn wakeups through
     // the shared app-server; these hooks remain the durable injection/ack path.
-    let hooks = hook_commands(&exe, &hook_base, cfg!(windows));
-    let block = config_block(&exe, &ws, &hooks) + trust_block(&config_path, &hooks).as_str();
+    let hooks = hook_commands(exe, &hook_base, cfg!(windows));
+    let block =
+        config_block(&install.mcp, &ws, &hooks) + trust_block(&config_path, &hooks).as_str();
+    let next_wiring = parse_wiring(&block)?;
+    let mcp_changed = previous_mcp != Some(&next_wiring.mcp_servers["marshal"]);
     write_managed(&config_path, CFG_BEGIN, CFG_END, &block)?;
     let agents_block = format!(
         "{AGENTS_BLOCK}\n{}\n",
@@ -103,9 +136,16 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     println!("  config      {}", config_path.display());
     println!("  agents      {}", agents_path.display());
     println!();
-    println!("Restart Codex (or start a new session) to pick up the marshal MCP server + hooks.");
+    if mcp_changed {
+        use anyhow::Context;
+        if crate::codex_bridge::reload_mcp_for_home(&home).context(
+            "Codex configuration was saved, but MCP reload failed. Retry with codex-setup --reload-mcp",
+        )? {
+            println!("Requested MCP refresh on the running Codex app-server.");
+        }
+    }
     println!(
-        "The marshal TOOLS and the auto-inbox HOOKS both work immediately: codex-setup\n\
+        "For new Codex sessions, codex-setup\n\
          pre-trusts the marshal hooks for this install (Codex skips untrusted command\n\
          hooks, and the desktop app has no trust bypass). If Codex ever reports them as\n\
          untrusted (e.g. a Codex update changes the hook-trust hash), re-run codex-setup\n\
@@ -124,7 +164,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// `$CODEX_HOME`, else the platform default (`~/.codex`, `%USERPROFILE%\.codex`).
-fn codex_home(override_: Option<String>) -> anyhow::Result<PathBuf> {
+pub(crate) fn codex_home(override_: Option<String>) -> anyhow::Result<PathBuf> {
     if let Some(h) = override_ {
         return Ok(PathBuf::from(h));
     }
@@ -149,6 +189,23 @@ fn validate_hook_base(base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn configured_daemon() -> anyhow::Result<Option<String>> {
+    daemon_from_codex_config(&codex_home(None)?.join("config.toml"))
+}
+
+fn daemon_from_codex_config(path: &Path) -> anyhow::Result<Option<String>> {
+    let config = match std::fs::read_to_string(path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let wiring = parse_wiring(&config)?;
+    Ok(wiring.mcp_servers["marshal"]["env"][crate::ADDRESS_ENV]
+        .as_str()
+        .filter(|address| !address.trim().is_empty())
+        .map(str::to_owned))
+}
+
 pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Result<()> {
     validate_hook_base(hook_base)?;
     let path = codex_home(None)?.join("config.toml");
@@ -161,16 +218,21 @@ pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Resu
     })
 }
 
+#[derive(serde::Deserialize)]
+struct Wiring {
+    #[serde(default)]
+    mcp_servers: serde_json::Value,
+    #[serde(default)]
+    hooks: serde_json::Value,
+}
+
+fn parse_wiring(config: &str) -> anyhow::Result<Wiring> {
+    toml_edit::de::from_str(config)
+        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))
+}
+
 fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Wiring {
-        #[serde(default)]
-        mcp_servers: serde_json::Value,
-        #[serde(default)]
-        hooks: serde_json::Value,
-    }
-    let wiring: Wiring = toml_edit::de::from_str(config)
-        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))?;
+    let wiring = parse_wiring(config)?;
     let mcp = &wiring.mcp_servers["marshal"];
     anyhow::ensure!(
         mcp["command"]
@@ -229,37 +291,44 @@ fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::
     Ok(())
 }
 
-/// Copy this binary to a stable per-user location and best-effort add that dir to
-/// PATH, returning `(exe_path_for_config, summary_note)`. The Codex config then
-/// references a durable path instead of wherever the download ran from. Falls back
-/// to the current path (with a warning) if anything fails — setup still succeeds.
-fn install_self(src: &Path) -> (String, String) {
+struct InstalledShim {
+    launcher: String,
+    mcp: String,
+    note: String,
+}
+
+impl InstalledShim {
+    fn at(path: &Path, note: String) -> Self {
+        let path = path.display().to_string();
+        Self {
+            launcher: path.clone(),
+            mcp: path,
+            note,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
     let dir = match install_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("warning: no install dir ({e}); leaving the shim at its current path");
-            return (src.display().to_string(), String::new());
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("warning: no install dir ({error}); leaving the shim at its current path");
+            return Ok(InstalledShim::at(src, String::new()));
         }
     };
-    let name = if cfg!(windows) {
-        "marshal-shim.exe"
-    } else {
-        "marshal-shim"
-    };
-    let dest = dir.join(name);
-    // Skip the copy when we're already running the installed copy (can't copy onto
-    // self); still refresh PATH.
+    let dest = dir.join("marshal-shim");
     let is_self =
         dest.exists() && std::fs::canonicalize(src).ok() == std::fs::canonicalize(&dest).ok();
     if !is_self {
-        if let Err(e) =
+        if let Err(error) =
             std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(src, &dest).map(|_| ()))
         {
             eprintln!(
-                "warning: could not install to {} ({e}); leaving the shim at its current path",
+                "warning: could not install to {} ({error}); leaving the shim at its current path",
                 dir.display()
             );
-            return (src.display().to_string(), String::new());
+            return Ok(InstalledShim::at(src, String::new()));
         }
         #[cfg(unix)]
         {
@@ -267,8 +336,108 @@ fn install_self(src: &Path) -> (String, String) {
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let note = ensure_on_path(&dir);
-    (dest.display().to_string(), note)
+    Ok(InstalledShim::at(&dest, ensure_on_path(&dir)))
+}
+
+#[cfg(windows)]
+fn lock_windows_install(bin: &Path) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::create_dir_all(bin)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(bin.join("codex-setup.lock"))
+        .context("locking the Windows Marshal installation")
+}
+
+#[cfg(windows)]
+fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
+    let bin = install_dir()?;
+    let root = bin
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing Marshal install root"))?;
+    let mut install = install_windows_images(src, &bin, &root.join("mcp"))?;
+    install.note = ensure_on_path(&bin);
+    Ok(install)
+}
+
+#[cfg(any(windows, test))]
+fn install_windows_images(src: &Path, bin: &Path, mcp: &Path) -> anyhow::Result<InstalledShim> {
+    use anyhow::{Context, ensure};
+
+    std::fs::create_dir_all(mcp).context("creating the Windows Marshal MCP install directory")?;
+    let (mcp_exe, digest) = with_staged_exe(src, mcp, |staged| {
+        let digest = file_digest(staged)?;
+        let destination = mcp.join(format!("marshal-shim-{digest}.exe"));
+        match std::fs::hard_link(staged, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    file_digest(&destination)? == digest,
+                    "existing Windows Marshal MCP binary has an unexpected checksum"
+                );
+            }
+            Err(error) => return Err(error).context("publishing the Windows Marshal MCP binary"),
+        }
+        Ok((destination, digest))
+    })?;
+
+    std::fs::create_dir_all(bin).context("creating the Windows Marshal bin directory")?;
+    let launcher = bin.join("marshal-shim.exe");
+    let current_digest = match file_digest(&launcher) {
+        Ok(digest) => Some(digest),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("reading the installed Windows Marshal launcher"),
+    };
+    if current_digest.as_deref() != Some(digest.as_str()) {
+        with_staged_exe(&mcp_exe, bin, |staged| {
+            std::fs::rename(staged, &launcher).context("replacing the Windows Marshal launcher")
+        })?;
+    }
+    Ok(InstalledShim {
+        launcher: launcher.display().to_string(),
+        mcp: mcp_exe.display().to_string(),
+        note: String::new(),
+    })
+}
+
+#[cfg(any(windows, test))]
+fn with_staged_exe<T>(
+    source: &Path,
+    directory: &Path,
+    publish: impl FnOnce(&Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+
+    let staged = directory.join(format!(".marshal-shim-{}.tmp", uuid::Uuid::new_v4()));
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .context("creating a temporary Windows Marshal binary")?;
+    let copied = (|| -> std::io::Result<()> {
+        let mut source = std::fs::File::open(source)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.sync_all()
+    })();
+    drop(target);
+    let result = copied
+        .context("staging the Windows Marshal binary")
+        .and_then(|()| publish(&staged));
+    let _ = std::fs::remove_file(staged);
+    result
+}
+
+#[cfg(any(windows, test))]
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    let mut source = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut source, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Stable per-user bin dir: `%LOCALAPPDATA%\marshal\bin` on Windows, `~/.local/bin`
@@ -621,6 +790,62 @@ mod tests {
         );
         assert!(validate_hook_base("https://host:26156").is_err());
         assert!(validate_hook_base("http://host;false").is_err());
+    }
+
+    #[test]
+    fn codex_run_reads_the_endpoint_written_by_setup() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        assert_eq!(daemon_from_codex_config(&path).unwrap(), None);
+
+        let daemon = "ws://fixture:26155";
+        let hooks = hook_commands("marshal-shim", "http://fixture:26156", cfg!(windows));
+        write_managed(
+            &path,
+            CFG_BEGIN,
+            CFG_END,
+            &config_block("marshal-shim", daemon, &hooks),
+        )
+        .unwrap();
+        assert_eq!(
+            daemon_from_codex_config(&path).unwrap().as_deref(),
+            Some(daemon)
+        );
+    }
+
+    #[test]
+    fn normal_windows_install_versions_mcp_and_keeps_the_hook_launcher_stable() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("download.exe");
+        let bin = root.path().join("bin");
+        let mcp = root.path().join("mcp");
+        std::fs::write(&source, b"first build").unwrap();
+        let first = install_windows_images(&source, &bin, &mcp).unwrap();
+        let repeated = install_windows_images(&source, &bin, &mcp).unwrap();
+        assert_eq!(first.launcher, repeated.launcher);
+        assert_eq!(first.mcp, repeated.mcp);
+
+        std::fs::write(&source, b"second build").unwrap();
+        let second = install_windows_images(&source, &bin, &mcp).unwrap();
+        assert_eq!(second.launcher, first.launcher);
+        assert_ne!(second.mcp, first.mcp);
+        assert_eq!(std::fs::read(&first.mcp).unwrap(), b"first build");
+        assert_eq!(std::fs::read(&second.mcp).unwrap(), b"second build");
+        assert_eq!(std::fs::read(&second.launcher).unwrap(), b"second build");
+
+        let hooks = hook_commands(&second.launcher, "http://fixture:6156", true);
+        let config = config_block(&second.mcp, "ws://fixture:6155", &hooks);
+        let wiring = parse_wiring(&config).unwrap();
+        assert_eq!(wiring.mcp_servers["marshal"]["command"], second.mcp);
+        assert_eq!(
+            wiring.hooks["SessionStart"][0]["hooks"][0]["command_windows"],
+            hooks.ss
+        );
+        assert!(
+            hooks
+                .ss
+                .starts_with(&shell_quote_executable(&second.launcher, true))
+        );
     }
 
     #[test]

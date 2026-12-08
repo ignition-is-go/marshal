@@ -148,6 +148,13 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
         .map(|(context, _)| context.as_str())
         .unwrap_or_default();
     let mut notices = Vec::new();
+    if matches!(harness, Harness::Codex)
+        && matches!(event, "SessionStart" | "UserPromptSubmit")
+        && let Some(nickname) = context_nickname(context, sid)
+    {
+        let display_id: String = sid.chars().filter(|ch| !ch.is_control()).collect();
+        notices.push(format!("Marshal · {nickname} · session {display_id}"));
+    }
     if let Some((_, receipts)) = &incoming {
         let notice = marshal_entities::received_summary(receipts);
         if !notice.is_empty() {
@@ -254,6 +261,21 @@ fn outgoing_receipt(
     Some(receipt)
 }
 
+// The daemon puts the authoritative identity before any peer-provided context.
+fn context_nickname<'a>(context: &'a str, session_id: &str) -> Option<&'a str> {
+    let (nickname, rest) = context
+        .strip_prefix("<marshal_session nickname=\"")?
+        .split_once("\" id=\"")?;
+    let id = rest.split_once("\">")?.0;
+    (id == session_id
+        && !nickname.is_empty()
+        && nickname.len() <= 128
+        && nickname
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(nickname)
+}
+
 fn hook_output(event: &str, context: &str, notice: &str) -> Option<serde_json::Value> {
     if context.is_empty() && notice.is_empty() {
         return None;
@@ -336,7 +358,7 @@ mod receipt_tests {
         let output = hook_output("PostToolUse", "", &receipt().sent_summary()).unwrap();
         assert_eq!(
             output["systemMessage"],
-            "Marshal · Sent to calm-tern · session recipien…"
+            "Marshal · Sent to calm-tern · session recipient-full-id"
         );
         assert!(output.get("hookSpecificOutput").is_none());
         let combined = hook_output("UserPromptSubmit", "private context", "human receipt").unwrap();

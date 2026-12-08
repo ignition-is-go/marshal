@@ -188,14 +188,10 @@ Automatic delivery is intentionally smaller than durable history:
   the first message is acknowledged, so a burst joins the active turn instead
   of creating one turn per message.
 
-On Linux and macOS, every interactive launcher keeps its lifecycle subscriber,
-but bridges attached to the same app-server and Marshal daemon elect one
-host-local wake leader with an advisory file lock. A new leader waits briefly
-before waking so the old leader's in-flight hook acknowledgement can settle.
-Dropping the leader process releases the lock and another bridge takes over.
-This prevents one unread row from producing duplicate turns when several Codex
-TUIs share the managed app-server. Native Windows launchers use isolated
-app-servers, so each bridge owns wake delivery for its own endpoint.
+Every interactive launcher keeps its lifecycle subscriber. Bridges using the
+same app-server and Marshal daemon elect one local wake leader. A new leader
+waits briefly for in-flight acknowledgements to settle. The leader releases the
+lock when it exits, so another bridge can take over.
 
 ## Closing coordination exchanges
 
@@ -369,23 +365,26 @@ preserve a dead socket: every replacement connection performs `initialize` /
 alive across the TUI replacement and continues its normal registration and
 wake duties.
 
-App-server and bridge startup are bounded. If either cannot become ready,
-`codex-run` emits a warning and immediately launches the same Codex binary with
-the original arguments in native mode. Live wake is unavailable for that run,
-but an integration failure never prevents the operator from reaching Codex;
-the durable hook inbox remains available at the next turn boundary.
+App-server and bridge startup are bounded. On Windows, a shared-server startup
+failure ends the launch with an error. On Unix, an ordinary interactive launch
+can fall back to native Codex and deliver its durable inbox at the next turn
+boundary.
 
-Codex does not provide that managed daemon on native Windows. There,
-`codex-run` instead starts one `codex app-server` child on an ephemeral
-`127.0.0.1` WebSocket port, attaches the bridge and TUI to it, then terminates
-the child when the TUI exits. The bridge refuses non-loopback WebSocket
-endpoints; no unauthenticated app-server listener is exposed to the network.
+On native Windows, Marshal starts a detached supervisor for the current user
+and `CODEX_HOME`. The supervisor owns one Codex app-server and publishes its
+authenticated loopback connection after readiness. Each launcher attaches its
+own frontend and bridge. Closing a frontend stops that bridge and leaves the
+shared app-server running.
 
-Outside a managed Linux tmux launch, the bridge exits with that TUI.
-During a managed Unix app-server replacement it remains alive long enough to reconnect and supervise the TUI
-resume. More than one live launcher may run on a host; Unix bridges elect one
-wake leader while all of them continue lifecycle registration. Windows
-launchers use separate ephemeral ports.
+Run the normal Windows `codex-setup` install before using this launcher. It
+gives the long-lived MCP process its own executable so an attached app-server
+does not keep the installed launcher locked during updates.
+
+An explicit connection file or an installed Codex Remote Control server takes
+precedence over the Marshal-managed server. Use
+`marshal-shim codex-server status` to inspect the Marshal-managed server.
+`marshal-shim codex-server stop` stops it and its attached sessions for the
+current `CODEX_HOME`. The command controls the server Marshal started.
 
 For diagnostics or a supervisor-managed deployment, run the bridge directly:
 
@@ -417,10 +416,20 @@ that path. A fleet launcher or explicit wrapper command is stable across Codex
 updates and avoids recursion when `codex-run` delegates back to the real
 binary.
 
+## Reload Marshal MCP configuration
+
+When setup changes the Marshal MCP configuration, it requests a refresh from
+the running shared app-server for that Codex home. On Unix this uses the Codex
+daemon control socket. On Windows it uses Marshal's authenticated server
+connection. An externally managed Windows server follows its own reload
+procedure.
+
+Use `marshal-shim codex-setup --reload-mcp` to refresh the running server
+without editing configuration. Setup reports a rejected automatic reload as an
+error after saving the configuration.
+
 ## Platform boundary
 
-The managed app-server daemon and its Unix-domain control socket are
-Unix-only. Native Windows uses Codex's loopback WebSocket transport under the
-launcher-owned process lifecycle described above. It is intentionally not a
-machine-wide daemon: loopback keeps the endpoint private to the host, while
-per-launcher processes avoid port sharing and make cleanup deterministic.
+Linux and macOS use the Codex daemon and its Unix-domain control socket.
+Marshal supervises the Windows app-server and connects over an authenticated
+loopback WebSocket. The transports have the same launcher lifecycle.
