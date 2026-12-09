@@ -38,6 +38,14 @@ if the host requires it.
 POST JSON to the daemon's existing HTTP listener. The service uses the
 listener's existing trust model.
 
+That listener has no authentication, so anyone who can reach the hook port can
+start a worker on the daemon's host. If the hook port is reachable from other
+hosts, for example because a proxy exposes it to a LAN so that sessions on
+other machines can use the hooks, set `MARSHAL_LAUNCH_SERVICE=off` on the
+daemon. The `/launch/v1/*` paths then answer 404, while the hooks keep working.
+The value is `on` (the default) or `off`; any other value stops the daemon at
+startup.
+
 | Path | Request | Response |
 | --- | --- | --- |
 | `/launch/v1/start` | Launch ID, backend, typed intent, display name, preflight choice, join timeout, optional first task | Launch record |
