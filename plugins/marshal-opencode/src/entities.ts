@@ -153,10 +153,25 @@ export function getAllSessionNicknames(): MarshalQuery<SessionNicknameItem> {
 
 // ── Command/query result shapes (the fields the plugin actually reads) ────
 
+export interface MessageParticipant {
+  sessionId: string;
+  nickname: string;
+  host?: string;
+  operator?: string;
+}
+
+export interface MessageReceipt {
+  messageId: string;
+  from: MessageParticipant;
+  to: MessageParticipant;
+  sentAt: number;
+}
+
 export interface SendMessageResult {
   messageId: string;
   toSessionId: string;
   sentAt: number;
+  presentation?: MessageReceipt | null;
   /** Optional only for compatibility with daemons older than v0.45.0. */
   livePush?: "unknown" | "delivered" | "unavailable" | "failed";
   /** Optional only for compatibility with daemons older than v0.45.0. */
@@ -195,6 +210,7 @@ export interface AckMessagesResult {
 export interface MessageView {
   messageId: string;
   fromSessionId: string;
+  fromParticipant?: MessageParticipant;
   toSessionId?: string;
   toRoomId?: string;
   responseRequired?: boolean;
@@ -233,6 +249,7 @@ export interface NotifyChannelMeta {
   message_id?: string;
   from_session?: string;
   from_nickname?: string;
+  from_participant?: MessageParticipant;
   to_session?: string;
   response_required?: boolean;
   body?: string;

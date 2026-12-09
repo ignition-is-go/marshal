@@ -1,14 +1,11 @@
 //! `marshal-shim codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]`
 //! — the Codex hook bridge, as a shim subcommand.
 //!
-//! Codex invokes this from `[hooks]` in `~/.codex/config.toml`. It reads Codex's
-//! hook JSON on stdin, forwards `session_id` + `cwd` to the marshal daemon's
-//! `/hook/*` endpoint, and emits the daemon's `<marshal_session>` /
-//! `<marshal_inbox>` block as `additionalContext` so Codex injects it into the
-//! model's turn. SessionStart surfaces the identity block; UserPromptSubmit AND
-//! the two tool-use events surface the inbox — the tool-use events let an
-//! actively-working agent pick up peer messages between tool calls, the closest
-//! Codex gets to live delivery (it has no server→model push).
+//! Codex invokes this from its hook configuration. The shim sends the thread's
+//! session ID and working directory to Marshal and returns identity and inbox
+//! content as `additionalContext`. The Codex startup hook also displays the
+//! local identity. Prompt and tool hooks refresh context between actions and
+//! display message receipts when available.
 //!
 //! Living as a SUBCOMMAND of the shim binary (rather than a shell script) makes
 //! the integration cross-platform: the same `marshal-shim` / `marshal-shim.exe`
@@ -32,6 +29,7 @@ use crate::link::{PostFailure, Reply};
 
 const HOOK_PORT: u16 = 6156;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const OUTGOING_RECEIPT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Which agent harness invoked the hook. Both send the same hook JSON and read
 /// the same `hookSpecificOutput.additionalContext`; they differ in the
@@ -109,9 +107,8 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let host = short_host();
     let op = operator();
     // Map the hook entry point to (daemon endpoint, Codex hook-event name). The
-    // tool-use entry points reuse the prompt-submit INBOX endpoint so an
-    // actively-working agent surfaces peer messages at tool boundaries — not only
-    // on a user prompt (Codex has no server→model push; hooks are the only inbound).
+    // tool-use entry points reuse the prompt-submit inbox endpoint to surface
+    // peer messages between tool calls during an active turn.
     let (endpoint, event) = match ep {
         "session-start" => ("session-start", "SessionStart"),
         "session-end" => ("session-end", "SessionEnd"),
@@ -125,38 +122,248 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     // has printed it, so a reply lost on the way (a hook killed at its timeout,
     // a dropped proxy hop) leaves the mail unread.
     let path = format!(
-        "/hook/{endpoint}?host={}&operator={}&harness={}&ack=client",
+        "/hook/{endpoint}?host={}&operator={}&harness={}&ack=client&format=json-v1",
         url_q(&host),
         url_q(&op),
         harness.name()
     );
 
+    let outgoing = outgoing_receipt(&v, ep, sid).map(|receipt| receipt.sent_summary());
     let deadline = Instant::now() + harness.timeout();
-    let Ok(reply) = http_post_why(&base, &path, &body, deadline) else {
-        return;
+    let poll_deadline = if outgoing.is_some() {
+        deadline.min(Instant::now() + OUTGOING_RECEIPT_POLL_TIMEOUT)
+    } else {
+        deadline
     };
-    let resp = reply.body.trim_end_matches(['\n', '\r', ' ']);
-    if resp.is_empty() {
-        return;
-    }
+    let reply = http_post_why(&base, &path, &body, poll_deadline).ok();
+    let incoming = reply
+        .as_ref()
+        .and_then(|reply| decode_hook_context(&reply.body, sid, &reply.ack_ids));
+    let context = incoming
+        .as_ref()
+        .map(|(context, _)| context.as_str())
+        .unwrap_or_default();
+    let mut notices = Vec::new();
+    if matches!(harness, Harness::Codex)
+        && event == "SessionStart"
+        && let Some(nickname) = context_nickname(context, sid)
     {
-        let out = serde_json::json!({
-            "hookSpecificOutput": { "hookEventName": event, "additionalContext": resp }
-        });
-        let mut stdout = std::io::stdout().lock();
-        if writeln!(stdout, "{out}")
-            .and_then(|()| stdout.flush())
-            .is_err()
-        {
-            return; // not handed on: leave it unacked, to be offered again
+        let display_id: String = sid.chars().filter(|ch| !ch.is_control()).collect();
+        notices.push(format!("Marshal · {nickname} · session {display_id}"));
+    }
+    if let Some((_, receipts)) = &incoming {
+        let notice = marshal_entities::received_summary(receipts);
+        if !notice.is_empty() {
+            notices.push(notice);
         }
     }
-    // Only now has the mail been handed on. A lost ack means it comes again
-    // once the lease lapses, which beats losing it.
-    if !reply.ack_ids.is_empty() {
+    if let Some(outgoing) = outgoing {
+        notices.push(outgoing);
+    }
+    let Some(out) = hook_output(event, context, &notices.join("\n")) else {
+        return;
+    };
+    let mut stdout = std::io::stdout().lock();
+    if writeln!(stdout, "{out}")
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return;
+    }
+    if !context.is_empty()
+        && let Some(reply) = reply
+        && !reply.ack_ids.is_empty()
+    {
         let ack =
             serde_json::json!({ "session_id": sid, "message_ids": reply.ack_ids }).to_string();
-        let _ = http_post_why(&base, "/hook/ack", &ack, deadline);
+        let _ = http_post_why(&base, "/hook/ack", &ack, poll_deadline);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct HookEnvelope {
+    version: u8,
+    context: String,
+    messages: Vec<marshal_entities::MessageReceipt>,
+}
+
+fn decode_hook_context(
+    body: &str,
+    session_id: &str,
+    ack_ids: &[String],
+) -> Option<(String, Vec<marshal_entities::MessageReceipt>)> {
+    let body = body.trim_end_matches(['\n', '\r', ' ']);
+    if !body.trim_start().starts_with('{') {
+        return Some((body.to_string(), Vec::new()));
+    }
+    let envelope: HookEnvelope = serde_json::from_str(body).ok()?;
+    if envelope.version != 1
+        || envelope.messages.len() != ack_ids.len()
+        || envelope
+            .messages
+            .iter()
+            .map(|receipt| &receipt.message_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != envelope.messages.len()
+        || envelope.messages.iter().any(|receipt| {
+            receipt.to.session_id != session_id
+                || receipt.from.session_id.is_empty()
+                || !ack_ids.contains(&receipt.message_id)
+        })
+    {
+        return None;
+    }
+    Some((envelope.context, envelope.messages))
+}
+
+fn outgoing_receipt(
+    input: &serde_json::Value,
+    ep: &str,
+    session_id: &str,
+) -> Option<marshal_entities::MessageReceipt> {
+    if ep != "post-tool-use" || input.get("tool_name")?.as_str()? != "mcp__marshal__send_message" {
+        return None;
+    }
+    let response = input.get("tool_response")?;
+    if response.get("isError").is_some_and(|value| value != false) {
+        return None;
+    }
+    let fallback;
+    let result = if let Some(value) = response.get("structuredContent") {
+        value
+    } else {
+        let text = response
+            .get("content")?
+            .as_array()?
+            .first()?
+            .get("text")?
+            .as_str()?;
+        fallback = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        &fallback
+    };
+    if result.get("persisted")? != true {
+        return None;
+    }
+    let receipt: marshal_entities::MessageReceipt =
+        serde_json::from_value(result.get("presentation")?.clone()).ok()?;
+    if receipt.from.session_id != session_id
+        || receipt.to.session_id.is_empty()
+        || result.get("message_id")?.as_str()? != receipt.message_id
+        || result.get("to_session_id")?.as_str()? != receipt.to.session_id
+    {
+        return None;
+    }
+    Some(receipt)
+}
+
+// The daemon puts the authoritative identity before any peer-provided context.
+fn context_nickname<'a>(context: &'a str, session_id: &str) -> Option<&'a str> {
+    let (nickname, rest) = context
+        .strip_prefix("<marshal_session nickname=\"")?
+        .split_once("\" id=\"")?;
+    let id = rest.split_once("\">")?.0;
+    (id == session_id
+        && !nickname.is_empty()
+        && nickname.len() <= 128
+        && nickname
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(nickname)
+}
+
+fn hook_output(event: &str, context: &str, notice: &str) -> Option<serde_json::Value> {
+    if context.is_empty() && notice.is_empty() {
+        return None;
+    }
+    let mut output = serde_json::json!({});
+    if !context.is_empty() {
+        output["hookSpecificOutput"] =
+            serde_json::json!({"hookEventName": event, "additionalContext": context});
+    }
+    if !notice.is_empty() {
+        output["systemMessage"] = serde_json::json!(notice);
+    }
+    Some(output)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn receipt() -> marshal_entities::MessageReceipt {
+        serde_json::from_value(json!({
+            "messageId":"message-1", "sentAt":1,
+            "from":{"sessionId":"sender-full-id","nickname":"cedar-fox"},
+            "to":{"sessionId":"recipient-full-id","nickname":"calm-tern"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn incoming_receipt_requires_matching_selected_ack_ids_and_recipient() {
+        let mut envelope =
+            json!({"version":1,"context":"private inbox context","messages":[receipt()]});
+        let ids = vec!["message-1".to_string()];
+        let (context, messages) =
+            decode_hook_context(&envelope.to_string(), "recipient-full-id", &ids).unwrap();
+        assert_eq!(context, "private inbox context");
+        assert_eq!(messages, vec![receipt()]);
+        assert!(decode_hook_context(&envelope.to_string(), "wrong-recipient", &ids).is_none());
+        assert!(
+            decode_hook_context(
+                &envelope.to_string(),
+                "recipient-full-id",
+                &["other".into()]
+            )
+            .is_none()
+        );
+        envelope["version"] = json!(2);
+        assert!(decode_hook_context(&envelope.to_string(), "recipient-full-id", &ids).is_none());
+        assert!(decode_hook_context("{invalid", "recipient-full-id", &ids).is_none());
+        assert_eq!(
+            decode_hook_context("legacy context\n", "recipient-full-id", &ids),
+            Some(("legacy context".into(), vec![]))
+        );
+    }
+
+    #[test]
+    fn only_a_successful_owned_send_produces_a_completion_receipt() {
+        let mut input = json!({"tool_name":"mcp__marshal__send_message","tool_response":{
+            "isError":false,"structuredContent":{"persisted":true,"message_id":"message-1","to_session_id":"recipient-full-id","presentation":receipt()}
+        }});
+        assert_eq!(
+            outgoing_receipt(&input, "post-tool-use", "sender-full-id"),
+            Some(receipt())
+        );
+        assert!(outgoing_receipt(&input, "pre-tool-use", "sender-full-id").is_none());
+        assert!(outgoing_receipt(&input, "post-tool-use", "parent-id").is_none());
+        input["tool_name"] = json!("functions.exec");
+        assert!(outgoing_receipt(&input, "post-tool-use", "sender-full-id").is_none());
+        input["tool_name"] = json!("mcp__marshal__send_message");
+        input["tool_response"]["isError"] = json!(true);
+        assert!(outgoing_receipt(&input, "post-tool-use", "sender-full-id").is_none());
+        input["tool_response"]["isError"] = json!(false);
+        input["tool_response"]["structuredContent"]["persisted"] = json!(false);
+        assert!(outgoing_receipt(&input, "post-tool-use", "sender-full-id").is_none());
+    }
+
+    #[test]
+    fn receipt_only_output_does_not_require_an_inbox_response_or_add_model_context() {
+        let output = hook_output("PostToolUse", "", &receipt().sent_summary()).unwrap();
+        assert_eq!(
+            output["systemMessage"],
+            "Marshal · Sent to calm-tern · session recipient-full-id"
+        );
+        assert!(output.get("hookSpecificOutput").is_none());
+        let combined = hook_output("UserPromptSubmit", "private context", "human receipt").unwrap();
+        assert_eq!(
+            combined["hookSpecificOutput"]["additionalContext"],
+            "private context"
+        );
+        assert_eq!(combined["systemMessage"], "human receipt");
+        assert!(hook_output("SessionStart", "", "").is_none());
     }
 }
 

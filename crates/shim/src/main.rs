@@ -1,13 +1,13 @@
-//! marshal-shim — stdio MCP server backed by a MykoClient.
-//!
-//! On startup the shim:
-//! 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
-//!    ws://localhost:6155),
-//! 2. SETs a `Session` entity describing this Claude session,
-//! 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
-//!    (currently: peer messages via `MessageNotifySaga`) are forwarded as
-//!    `notifications/claude/channel` MCP events,
-//! 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
+// marshal-shim — stdio MCP server backed by a MykoClient.
+//
+// On startup the shim:
+// 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
+//    ws://localhost:6155),
+// 2. SETs a `Session` entity describing this Claude session,
+// 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
+//    (currently: peer messages via `MessageNotifySaga`) are forwarded as
+//    `notifications/claude/channel` MCP events,
+// 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
 mod channels;
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!("marshal-shim {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("--check") if argv.next().is_none() => {
@@ -159,6 +159,11 @@ fn main() -> Result<()> {
             codex_bridge::run_codex(&rest)?;
             return Ok(());
         }
+        #[cfg(windows)]
+        Some("codex-server") => {
+            let rest: Vec<String> = argv.collect();
+            return codex_bridge::run_server_command(&rest);
+        }
         // Long-lived local half of Codex live delivery. Normally started by
         // `codex-run`; exposed as a subcommand so services and tests can run it
         // independently.
@@ -191,17 +196,18 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?
-        .block_on(serve())
+        .block_on(serve_session_mcp())
 }
 
 /// The `--help` text: the subcommands dispatched in `main`, and how the
 /// default MCP-server mode finds the daemon.
 fn usage() -> String {
     format!(
-        "marshal-shim {version}
-Connects an agent session to the Marshal daemon.
+        "{binary} {version}
+Host-side integration for agent sessions. Connects the local harness to
+the shared Marshal server.
 
-Usage: marshal-shim [COMMAND]
+Usage: {binary} [COMMAND]
 
 With no command, serves MCP on stdio for the agent session that started it.
 
@@ -213,7 +219,7 @@ Commands:
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
   codex-setup   Wire Marshal into a Codex install (codex-setup --help for options)
-  codex-run     Start Codex with Marshal live delivery
+  codex-run     Start local Codex with Marshal live delivery
   codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
   codex-presence-observer  Observe one existing Linux runtime without waking it
 
@@ -222,15 +228,16 @@ Options:
   -h, --help     Print this help and exit
   -V, --version  Print the version and exit
 
-Daemon address, first match wins: the marshal/{ADDRESS_FILE} file in the
+Marshal server address, first match wins: the marshal/{ADDRESS_FILE} file in the
 per-user config directory, then {ADDRESS_ENV}, then {ADDRESS_ENV_LEGACY},
 then {DEFAULT_DAEMON_ADDRESS}.
 ",
+        binary = env!("CARGO_BIN_NAME"),
         version = env!("CARGO_PKG_VERSION"),
     )
 }
 
-async fn serve() -> Result<()> {
+async fn serve_session_mcp() -> Result<()> {
     // Capture the spawner's pid FIRST — before any other startup work — so
     // the parent-death watchdog below baselines against the real spawner.
     // Captured later, a spawner that died during our own startup would have
@@ -928,8 +935,35 @@ async fn serve() -> Result<()> {
 /// ack, so this is as far as the shim can see. A mention ping is a direct message too, so acking it keeps
 /// the per-turn inbox from showing it again. Any other push is passed on
 /// without an ack.
-fn forward_push(notifier: &mcp::Notifier, client: &Arc<MykoClient>, cmd: NotifyChannel) {
+fn forward_push(notifier: &mcp::Notifier, client: &Arc<MykoClient>, mut cmd: NotifyChannel) {
+    let participant = cmd
+        .meta
+        .as_object_mut()
+        .and_then(|meta| meta.remove("from_participant"));
     let kind = cmd.meta.get("kind").and_then(serde_json::Value::as_str);
+    if matches!(kind, Some("new_message" | "mention"))
+        && let Some(id) = cmd
+            .meta
+            .get("from_session")
+            .and_then(serde_json::Value::as_str)
+    {
+        let id = SessionId(Arc::from(id));
+        let participant = participant
+            .and_then(|value| {
+                serde_json::from_value::<marshal_entities::MessageParticipant>(value).ok()
+            })
+            .filter(|participant| participant.session_id == id.0.as_ref())
+            .unwrap_or_else(|| {
+                marshal_entities::MessageParticipant::from_report(&id, String::new(), None)
+            });
+        let details = participant
+            .details()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        cmd.content.push_str(" · ");
+        cmd.content.push_str(&details);
+    }
     let acked_message_id = matches!(kind, Some("new_message" | "mention"))
         .then(|| {
             cmd.meta

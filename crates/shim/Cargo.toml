@@ -1,6 +1,6 @@
 [package]
 name = "marshal-shim"
-version = "0.62.10"
+version = "0.64.0"
 edition.workspace = true
 license.workspace = true
 description = "Stdio MCP shim that bridges Claude Code sessions to the marshal coordination daemon."
@@ -14,6 +14,10 @@ exclude = ["tests/claude_hook.rs", "tests/codex_bridge_e2e.rs"]
 [[bin]]
 name = "marshal-shim"
 path = "src/main.rs"
+
+[[bin]]
+name = "marshal-client"
+path = "src/canonical.rs"
 
 [package.metadata.flux]
 tasks = ["check", "build", "test", "lint", "publish"]
@@ -30,11 +34,12 @@ toml_edit = { version = "0.25.13", default-features = false, features = ["parse"
 sha2 = "0.10"
 tokio = { workspace = true }
 chrono = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 myko = { workspace = true }
 hyphae = { workspace = true }
 marshal-entities = { workspace = true }
 gethostname = "1"
+tempfile = "3"
 # Event-driven git-branch refresh: OS fs-watch on the repo's HEAD (no polling).
 notify-debouncer-mini = { workspace = true }
 futures-util = { workspace = true }
@@ -50,6 +55,8 @@ tmux-session = { version = "=0.1.2", default-features = false, features = ["bloc
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
@@ -58,4 +65,3 @@ windows-sys = { version = "0.59", features = [
 marshal-daemon = { path = "../daemon" }
 myko-server = { workspace = true }
 socket2 = "0.6"
-tempfile = "3"

@@ -192,8 +192,12 @@ impl CommandHandler for BroadcastMessage {
             if target.id == sender.id || !pinged.insert(target.id.0.clone()) {
                 continue;
             }
-            let from_nickname =
-                escape_mention_metadata(&crate::nickname_for(&ctx, sender.id.0.as_ref())?);
+            let from = crate::MessageParticipant::from_report(
+                &sender.id,
+                crate::nickname_for(&ctx, sender.id.0.as_ref())?,
+                Some(&sender),
+            );
+            let from_nickname = escape_mention_metadata(&from.nickname);
             // Persist a direct Message so it lands in the target's inbox and is
             // pulled next turn regardless of live state. The body carries the
             // room context so the recipient knows it came from a broadcast. A
@@ -231,6 +235,7 @@ impl CommandHandler for BroadcastMessage {
                         "message_id": ping.id.0.as_ref(),
                         "from_session": sender.id.0.as_ref(),
                         "from_nickname": from_nickname,
+                        "from_participant": from,
                         "to_session": target.id.0.as_ref(),
                         "to_operator": to_operator,
                         "room": escape_mention_metadata(room.id.0.as_ref()),

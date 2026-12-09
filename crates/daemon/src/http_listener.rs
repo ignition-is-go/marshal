@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use marshal_launch::api::{
     GET_LAUNCH_PATH, LAUNCH_PATH, LIST_LAUNCHES_PATH, LaunchKey, LaunchView, STOP_LAUNCH_PATH,
-    Service, TaskState,
+    Service as LaunchService, TaskState,
 };
 use myko::server::MykoServerContext;
 use tokio::{
@@ -65,7 +65,7 @@ pub async fn run_with_launch(
     bind: SocketAddr,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     serve(listener, ctx, stopping, launches).await
@@ -75,7 +75,7 @@ pub async fn serve(
     listener: TcpListener,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let bind = listener.local_addr()?;
     log::info!("marshal hook listener on http://{bind} (/hook/*)");
@@ -102,7 +102,7 @@ async fn handle_conn(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
-    launches: Option<Arc<Service>>,
+    launches: Option<Arc<LaunchService>>,
 ) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
@@ -199,11 +199,20 @@ async fn handle_conn(
             // it arrived: the hook may be killed at its timeout, or a proxy hop
             // may drop it.
             let client_acks = query.split('&').any(|kv| kv == "ack=client");
-            if client_acks && let Some((_, ids)) = &outcome.deferred_ack {
-                let header = ack_header(ids);
-                return write_response_with(&mut stream, 200, &header, &outcome.body).await;
+            let header = if client_acks {
+                outcome
+                    .deferred_ack
+                    .as_ref()
+                    .map(|(_, ids)| ack_header(ids))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let (response, content_type) = outcome.response(query);
+            write_response_type(&mut stream, 200, &header, &response, content_type).await?;
+            if client_acks {
+                return Ok(());
             }
-            write_response(&mut stream, 200, &outcome.body).await?;
             // At-least-once inbox: ack the surfaced messages ONLY after the
             // response was successfully written + flushed above. If that write
             // failed (curl gone / `--max-time` elapsed), the `?` bailed and we
@@ -221,7 +230,7 @@ async fn handle_conn(
 fn launch_response(
     path: &str,
     body: &[u8],
-    launches: &Service,
+    launches: &LaunchService,
     ctx: &Arc<MykoServerContext>,
     runtime: &tokio::runtime::Handle,
     mut stopping: watch::Receiver<bool>,

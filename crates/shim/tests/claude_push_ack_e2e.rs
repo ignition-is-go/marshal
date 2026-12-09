@@ -346,6 +346,12 @@ fn a_push_the_shim_wrote_to_claude_is_acked() {
         pushed["params"]["meta"]["message_id"],
         message_id.0.as_ref()
     );
+    let content = pushed["params"]["content"].as_str().unwrap();
+    assert!(content.ends_with(&format!(
+        " · host push-ack · operator push-ack · session {SENDER}"
+    )));
+    assert!(pushed["params"]["meta"].get("from_participant").is_none());
+    assert_eq!(pushed["params"]["meta"]["from_session"], SENDER);
     wait_until("the shim to ack the push", || cell.is_read(&message_id, me));
 }
 

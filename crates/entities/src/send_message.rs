@@ -80,6 +80,9 @@ pub struct SendMessageResult {
     /// disambiguate by host+cwd in edge cases the client couldn't see).
     pub to_session_id: SessionId,
     pub sent_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub presentation: Option<crate::MessageReceipt>,
     /// Outcome of the synchronous `NotifyChannel` path. This says nothing
     /// about a later wake bridge attempt.
     #[serde(default)]
@@ -191,7 +194,7 @@ impl CommandHandler for SendMessage {
         };
 
         ctx.emit_set(&msg)?;
-        Self::deliver_persisted(&ctx, &recipient, msg)
+        Self::deliver_persisted(&ctx, &sender, &recipient, msg)
     }
 }
 
@@ -199,6 +202,7 @@ impl SendMessage {
     #[cfg(not(target_arch = "wasm32"))]
     fn deliver_persisted(
         ctx: &CommandContext,
+        sender: &Session,
         recipient: &Session,
         msg: Message,
     ) -> Result<SendMessageResult, CommandError> {
@@ -218,6 +222,11 @@ impl SendMessage {
         // window before the assignment saga has run. The full id stays in `meta`
         // for exact reply routing; `from_nickname` lets an agent reply by name.
         let from_nickname = crate::nickname_for(ctx, msg.from_session_id.0.as_ref())?;
+        let from = crate::MessageParticipant::from_report(
+            &msg.from_session_id,
+            from_nickname,
+            Some(sender),
+        );
         let (context_body, body_truncated) = context_preview(&msg.body, CONTEXT_BODY_MAX_CHARS);
         let live_push = match recipient.client_id.as_ref() {
             Some(cid) if recipient_can_render => {
@@ -229,7 +238,7 @@ impl SendMessage {
                     // banner). `meta.body` is a bounded model-context preview;
                     // the persisted Message retains the complete body.
                     direct_push_content(
-                        &from_nickname,
+                        &from.nickname,
                         msg.to_operator.as_deref(),
                         body_truncated.then_some(msg.id.0.as_ref()),
                     ),
@@ -238,7 +247,8 @@ impl SendMessage {
                         "kind": "new_message",
                         "message_id": msg.id.0.as_ref(),
                         "from_session": msg.from_session_id.0.as_ref(),
-                        "from_nickname": from_nickname,
+                        "from_nickname": from.nickname,
+                        "from_participant": from,
                         "to_session": recipient.id.0.as_ref(),
                         // Present when addressed to a human via their operator
                         // identity: the receiving agent should surface it to that
@@ -308,10 +318,22 @@ impl SendMessage {
             }
         }
 
+        let presentation = crate::MessageReceipt {
+            message_id: msg.id.0.to_string(),
+            from,
+            to: crate::MessageParticipant::from_report(
+                &recipient.id,
+                crate::nickname_for(ctx, recipient.id.0.as_ref())
+                    .unwrap_or_else(|_| crate::nickname(recipient.id.0.as_ref())),
+                Some(recipient),
+            ),
+            sent_at: msg.sent_at,
+        };
         Ok(SendMessageResult {
             message_id: msg.id,
             to_session_id: recipient.id.clone(),
             sent_at: msg.sent_at,
+            presentation: Some(presentation),
             live_push,
             wake,
             delivered_live,
@@ -353,6 +375,7 @@ impl CommandHandler for SendLaunchTask {
                 message_id: id,
                 to_session_id: self.to_session_id,
                 sent_at: existing.sent_at,
+                presentation: None,
                 live_push: LivePushStatus::Unknown,
                 wake: WakeStatus::Unobserved,
                 delivered_live: false,
@@ -380,7 +403,7 @@ impl CommandHandler for SendLaunchTask {
         };
         ctx.emit_set(&message)?;
         drop(guard);
-        SendMessage::deliver_persisted(&ctx, recipient, message)
+        SendMessage::deliver_persisted(&ctx, &sender, recipient, message)
     }
 }
 

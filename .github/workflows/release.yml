@@ -74,6 +74,7 @@ jobs:
             build-essential gh jq libssl-dev pkg-config
           gh --version
           jq --version
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-flux
 
@@ -114,6 +115,11 @@ jobs:
           COMPLETE=true
           for asset in \
             install-codex.sh \
+            marshal-x86_64-unknown-linux-gnu \
+            marshal-server-x86_64-unknown-linux-gnu \
+            marshal-client-x86_64-unknown-linux-gnu \
+            marshal-client-x86_64-pc-windows-gnu.exe \
+            marshal-client-aarch64-apple-darwin \
             marshal-launch-x86_64-unknown-linux-gnu \
             marshal-launch-ssh-x86_64-unknown-linux-gnu \
             marshal-daemon-x86_64-unknown-linux-gnu \
@@ -195,11 +201,17 @@ jobs:
           cargo build --locked --release -p marshal-daemon
           cargo build --locked --release -p marshal-shim
           cargo build --locked --release -p marshal-launch -p marshal-launch-ssh
+          cp target/release/marshal marshal-x86_64-unknown-linux-gnu
+          cp target/release/marshal-server marshal-server-x86_64-unknown-linux-gnu
+          cp target/release/marshal-client marshal-client-x86_64-unknown-linux-gnu
           cp target/release/marshal-launch marshal-launch-x86_64-unknown-linux-gnu
           cp target/release/marshal-launch-ssh marshal-launch-ssh-x86_64-unknown-linux-gnu
           cp target/release/marshal-daemon  marshal-daemon-x86_64-unknown-linux-gnu
           cp target/release/marshal-shim    marshal-shim-x86_64-unknown-linux-gnu
           gh release upload "v$VERSION" --clobber \
+            marshal-x86_64-unknown-linux-gnu \
+            marshal-server-x86_64-unknown-linux-gnu \
+            marshal-client-x86_64-unknown-linux-gnu \
             marshal-launch-x86_64-unknown-linux-gnu \
             marshal-launch-ssh-x86_64-unknown-linux-gnu \
             marshal-daemon-x86_64-unknown-linux-gnu \
@@ -212,9 +224,9 @@ jobs:
           # (the 2026-08-19 failure mode — 33 min inside one apt install).
           sudo timeout 8m apt-get install -y -o Acquire::Retries=3 mingw-w64
           cargo build --locked --release -p marshal-shim --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/marshal-client.exe marshal-client-x86_64-pc-windows-gnu.exe
           cp target/x86_64-pc-windows-gnu/release/marshal-shim.exe marshal-shim-x86_64-pc-windows-gnu.exe
-
-          gh release upload "v$VERSION" --clobber marshal-shim-x86_64-pc-windows-gnu.exe
+          gh release upload "v$VERSION" --clobber marshal-client-x86_64-pc-windows-gnu.exe marshal-shim-x86_64-pc-windows-gnu.exe
 
       - name: Report runner resources
         if: always()
@@ -283,6 +295,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-flux
       - name: Publish crates and plugins
@@ -322,6 +335,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build + upload macOS marshal-shim
         env:
@@ -330,9 +344,10 @@ jobs:
           VERSION="${{ needs.release.outputs.version }}"
           rustup target add aarch64-apple-darwin
           cargo build --locked --release -p marshal-shim --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/marshal-client marshal-client-aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/marshal-shim marshal-shim-aarch64-apple-darwin
           gh release upload "v$VERSION" --clobber \
-            marshal-shim-aarch64-apple-darwin
+            marshal-client-aarch64-apple-darwin marshal-shim-aarch64-apple-darwin
 
       - name: Report runner resources
         if: always()

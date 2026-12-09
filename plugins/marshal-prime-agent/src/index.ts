@@ -21,6 +21,8 @@
 
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Text } from "@earendil-works/pi-tui";
+import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotice, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
 
 import { MarshalDaemon } from "./daemon.ts";
 import { pullForTurn } from "./inbox-pull.ts";
@@ -66,6 +68,8 @@ export default async function (pi: ExtensionAPI) {
 }
 
 async function init(pi: ExtensionAPI) {
+  pi.registerMessageRenderer("marshal-channel", incomingRenderer);
+  pi.registerMessageRenderer("marshal-inbox", incomingRenderer);
   const cwd = process.cwd();
   const address = process.env.MARSHAL_DAEMON_ADDRESS || process.env.MYKO_ADDRESS || DEFAULT_ADDRESS;
   const identity = await resolveIdentity(cwd);
@@ -95,7 +99,7 @@ async function init(pi: ExtensionAPI) {
     daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
 
     if (sessionCtx?.hasUI) {
-      sessionCtx.ui.notify(`marshal: new message from ${who}`, "info");
+      sessionCtx.ui.notify(incomingNotice(incomingFromPush(meta)), "info");
     }
 
     const text = meta.body ? `new message from ${who} [response_required=${meta.response_required ?? false}]: ${meta.body}` : undefined;
@@ -109,7 +113,7 @@ async function init(pi: ExtensionAPI) {
             ? `${text}\n[preview truncated; read the full message with marshal_messages${meta.message_id ? ` (message ${meta.message_id})` : ""}]`
             : text;
           await pi.sendMessage(
-            { customType: "marshal-channel", content, display: true, details: meta },
+            { customType: "marshal-channel", content, display: true, details: incomingFromPush(meta) },
             { deliverAs: "steer", triggerTurn: true },
           );
         } else {
@@ -119,7 +123,7 @@ async function init(pi: ExtensionAPI) {
           if (!pull) return;
           try {
             await pi.sendMessage(
-              { customType: "marshal-channel", content: pull.text, display: true, details: meta },
+              { customType: "marshal-channel", content: pull.text, display: true, details: incomingFromMessages(pull.messages, (id) => daemon!.nicknameFor(id)) },
               { deliverAs: "steer", triggerTurn: true },
             );
           } catch (e) {
@@ -333,7 +337,7 @@ async function init(pi: ExtensionAPI) {
     // connected or inject any coordination context intended for its parent.
     if (!sessionId) return;
 
-    const result: { systemPrompt?: string; message?: { customType: string; content: string; display: boolean } } = {};
+    const result: { systemPrompt?: string; message?: { customType: string; content: string; display: boolean; details: IncomingDetails } } = {};
 
     // Add marshal system prompt context (once per turn, before the LLM call).
     result.systemPrompt = event.systemPrompt + "\n\n" + SYSTEM_PROMPT_BLOCK;
@@ -351,6 +355,7 @@ async function init(pi: ExtensionAPI) {
           customType: "marshal-inbox",
           content: pull.text,
           display: true,
+          details: incomingFromMessages(pull.messages, (id) => d.nicknameFor(id)),
         };
         void pull.commit().catch(() => log("inbox ack failed"));
       }
@@ -417,6 +422,8 @@ async function init(pi: ExtensionAPI) {
   pi.registerTool({
     name: "marshal_send_message",
     label: "Marshal Send Message",
+    renderCall: (args, _theme, context) => new Text(context.isPartial ? pendingSendSummary(args.to) : "", 0, 0),
+    renderResult: (result, options, _theme, context) => sendResultComponent(result, options, context),
     description: "Send a direct message to a sibling agent session via marshal. Address it by the recipient's session id or nickname (find ids with marshal_roster, find nicknames there too).",
     promptSnippet: "Send a marshal direct message to a peer session",
     parameters: Type.Object({
@@ -433,7 +440,7 @@ async function init(pi: ExtensionAPI) {
         const wake = r.wake ?? (r.deliveredLive ? "not_needed" : "unobserved");
         return {
           content: [{ type: "text", text: `sent (message ${r.messageId}; persisted=true; live_push=${livePush}; wake=${wake})` }],
-          details: { messageId: r.messageId, livePush, wake },
+          details: { accepted: true, presentation: r.presentation, recipientSessionId: r.toSessionId, body: params.body, messageId: r.messageId, livePush, wake },
         };
       } catch (e: unknown) {
         return {

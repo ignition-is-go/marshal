@@ -1,11 +1,11 @@
-//! marshal-daemon — myko coordination server.
-//!
-//! Single binary: spins up a Myko server over WebSocket and registers
-//! the entities defined in the `entities` crate. Persistence is Postgres via
-//! myko when `MYKO_POSTGRES_URL` is set (durable, latest-state-per-entity —
-//! like pulse-cluster / pulse-ctx); otherwise the daemon runs ephemeral. Bind
-//! address is configurable so the server can be hosted remotely; clients
-//! (shims, TUIs, web UIs) point their `MykoClient` at it.
+// marshal-daemon — myko coordination server.
+//
+// Single binary: spins up a Myko server over WebSocket and registers
+// the entities defined in the `entities` crate. Persistence is Postgres via
+// myko when `MYKO_POSTGRES_URL` is set (durable, latest-state-per-entity —
+// like pulse-cluster / pulse-ctx); otherwise the daemon runs ephemeral. Bind
+// address is configurable so the server can be hosted remotely; clients
+// (shims, TUIs, web UIs) point their `MykoClient` at it.
 
 use anyhow::{Context, Result};
 use myko_server::mcp::dispatch::ServerInfo;
@@ -41,7 +41,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!("marshal-daemon {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
@@ -100,6 +100,49 @@ async fn main() -> Result<()> {
     // the event table grows with session lifecycle, not with heartbeats
     // (lv-6731). Late-bound to the Postgres producer after build below.
     let session_filter = Arc::new(daemon::liveness_filter::SessionLivenessFilter::new());
+    if !launch_service {
+        log::info!("[launch] launch service off (MARSHAL_LAUNCH_SERVICE=off)");
+    }
+    let launches = std::env::var_os("MARSHAL_LAUNCH_STATE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("MARSHAL_STATE_DIR")
+                .map(|path| std::path::PathBuf::from(path).join("launches"))
+        })
+        .or_else(|| {
+            marshal_launch::record::default_path()
+                .ok()
+                .map(|p| p.with_file_name("launches"))
+        })
+        .filter(|_| launch_service)
+        .map(|state| {
+            let local = if bind_addr.ip().is_unspecified() {
+                let ip = if bind_addr.is_ipv4() {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                };
+                SocketAddr::new(ip, bind_addr.port())
+            } else {
+                bind_addr
+            };
+            let local = format!("ws://{local}");
+            let launch_address = marshal_launch::address::configured_from_environment(
+                std::env::var("MARSHAL_LAUNCH_ADDRESS").ok(),
+            )
+            .unwrap_or_else(|| local.clone());
+            let hook_base = std::env::var("MARSHAL_BASE_URL")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| marshal_launch::api::hook_url(&launch_address, hook_bind.port()).ok());
+            Arc::new(marshal_launch::api::Service::new(
+                state,
+                local,
+                launch_address,
+                hook_base,
+            ))
+        });
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut builder = MykoServer::builder()
         .with_auth_provider(daemon::auth::trusted_relay_provider())
         .try_after_init(move |server| {
@@ -114,6 +157,17 @@ async fn main() -> Result<()> {
             if let Some((address, provider)) = authenticated_mcp {
                 daemon::gateway::start(address, server, GatewayAccess::Full, provider)?;
             }
+            // Both tasks read and mutate durable entities, so they start after hydration.
+            tokio::spawn(daemon::cleanup::run_sweeper(server.ctx()));
+            let hook_ctx = Arc::new(server.ctx());
+            tokio::spawn(async move {
+                if let Err(e) =
+                    daemon::http_listener::run_with_launch(hook_bind, hook_ctx, stop_rx, launches)
+                        .await
+                {
+                    log::error!("[hook] listener exited: {e}");
+                }
+            });
             Ok(())
         })
         .with_bind_addr(bind_addr)
@@ -159,75 +213,6 @@ async fn main() -> Result<()> {
         session_filter.bind(Arc::new(handle));
     }
 
-    // Spawn the periodic sweeper. WS-shim sessions reap on client loss +
-    // grace; pull/hook sessions reap on the activity backstop. See cleanup.
-    tokio::spawn(daemon::cleanup::run_sweeper(server.ctx()));
-
-    // Spawn marshal's own plain-HTTP listener for the Claude Code `/hook/*`
-    // endpoints. Shares the server ctx (same registry + event log); stock
-    // myko's MCP listener is left untouched on its own port.
-    //
-    // Set on SIGTERM or Ctrl-C, so held waits end cleanly before the daemon exits.
-    // A listener that can't bind or stops is logged, and the daemon keeps
-    // running, as it always has: the hooks fail quietly within their timeout
-    // when nothing answers.
-    // `MARSHAL_LAUNCH_SERVICE=off` leaves the hook listener with hooks only: a
-    // daemon whose hook port is reachable from other hosts can then not be asked
-    // to start agents on this one.
-    if !launch_service {
-        log::info!("[launch] launch service off (MARSHAL_LAUNCH_SERVICE=off)");
-    }
-    let launches = std::env::var_os("MARSHAL_LAUNCH_STATE")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("MARSHAL_STATE_DIR")
-                .map(|path| std::path::PathBuf::from(path).join("launches"))
-        })
-        .or_else(|| {
-            marshal_launch::record::default_path()
-                .ok()
-                .map(|p| p.with_file_name("launches"))
-        })
-        .filter(|_| launch_service)
-        .map(|state| {
-            let local = if bind_addr.ip().is_unspecified() {
-                let ip = if bind_addr.is_ipv4() {
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                } else {
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-                };
-                SocketAddr::new(ip, bind_addr.port())
-            } else {
-                bind_addr
-            };
-            let local = format!("ws://{local}");
-            let launch_address = marshal_launch::address::configured_from_environment(
-                std::env::var("MARSHAL_LAUNCH_ADDRESS").ok(),
-            )
-            .unwrap_or_else(|| local.clone());
-            let hook_base = std::env::var("MARSHAL_BASE_URL")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .or_else(|| marshal_launch::api::hook_url(&launch_address, hook_bind.port()).ok());
-            Arc::new(marshal_launch::api::Service::new(
-                state,
-                local,
-                launch_address,
-                hook_base,
-            ))
-        });
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    {
-        let hook_ctx = Arc::new(server.ctx());
-        tokio::spawn(async move {
-            if let Err(e) =
-                daemon::http_listener::run_with_launch(hook_bind, hook_ctx, stop_rx, launches).await
-            {
-                log::error!("[hook] listener exited: {e}");
-            }
-        });
-    }
-
     log::info!("marshal-daemon listening on ws://{bind_addr}, hooks on http://{hook_bind}");
     tokio::select! {
         r = server.run() => r.map_err(|e| anyhow::anyhow!(e))?,
@@ -271,11 +256,11 @@ async fn stop_signal() -> &'static str {
 /// configuration from the environment.
 fn usage() -> String {
     format!(
-        "marshal-daemon {version}
-Marshal coordination daemon: serves the session roster, rooms and messages
-to marshal-shim, marshal-tui and the agent plugins.
+        "{binary} {version}
+Runs the shared Marshal server. Hosts the session roster, rooms, messaging,
+and the worker launch API. Agent hosts connect through marshal-shim.
 
-Usage: marshal-daemon [OPTIONS]
+Usage: {binary} [OPTIONS]
 
 Options:
   -h, --help     Print this help and exit
@@ -283,9 +268,8 @@ Options:
 
 Environment:
   MARSHAL_BIND       WebSocket and MCP listen address (default {DEFAULT_BIND})
-  MARSHAL_HOOK_BIND  HTTP hook listen address (default {DEFAULT_HOOK_BIND})
-  MARSHAL_LAUNCH_SERVICE  on (default) or off: serve the launch API
-                     (/launch/v1/*) on the hook listener
+  MARSHAL_HOOK_BIND  HTTP hook and launch API listen address (default {DEFAULT_HOOK_BIND})
+  MARSHAL_LAUNCH_SERVICE  on (default) or off: serve the launch API on the hook listener
   MARSHAL_VIEW_BIND  Optional loopback address for read-only Myko WebSocket
   MARSHAL_MCP_AUTH_BIND  Optional loopback address for authenticated MCP
   MARSHAL_MCP_AUTH_ISSUER  Trusted Auth0 issuer
@@ -295,6 +279,7 @@ Environment:
                      runs ephemeral and keeps nothing across a restart
   RUST_LOG           Log filter (default info)
 ",
+        binary = env!("CARGO_BIN_NAME"),
         version = env!("CARGO_PKG_VERSION"),
     )
 }

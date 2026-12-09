@@ -265,7 +265,7 @@ export class MarshalDaemon {
    * in the conversation, or release it if it never gets there, so a message is
    * never marked read without having been shown.
    */
-  pullInbox(sessionId: string): Promise<InboxPull | null> {
+  pullInbox(sessionId: string): Promise<InboxPull<MessageView> | null> {
     if (!this.connected) return Promise.resolve(null);
     return this.inbox.pull(sessionId).catch(() => null);
   }

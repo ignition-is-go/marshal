@@ -7,6 +7,15 @@ use serde_json::json;
 
 #[test]
 fn cli_submits_to_the_general_launch_api() {
+    submit(env!("CARGO_BIN_EXE_marshal"), &["launch"]);
+}
+
+#[test]
+fn legacy_launcher_submits_to_the_same_api() {
+    submit(env!("CARGO_BIN_EXE_marshal-launch"), &[]);
+}
+
+fn submit(program: &str, prefix: &[&str]) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let http = std::thread::spawn(move || {
@@ -57,7 +66,8 @@ fn cli_submits_to_the_general_launch_api() {
         )
         .unwrap();
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_marshal-launch"))
+    let output = Command::new(program)
+        .args(prefix)
         .args([
             "ssh",
             "claude",
