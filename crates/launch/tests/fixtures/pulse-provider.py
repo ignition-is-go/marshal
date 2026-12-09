@@ -13,6 +13,8 @@ worker = None
 receipt = None
 starts = 0
 posts = []
+task_posts = []
+turns = []
 fail_lookup_once = False
 
 
@@ -63,7 +65,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global fail_lookup_once
         if self.path == "/proof":
-            return self.reply(dict(starts=starts, posts=posts, receipt=receipt,
+            return self.reply(dict(starts=starts, posts=posts, receipt=receipt, task_posts=task_posts, turns=turns,
                                    worker_live=worker is not None and worker.poll() is None,
                                    worker_group_live=group_live()))
         if self.headers.get("Authorization") != "Bearer owned-fixture-token":
@@ -90,6 +92,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert self.headers["Idempotency-Key"].startswith("marshal-stop-")
             stop()
             return self.reply(dict(operation=operation("archiveSession")))
+        if self.path == "/api/pulse/environments/fixture/managed-launches/" + config["launch_id"] + "/first-task":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            expected = {"idempotency_key": config["launch_id"] + ":first-task",
+                        "task": "owned first task token"}
+            task_posts.append(body)
+            if receipt is None or body != expected:
+                return self.reply({}, 409)
+            if not turns:
+                turns.append(body)
+                return self.reply({}, 503)
+            task_operation = operation("startTurn")
+            task_operation.update(result={"sessionId": "fixture-session", "turnId": "fixture-turn"})
+            return self.reply({"operation": task_operation})
         if self.path != "/api/pulse/environments/fixture/managed-launches":
             return self.reply({}, 404)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

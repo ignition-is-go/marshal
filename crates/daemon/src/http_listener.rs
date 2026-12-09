@@ -17,8 +17,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 use marshal_launch::api::{
-    GET_LAUNCH_PATH, LAUNCH_PATH, LIST_LAUNCHES_PATH, LaunchKey, LaunchView, STOP_LAUNCH_PATH,
-    Service as LaunchService, TaskState,
+    GET_LAUNCH_PATH, LAUNCH_PATH, LIST_LAUNCHES_PATH, LIST_PROVIDERS_PATH, LaunchKey, LaunchView,
+    STOP_LAUNCH_PATH, Service as LaunchService, TaskState,
 };
 use myko::server::MykoServerContext;
 use tokio::{
@@ -166,7 +166,7 @@ async fn handle_conn(
 
     if matches!(
         path,
-        LAUNCH_PATH | GET_LAUNCH_PATH | STOP_LAUNCH_PATH | LIST_LAUNCHES_PATH
+        LAUNCH_PATH | GET_LAUNCH_PATH | STOP_LAUNCH_PATH | LIST_LAUNCHES_PATH | LIST_PROVIDERS_PATH
     ) && let Some(launches) = launches
     {
         let path = path.to_owned();
@@ -252,7 +252,10 @@ fn launch_response(
             TaskState::DeliveryUncertain { message_id } | TaskState::Stored { message_id } => {
                 message_id.clone()
             }
-            TaskState::NotRequested | TaskState::Acknowledged { .. } => return view,
+            TaskState::NotRequested
+            | TaskState::Acknowledged { .. }
+            | TaskState::ProviderDeliveryUncertain { .. }
+            | TaskState::ProviderDelivered { .. } => return view,
         };
         let reads = reads.get_or_init(|| {
             cmd.exec_query(marshal_entities::GetAllMessageReads {})
@@ -309,6 +312,7 @@ fn launch_response(
             let key: LaunchKey = serde_json::from_slice(body)?;
             serde_json::to_string(&observed(runtime.block_on(launches.stop(&key.launch_id))?))?
         }
+        LIST_PROVIDERS_PATH => serde_json::to_string(&launches.providers())?,
         LIST_LAUNCHES_PATH => serde_json::to_string(
             &launches
                 .list()?

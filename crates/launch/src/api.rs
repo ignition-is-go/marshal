@@ -1,6 +1,6 @@
 //! The Marshal launch API and its service-owned recovery records.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::{
-    BackendIntent, LaunchBackend, LaunchContext, LaunchIntent, LaunchRequest, Launched, Plan,
-    StopReceipt, address, backend_for, first_task, join,
+    BackendIntent, ExternalBackend, LaunchBackend, LaunchContext, LaunchIntent, LaunchRequest,
+    Launched, Plan, StopReceipt, address, backend_for, first_task, join,
 };
 
 pub const LAUNCH_PATH: &str = "/launch/v1/start";
 pub const GET_LAUNCH_PATH: &str = "/launch/v1/get";
 pub const STOP_LAUNCH_PATH: &str = "/launch/v1/stop";
+pub const LIST_PROVIDERS_PATH: &str = "/launch/v1/providers";
 pub const LIST_LAUNCHES_PATH: &str = "/launch/v1/list";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -55,6 +56,8 @@ pub enum TaskState {
     DeliveryUncertain { message_id: String },
     Stored { message_id: String },
     Acknowledged { message_id: String },
+    ProviderDeliveryUncertain { idempotency_key: String },
+    ProviderDelivered { receipt_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,6 +88,7 @@ pub struct Service {
     daemon_address: String,
     launch_address: String,
     hook_base: Option<String>,
+    providers: BTreeMap<String, ExternalBackend>,
     active: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
@@ -112,7 +116,36 @@ impl Service {
             daemon_address,
             launch_address,
             hook_base,
+            providers: BTreeMap::new(),
             active: Mutex::default(),
+        }
+    }
+
+    pub fn with_providers(mut self, programs: BTreeMap<String, PathBuf>) -> Result<Self> {
+        self.providers = programs
+            .into_iter()
+            .map(|(name, program)| Ok((name.clone(), ExternalBackend::configured(name, program)?)))
+            .collect::<Result<_>>()?;
+        Ok(self)
+    }
+
+    pub fn providers(&self) -> Vec<&str> {
+        self.providers.keys().map(String::as_str).collect()
+    }
+
+    fn backend(&self, request: &StartLaunch) -> Result<Box<dyn LaunchBackend>> {
+        match &request.intent {
+            LaunchIntent::Process { .. } => backend_for(&request.backend),
+            LaunchIntent::Managed(intent) => {
+                ensure!(
+                    request.backend == intent.provider,
+                    "managed launch backend must match the provider"
+                );
+                let backend = self.providers.get(&intent.provider).with_context(|| {
+                    format!("managed provider {:?} is not configured", intent.provider)
+                })?;
+                Ok(Box::new(backend.clone()))
+            }
         }
     }
 
@@ -181,7 +214,7 @@ impl Service {
         let path = self.path(&request.launch_id)?;
         let mut operation = self.begin(&request.launch_id)?;
         ensure!(request.timeout_secs > 0, "join timeout must be positive");
-        let backend = backend_for(&request.backend)?;
+        let backend = self.backend(&request)?;
         let mut entry = match Self::load(&path)? {
             Some(entry) => {
                 ensure!(
@@ -344,7 +377,31 @@ impl Service {
         if matches!(
             entry.view.process,
             ProcessState::Absent | ProcessState::Exited
-        ) {
+        ) && !matches!(entry.view.task, TaskState::ProviderDeliveryUncertain { .. })
+        {
+            return Ok(());
+        }
+        if matches!(entry.request.intent, LaunchIntent::Managed(_)) {
+            if let Some(task) = &entry.request.first_task
+                && matches!(
+                    entry.view.task,
+                    TaskState::Pending | TaskState::ProviderDeliveryUncertain { .. }
+                )
+            {
+                let idempotency_key = match &entry.view.task {
+                    TaskState::ProviderDeliveryUncertain { idempotency_key } => {
+                        idempotency_key.clone()
+                    }
+                    _ => format!("{}:first-task", entry.request.launch_id),
+                };
+                entry.view.task = TaskState::ProviderDeliveryUncertain {
+                    idempotency_key: idempotency_key.clone(),
+                };
+                Self::save(path, entry)?;
+                let receipt_id =
+                    backend.submit_first_task(&entry.handle, &idempotency_key, task)?;
+                entry.view.task = TaskState::ProviderDelivered { receipt_id };
+            }
             return Ok(());
         }
         if entry.view.session_id.is_some() && entry.view.task != TaskState::Pending {
@@ -403,7 +460,8 @@ impl Service {
     pub fn get(&self, id: &str) -> Result<LaunchView> {
         let mut entry = Self::load(&self.path(id)?)?.context("launch not found")?;
         if entry.attempted && entry.view.process != ProcessState::Stopped {
-            let result = backend_for(&entry.request.backend)
+            let result = self
+                .backend(&entry.request)
                 .and_then(|backend| Self::observe(&mut entry, backend.as_ref()));
             if let Err(error) = result {
                 entry.view.process = ProcessState::Unknown;
@@ -442,7 +500,8 @@ impl Service {
         entry.stop_requested = true;
         Self::save(&path, &entry)?;
         let receipt = if entry.attempted {
-            backend_for(&entry.request.backend).and_then(|backend| backend.stop(&entry.handle))
+            self.backend(&entry.request)
+                .and_then(|backend| backend.stop(&entry.handle))
         } else {
             Ok(StopReceipt::Stopped)
         };

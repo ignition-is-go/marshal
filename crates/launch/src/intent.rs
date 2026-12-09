@@ -24,45 +24,10 @@ pub enum LaunchIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ManagedIntent {
-    Pulse {
-        environment_id: String,
-        preset_id: String,
-        workspace: PulseWorkspace,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "provider",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum PulseWorkspace {
-    Session {},
-    PulseRoot {},
-    ExistingDirectory {
-        path: String,
-        display_name: Option<String>,
-    },
-    Pulse {
-        repositories: Vec<String>,
-        identity: WorkspaceIdentity,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum WorkspaceIdentity {
-    Name { name: String },
-    LeviTask { task_id: String },
+pub struct ManagedIntent {
+    pub provider: String,
+    #[serde(flatten)]
+    pub options: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,27 +155,20 @@ mod tests {
     }
 
     #[test]
-    fn managed_intent_rejects_process_fields_unknown_providers_and_tasks() {
-        for (key, value) in [
-            ("argv", json!(["sh"])),
-            ("env", json!({})),
-            ("cwd", json!("/tmp")),
-            ("options", json!([])),
-            ("first_task", json!("do work")),
-        ] {
-            let mut wire = managed();
-            wire["intent"][key] = value;
-            assert!(
-                serde_json::from_value::<LaunchRequest>(wire).is_err(),
-                "accepted {key}"
-            );
-        }
+    fn managed_intent_preserves_options_for_other_providers() {
         let mut wire = managed();
-        wire["intent"]["provider"] = json!("unknown");
-        assert!(serde_json::from_value::<LaunchRequest>(wire).is_err());
-        let mut wire = managed();
-        wire["first_task"] = json!("do work");
-        assert!(serde_json::from_value::<LaunchRequest>(wire).is_err());
+        wire["intent"] = json!({
+            "kind": "managed",
+            "provider": "other",
+            "pool": {"label": "linux", "size": 2}
+        });
+        let request: LaunchRequest = serde_json::from_value(wire.clone()).unwrap();
+        let BackendIntent::Managed(intent) = &request.intent else {
+            panic!("expected managed intent");
+        };
+        assert_eq!(intent.provider, "other");
+        assert_eq!(intent.options["pool"], json!({"label": "linux", "size": 2}));
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
     }
 
     #[test]
@@ -294,39 +252,6 @@ mod tests {
                 serde_json::from_value::<LaunchRequest>(invalid).is_err(),
                 "accepted backend process field {field}"
             );
-        }
-    }
-
-    #[test]
-    fn workspace_selectors_reject_unexpected_launch_fields() {
-        for provider in ["session", "pulseRoot"] {
-            for (field, value) in [
-                ("argv", json!(["sh"])),
-                ("env", json!({"TOKEN": "secret"})),
-                ("path", json!("/unexpected")),
-                ("other", json!(true)),
-            ] {
-                let mut wire = json!({"provider": provider});
-                wire[field] = value;
-                assert!(
-                    serde_json::from_value::<PulseWorkspace>(wire).is_err(),
-                    "accepted {provider}.{field}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn pulse_workspace_selectors_match_the_pulse_contract() {
-        for wire in [
-            json!({"provider": "session"}),
-            json!({"provider": "pulseRoot"}),
-            json!({"provider": "existingDirectory", "path": "/scoped/work", "displayName": null}),
-            json!({"provider": "pulse", "repositories": ["repo"], "identity": {"kind": "name", "name": "work"}}),
-            json!({"provider": "pulse", "repositories": ["repo"], "identity": {"kind": "leviTask", "taskId": "lv-1234"}}),
-        ] {
-            let selector: PulseWorkspace = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(serde_json::to_value(selector).unwrap(), wire);
         }
     }
 }

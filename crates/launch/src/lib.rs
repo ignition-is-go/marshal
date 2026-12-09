@@ -11,10 +11,7 @@ pub mod external;
 pub mod first_task;
 pub mod intent;
 pub mod join;
-pub use intent::{
-    BackendIntent, LaunchContext, LaunchIntent, LaunchRequest, ManagedIntent, PulseWorkspace,
-    WorkspaceIdentity,
-};
+pub use intent::{BackendIntent, LaunchContext, LaunchIntent, LaunchRequest, ManagedIntent};
 pub mod record;
 pub mod tmux;
 
@@ -108,6 +105,16 @@ pub trait LaunchBackend: Send + Sync {
     /// Observe launch metadata using the stable handle after a lost start response.
     fn recover(&self, _req: &LaunchRequest) -> Result<Option<Launched>> {
         Ok(None)
+    }
+    /// Deliver a first task to the conversation bound to the managed handle.
+    /// Repeating an idempotency key must return the original receipt.
+    fn submit_first_task(
+        &self,
+        _handle: &str,
+        _idempotency_key: &str,
+        _task: &str,
+    ) -> Result<String> {
+        bail!("backend does not support managed first-task delivery")
     }
     /// Stop what `handle` names.
     fn stop(&self, handle: &str) -> Result<StopReceipt>;
