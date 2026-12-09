@@ -240,8 +240,21 @@ Invoke-WebRequest `
 
 Windows installs the stable copy under
 `%LOCALAPPDATA%\marshal\bin` and adds that directory to the user `PATH`.
-Restart the shell after setup. Both commands are idempotent; rerun them to
-refresh the shim, hooks, or daemon address.
+Open a new PowerShell window and launch Codex through Marshal to enable idle
+message delivery.
+
+```powershell
+marshal-shim codex-run
+```
+
+To resume your most recent conversation, exit its current TUI first, then run
+`marshal-shim codex-run resume --last`.
+
+To verify idle delivery, leave the launched session at its input prompt and ask
+a peer to send it a test direct message. Confirm the message starts a turn
+without typing a prompt.
+
+Rerun setup to refresh the shim, hooks, or daemon address.
 
 For a source build, install `marshal-shim` with Cargo and run the same setup
 command:
