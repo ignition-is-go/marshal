@@ -4,7 +4,7 @@
     "@opencode-ai/plugin": "^1.17.11",
     "zod": "^4.1.8"
   },
-  "description": "opencode plugin that connects an opencode session to the marshal coordination daemon \u2014 roster registration, send_message/broadcast/join_room/leave_room/set_status tools, and real-time + per-turn delivery of sibling-agent messages. The opencode-native counterpart of the Claude Code marshal-shim, built on opencode's plugin hooks instead of a shim binary.",
+  "description": "opencode plugin that connects an opencode session to the marshal coordination daemon — roster registration, send_message/broadcast/join_room/leave_room/set_status tools, and real-time + per-turn delivery of sibling-agent messages. The opencode-native counterpart of the Claude Code marshal-shim, built on opencode's plugin hooks instead of a shim binary.",
   "devDependencies": {
     "@opencode/plugin": "2.4.6",
     "@types/bun": "^1.3.14",
@@ -42,5 +42,5 @@
     "check": "tsc --noEmit"
   },
   "type": "module",
-  "version": "0.64.0"
+  "version": "0.65.0"
 }
