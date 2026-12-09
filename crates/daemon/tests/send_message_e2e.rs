@@ -437,6 +437,14 @@ fn send_message_delivers_then_persists_when_recipient_is_live() {
         Some(&serde_json::json!(marshal_entities::nickname("sess-alpha")))
     );
 
+    assert_eq!(
+        push.meta["from_participant"],
+        serde_json::json!({
+            "sessionId": "sess-alpha",
+            "nickname": marshal_entities::nickname("sess-alpha"),
+        })
+    );
+
     // And the server persisted exactly one Message. Persistence happens before
     // the best-effort push so a failed push cannot lose the message.
     assert_eq!(

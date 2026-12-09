@@ -15,10 +15,8 @@
 //! bridge. Its pane supervisor replaces exited frontends on the next raw tmux
 //! attachment. The bridge retains real subscriptions to resumable threads until
 //! explicit managed stop. Other Unix launches use Codex's managed daemon.
-//! Native Windows does not
-//! have that daemon. Windows discovers the persistent authenticated server
-//! in CODEX_HOME/remote-control, or uses MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE
-//! when explicitly set. Unmanaged homes use an isolated server for the TUI.
+//! Windows reuses an explicitly configured shared server or starts an
+//! authenticated server for this user and CODEX_HOME.
 //!
 //! The bridge watches marshal's durable message/read views. When a direct
 //! unread message targets an idle thread on the local app-server, the bridge
@@ -41,6 +39,8 @@ mod keeper;
 #[cfg(target_os = "linux")]
 mod managed;
 mod presence;
+#[cfg(windows)]
+mod windows_server;
 use keeper::ThreadKeepers;
 
 use std::net::{TcpListener, TcpStream};
@@ -75,13 +75,13 @@ use myko::client::{ConnectionStatus, MykoClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::client::Request};
 use tokio_tungstenite::{
-    WebSocketStream, accept_async_with_config, connect_async_with_config,
+    WebSocketStream, connect_async_with_config,
     tungstenite::{Message as WebSocketMessage, protocol::WebSocketConfig},
 };
+#[cfg(unix)]
+use tokio_tungstenite::{accept_async_with_config, client_async_with_config};
 
 // Match Codex 0.163.0's REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE:
 // https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/app-server-client/src/remote.rs#L67
@@ -90,6 +90,8 @@ fn app_server_websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(128 * 1024 * 1024))
         .max_message_size(Some(128 * 1024 * 1024))
 }
+
+const TUI_PROXY_TOKEN_ENV: &str = "MARSHAL_CODEX_TUI_PROXY_TOKEN";
 
 const DEFAULT_POLL: Duration = Duration::from_millis(750);
 const WAKE_COALESCE_WINDOW: Duration = Duration::from_secs(30);
@@ -198,6 +200,11 @@ fn wake_lock_path(app_server: &AppServerEndpoint, daemon: &str) -> PathBuf {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf(),
+        #[cfg(windows)]
+        AppServerEndpoint::WebSocket(_) => std::env::var_os("LOCALAPPDATA")
+            .map(|path| PathBuf::from(path).join("marshal"))
+            .unwrap_or_else(std::env::temp_dir),
+        #[cfg(not(windows))]
         AppServerEndpoint::WebSocket(_) => std::env::temp_dir(),
     };
     directory.join(format!(".marshal-codex-wake-{suffix}.lock"))
@@ -228,6 +235,10 @@ impl WakeLeadership {
     fn ready(&mut self, now: Instant) -> Result<bool> {
         use std::os::windows::fs::OpenOptionsExt;
         if self.lock.is_none() {
+            if let Some(directory) = self.lock_path.parent() {
+                fs::create_dir_all(directory)
+                    .context("creating the Windows wake lock directory")?;
+            }
             match fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -468,6 +479,14 @@ struct LaunchedAppServer {
     bridge_args: Vec<String>,
     child: Option<Child>,
     proxy_path: Option<PathBuf>,
+    #[cfg(windows)]
+    windows_auth: Option<WindowsOwnedServerAuth>,
+}
+
+#[cfg(windows)]
+struct WindowsOwnedServerAuth {
+    connection_file: PathBuf,
+    proxy_token: String,
 }
 
 /// Launch a normal interactive Codex TUI against a shared local app-server while
@@ -485,13 +504,18 @@ pub fn run_codex(args: &[String]) -> Result<()> {
              turn; plain Codex remains inbox-at-next-boundary.\n\
              \n\
              Set MARSHAL_CODEX_BIN to override the `codex` executable.\n\
-             Set MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE to attach to a persistent Windows server."
+             Set MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE to use an externally managed Windows server."
         );
         return Ok(());
     }
 
     let codex = std::env::var("MARSHAL_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
     run_codex_binary(&codex, args)
+}
+
+#[cfg(windows)]
+pub fn run_server_command(args: &[String]) -> Result<()> {
+    windows_server::command(args)
 }
 
 fn launch_id_from_env() -> Option<String> {
@@ -512,8 +536,15 @@ fn codex_child(codex: &str) -> Command {
 }
 
 fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
-    if launch_id_from_env().is_some() {
-        let daemon = crate::daemon_address();
+    let managed_launch = launch_id_from_env().is_some();
+    let daemon = if managed_launch {
+        crate::daemon_address()
+    } else {
+        crate::codex_setup::configured_daemon()
+            .context("reading the Marshal endpoint from Codex configuration")?
+            .unwrap_or_else(crate::daemon_address)
+    };
+    if managed_launch {
         let hook_base = crate::codex_hook::registration_base(&daemon);
         crate::codex_setup::check_launch_wiring(&daemon, &hook_base)
             .context("Codex launch requires working Marshal inbox wiring")?;
@@ -553,6 +584,7 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
     let cwd = std::env::current_dir().context("getting codex-run cwd")?;
     let thread_cwd = codex_thread_cwd(args, &cwd);
     let mut bridge_args = app_server.bridge_args.clone();
+    bridge_args.extend(["--daemon".to_owned(), daemon]);
     bridge_args.push("--ready-file".to_string());
     bridge_args.push(ready_file.to_string_lossy().into_owned());
     bridge_args.push("--launcher-state-file".to_string());
@@ -581,6 +613,15 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
         .args(&bridge_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    if let Some(auth) = &app_server.windows_auth {
+        bridge_command
+            .env(
+                "MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE",
+                &auth.connection_file,
+            )
+            .env(TUI_PROXY_TOKEN_ENV, &auth.proxy_token);
+    }
     #[cfg(unix)]
     let (bridge_stdin, _launcher_liveness) =
         UnixStream::pair().context("creating launcher liveness pipe")?;
@@ -623,6 +664,14 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
                 .map(|state| state.generation)
                 .unwrap_or_default();
             let mut command = codex_tui_command(codex, &app_server.remote, &tui_args, &cwd);
+            #[cfg(windows)]
+            if let Some(auth) = &app_server.windows_auth {
+                let mut authenticated_args =
+                    vec![format!("--remote-auth-token-env={TUI_PROXY_TOKEN_ENV}")];
+                authenticated_args.extend(tui_args.iter().cloned());
+                command = codex_tui_command(codex, &app_server.remote, &authenticated_args, &cwd);
+                command.env(TUI_PROXY_TOKEN_ENV, &auth.proxy_token);
+            }
             #[cfg(target_os = "linux")]
             let status = if managed.is_some() {
                 let mut frontend = command.spawn().context("starting managed Codex frontend")?;
@@ -716,7 +765,7 @@ fn run_native_codex(codex: &str, args: &[String], bridge_error: &anyhow::Error) 
     if launch_id_from_env().is_some() {
         anyhow::bail!("Codex launch requires the live-delivery bridge: {bridge_error:#}");
     }
-    if shared_connection_path().is_some() {
+    if cfg!(windows) || shared_connection_path().is_some() {
         anyhow::bail!(
             "shared Codex server unavailable: {bridge_error:#}; no isolated session was started"
         );
@@ -1029,6 +1078,7 @@ async fn spawn_tui_proxy(
     proxy: Option<AppServerEndpoint>,
     upstream: AppServerEndpoint,
     launcher: Option<SharedLauncherState>,
+    proxy_token: Option<Arc<str>>,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let Some(proxy) = proxy else {
         return Ok(tokio::spawn(std::future::pending::<Result<()>>()));
@@ -1051,7 +1101,10 @@ async fn spawn_tui_proxy(
                 .await
                 .with_context(|| format!("binding Codex TUI proxy {proxy}"))?;
             Ok(tokio::spawn(run_tcp_tui_proxy(
-                listener, upstream, launcher,
+                listener,
+                upstream,
+                launcher,
+                proxy_token,
             )))
         }
         _ => anyhow::bail!("Codex TUI proxy and app-server transports must match"),
@@ -1101,6 +1154,7 @@ async fn run_tcp_tui_proxy(
     listener: tokio::net::TcpListener,
     upstream: String,
     launcher: Option<SharedLauncherState>,
+    proxy_token: Option<Arc<str>>,
 ) -> Result<()> {
     loop {
         let (stream, _) = listener
@@ -1109,12 +1163,37 @@ async fn run_tcp_tui_proxy(
             .context("accepting Codex TUI proxy client")?;
         let upstream = upstream.clone();
         let launcher = launcher.clone();
+        let proxy_token = proxy_token.clone();
         tokio::spawn(async move {
             let result = async {
-                let downstream =
-                    accept_async_with_config(stream, Some(app_server_websocket_config()))
-                        .await
-                        .context("accepting Codex TUI WebSocket")?;
+                use tokio_tungstenite::tungstenite::{
+                    handshake::server::{ErrorResponse, Request, Response},
+                    http::{StatusCode, header::AUTHORIZATION},
+                };
+                #[allow(clippy::result_large_err)] // Tungstenite requires this callback error type.
+                let check = move |request: &Request, response: Response| {
+                    let Some(expected) = proxy_token.as_deref() else {
+                        return Ok(response);
+                    };
+                    let token = request
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|header| header.to_str().ok())
+                        .and_then(|value| value.strip_prefix("Bearer "));
+                    if token.is_some_and(|token| valid_proxy_token(token, expected)) {
+                        return Ok(response);
+                    }
+                    let mut error = ErrorResponse::new(None);
+                    *error.status_mut() = StatusCode::UNAUTHORIZED;
+                    Err(error)
+                };
+                let downstream = tokio_tungstenite::accept_hdr_async_with_config(
+                    stream,
+                    check,
+                    Some(app_server_websocket_config()),
+                )
+                .await
+                .context("accepting Codex TUI WebSocket")?;
                 let (upstream, _) = connect_async_with_config(
                     app_server_request(&upstream)?,
                     Some(app_server_websocket_config()),
@@ -1130,6 +1209,15 @@ async fn run_tcp_tui_proxy(
             }
         });
     }
+}
+
+fn valid_proxy_token(supplied: &str, expected: &str) -> bool {
+    supplied.len() == expected.len()
+        && supplied
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
 }
 
 #[derive(Debug)]
@@ -1346,7 +1434,13 @@ fn launch_app_server(codex: &str) -> Result<LaunchedAppServer> {
     if let Some(connection) = shared_connection()? {
         return shared_app_server(&connection.endpoint);
     }
-    launch_isolated_app_server(codex, false)
+    let (connection, path) = windows_server::connect_or_start(codex)?;
+    let mut app_server = shared_app_server(&connection.endpoint)?;
+    app_server.windows_auth = Some(WindowsOwnedServerAuth {
+        connection_file: path,
+        proxy_token: uuid::Uuid::new_v4().simple().to_string(),
+    });
+    Ok(app_server)
 }
 
 #[cfg(any(windows, test))]
@@ -1363,6 +1457,8 @@ fn shared_app_server(endpoint: &str) -> Result<LaunchedAppServer> {
         ],
         child: None,
         proxy_path: None,
+        #[cfg(windows)]
+        windows_auth: None,
     })
 }
 
@@ -1500,6 +1596,8 @@ fn launch_isolated_app_server(codex: &str, owned_group: bool) -> Result<Launched
         ],
         child: Some(child),
         proxy_path: None,
+        #[cfg(windows)]
+        windows_auth: None,
     })
 }
 
@@ -1589,6 +1687,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         args.tui_proxy.clone(),
         args.app_server.clone(),
         launcher.clone(),
+        std::env::var(TUI_PROXY_TOKEN_ENV).ok().map(Arc::from),
     )
     .await?;
     let (titles, observed_title) = tokio::sync::watch::channel(None);
@@ -1956,14 +2055,87 @@ fn required_value<'a>(it: &mut impl Iterator<Item = &'a String>, option: &str) -
         .with_context(|| format!("{option} requires a value"))
 }
 
+pub(crate) fn reload_mcp_for_home(home: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    let socket = app_server_control_socket(home);
+    #[cfg(windows)]
+    let request = windows_server::owned_reload_request(home)?;
+    #[cfg(unix)]
+    if !socket.try_exists()? {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let Some(request) = request else {
+        return Ok(false);
+    };
+
+    let expected_home = home.canonicalize()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            #[cfg(unix)]
+            let mut websocket = connect_unix_app_server(&socket).await?;
+            #[cfg(windows)]
+            let (mut websocket, _) =
+                connect_async_with_config(request, Some(app_server_websocket_config()), false)
+                    .await?;
+            let initialized = initialize_app_server(&mut websocket).await?;
+            let server_home = initialized["codexHome"]
+                .as_str()
+                .context("Codex app-server did not identify its home")?;
+            anyhow::ensure!(
+                Path::new(server_home).canonicalize()? == expected_home,
+                "Codex app-server belongs to a different Codex home"
+            );
+            write_rpc(
+                &mut websocket,
+                &json!({
+                    "id": 2, "method": "config/mcpServer/reload",
+                }),
+            )
+            .await?;
+            read_response(&mut websocket, 2).await?;
+            Ok(true)
+        })
+        .await
+        .context("timed out refreshing Codex MCP configuration")?
+    })
+}
+
+#[cfg(unix)]
+async fn connect_unix_app_server(socket: &Path) -> Result<WebSocketStream<tokio::net::UnixStream>> {
+    use tokio::net::UnixStream;
+
+    let stream = tokio::time::timeout(RPC_TIMEOUT, UnixStream::connect(socket))
+        .await
+        .context("timed out connecting to Codex app-server")?
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    let request = "ws://localhost/"
+        .into_client_request()
+        .context("building app-server WebSocket request")?;
+    let (websocket, _) = tokio::time::timeout(
+        RPC_TIMEOUT,
+        client_async_with_config(request, stream, Some(app_server_websocket_config())),
+    )
+    .await
+    .context("timed out upgrading Codex app-server connection")?
+    .context("upgrading Codex app-server Unix socket to WebSocket")?;
+    Ok(websocket)
+}
+
+fn app_server_control_socket(home: &Path) -> PathBuf {
+    home.join("app-server-control")
+        .join("app-server-control.sock")
+}
+
 fn default_socket() -> PathBuf {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
         .unwrap_or_else(|| PathBuf::from(".codex"));
-    codex_home
-        .join("app-server-control")
-        .join("app-server-control.sock")
+    app_server_control_socket(&codex_home)
 }
 
 fn loopback_address(endpoint: &str) -> Result<SocketAddr> {
@@ -2003,6 +2175,7 @@ fn short_host() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadRegistration {
     thread_id: String,
+    forked_from_id: Option<String>,
     cwd: String,
     name: Option<String>,
 }
@@ -2010,6 +2183,7 @@ struct ThreadRegistration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadNameDecoration {
     session_id: SessionId,
+    forked_from_id: Option<String>,
     nickname: String,
     current_name: Option<String>,
     name_hydrated: bool,
@@ -2125,22 +2299,7 @@ async fn monitor_registrations_over_unix(
     launcher: &Option<SharedLauncherState>,
     titles: &TitleObservations,
 ) -> Result<()> {
-    use tokio::net::UnixStream;
-
-    let stream = tokio::time::timeout(RPC_TIMEOUT, UnixStream::connect(socket))
-        .await
-        .context("timed out connecting to Codex app-server")?
-        .with_context(|| format!("connecting to {}", socket.display()))?;
-    let request = "ws://localhost/"
-        .into_client_request()
-        .context("building app-server WebSocket request")?;
-    let (mut websocket, _) = tokio::time::timeout(
-        RPC_TIMEOUT,
-        client_async_with_config(request, stream, Some(app_server_websocket_config())),
-    )
-    .await
-    .context("timed out upgrading Codex app-server connection")?
-    .context("upgrading Codex app-server Unix socket to WebSocket")?;
+    let mut websocket = connect_unix_app_server(socket).await?;
     monitor_registration_connection(
         &mut websocket,
         hook_base,
@@ -2259,7 +2418,7 @@ where
             }
             _ = retry.tick() => {
                 let selected = if let Some(launcher) = launcher.as_ref() {
-                    launcher.lock().await.state.thread_id.clone()
+                    launcher.lock().await.state.recovery_thread_id().map(str::to_owned)
                 } else {
                     None
                 };
@@ -2293,7 +2452,12 @@ where
             }
         }
         let selected = if let Some(launcher) = launcher {
-            launcher.lock().await.state.thread_id.clone()
+            launcher
+                .lock()
+                .await
+                .state
+                .recovery_thread_id()
+                .map(str::to_owned)
         } else {
             None
         };
@@ -2424,6 +2588,10 @@ fn thread_value_registration(thread: &Value) -> Option<ThreadRegistration> {
     let cwd = thread.get("cwd")?.as_str()?.to_string();
     Some(ThreadRegistration {
         thread_id,
+        forked_from_id: thread
+            .get("forkedFromId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         cwd,
         name: thread
             .get("name")
@@ -2482,13 +2650,14 @@ async fn try_pending_registration(
     let Some(registration) = pending.get(session_id).cloned() else {
         return;
     };
-    let binding = if let Some(launcher) = launcher {
-        launcher
-            .lock()
-            .await
-            .registration_binding(&registration.thread_id)
+    let (binding, project_title) = if let Some(launcher) = launcher {
+        let launcher = launcher.lock().await;
+        (
+            launcher.registration_binding(&registration.thread_id),
+            launcher.state.recovery_thread_id() == Some(registration.thread_id.as_str()),
+        )
     } else {
-        RegistrationBinding::Unscoped
+        (RegistrationBinding::Unscoped, false)
     };
     let agent_id = match &binding {
         RegistrationBinding::Unscoped => crate::codex_hook::agent_id_from_env(),
@@ -2510,11 +2679,12 @@ async fn try_pending_registration(
     .await
     .unwrap_or(None);
     if let Some(nickname) = nickname {
-        if matches!(binding, RegistrationBinding::Selected(_)) {
+        if project_title {
             decorations.insert(
                 registration.thread_id.clone(),
                 ThreadNameDecoration {
                     session_id: SessionId(Arc::from(session_id)),
+                    forked_from_id: registration.forked_from_id,
                     nickname,
                     current_name: registration.name.clone(),
                     name_hydrated: registration.name.is_some(),
@@ -2553,6 +2723,11 @@ async fn project_selected_thread_name<S>(
             }
         }
     }
+    let parent_nickname = decorations
+        .get(thread_id)
+        .and_then(|decoration| decoration.forked_from_id.as_deref())
+        .and_then(|id| decorations.get(id))
+        .map(|parent| parent.nickname.clone());
     let Some(decoration) = decorations
         .get_mut(thread_id)
         .filter(|decoration| decoration.name_hydrated)
@@ -2560,7 +2735,13 @@ async fn project_selected_thread_name<S>(
         return;
     };
     let current = decoration.current_name.as_deref();
-    if let Some(desired) = marshal_decorated_thread_name(current, &decoration.nickname)
+    let title = current.map(|name| {
+        let name = strip_marshal_thread_name_prefix(name, &decoration.nickname);
+        parent_nickname.as_deref().map_or(name, |nickname| {
+            strip_marshal_thread_name_prefix(name, nickname)
+        })
+    });
+    if let Some(desired) = marshal_decorated_thread_name(title, &decoration.nickname)
         && current != Some(desired.as_str())
     {
         match set_thread_name(websocket, thread_id, &desired, request_id).await {
@@ -2950,7 +3131,7 @@ where
     unreachable!("turn polling is bounded by the caller's deadline")
 }
 
-async fn initialize_app_server<S>(websocket: &mut WebSocketStream<S>) -> Result<()>
+async fn initialize_app_server<S>(websocket: &mut WebSocketStream<S>) -> Result<Value>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2969,9 +3150,9 @@ where
         }),
     )
     .await?;
-    let _ = read_response(websocket, 1).await?;
+    let initialized = read_response(websocket, 1).await?;
     write_rpc(websocket, &json!({ "method": "initialized" })).await?;
-    Ok(())
+    Ok(initialized)
 }
 
 async fn write_rpc<S>(websocket: &mut WebSocketStream<S>, value: &Value) -> Result<()>
@@ -3649,6 +3830,37 @@ mod tests {
         assert!(authenticated_request(&endpoint, Some("bad\nheader")).is_err());
     }
 
+    #[tokio::test]
+    async fn protected_tui_proxy_rejects_clients_without_its_capability() {
+        use tokio_tungstenite::tungstenite::Error;
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", upstream.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("ws://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(run_tcp_tui_proxy(
+            listener,
+            endpoint,
+            None,
+            Some(Arc::from("test-proxy-capability")),
+        ));
+
+        for token in [None, Some("incorrect-capability")] {
+            let request = authenticated_request(&proxy, token).unwrap();
+            let result = connect_async_with_config(request, None, false).await;
+            assert!(matches!(result, Err(Error::Http(response)) if response.status() == 401));
+        }
+        let request = authenticated_request(&proxy, Some("test-proxy-capability")).unwrap();
+        let (_client, _) = connect_async_with_config(request, None, false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        handle.abort();
+    }
+
     #[test]
     fn bridges_elect_one_wake_leader_and_fail_over() {
         let path = std::env::temp_dir().join(format!(
@@ -3750,6 +3962,7 @@ mod tests {
             thread_registration(&notification),
             Some(ThreadRegistration {
                 thread_id: "child-thread".into(),
+                forked_from_id: None,
                 cwd: "/work/pulse".into(),
                 name: Some("auth refactor".into()),
             })
@@ -3764,15 +3977,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unnamed_threads_wait_for_native_titles_before_decoration() {
+    async fn title_decoration_preserves_native_names_and_replaces_inherited_nicknames() {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
-        for (native_name, expected) in [
-            (None, None),
-            (Some(""), Some("")),
+        for (native_name, parent, expected) in [
+            (None, None, None),
+            (Some(""), None, Some("")),
             (
                 Some("Fix login timeout"),
+                None,
                 Some("[sunny-summit] Fix login timeout"),
+            ),
+            (
+                Some("[parent-nickname] [draft] Fix login timeout"),
+                Some("parent"),
+                Some("[sunny-summit] [draft] Fix login timeout"),
             ),
         ] {
             let (client, server) = tokio::io::duplex(4096);
@@ -3808,11 +4027,22 @@ mod tests {
                 "thread".to_owned(),
                 ThreadNameDecoration {
                     session_id: SessionId(Arc::from("thread")),
+                    forked_from_id: parent.map(str::to_owned),
                     nickname: "sunny-summit".into(),
                     current_name: None,
                     name_hydrated: false,
                 },
             )]);
+            decorations.insert(
+                "parent".into(),
+                ThreadNameDecoration {
+                    session_id: SessionId(Arc::from("parent")),
+                    forked_from_id: None,
+                    nickname: "parent-nickname".into(),
+                    current_name: None,
+                    name_hydrated: true,
+                },
+            );
             let titles = tokio::sync::watch::channel(None).0;
             project_selected_thread_name(
                 &mut client,
@@ -3827,7 +4057,7 @@ mod tests {
             assert_eq!(
                 authority.await.unwrap().as_deref(),
                 expected,
-                "an empty native name must remain available for Codex automatic title generation"
+                "unexpected title for {native_name:?}"
             );
         }
     }
@@ -4021,6 +4251,59 @@ mod tests {
             .await
             .expect("reply to hook request");
         String::from_utf8(request).expect("UTF-8 hook request")
+    }
+
+    #[tokio::test]
+    async fn personal_launcher_decorates_its_active_fork() {
+        let hook = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let hook_base = format!("http://{}", hook.local_addr().unwrap());
+        let hook_request = tokio::spawn(async move {
+            let (stream, _) = hook.accept().await.unwrap();
+            read_http_request(stream).await
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = LauncherStateWriter::new(
+            directory.path().join("launcher.json"),
+            PathBuf::from("/work"),
+            Some("parent".into()),
+            None,
+        );
+        writer.state.active_thread_id = Some("fork".into());
+        let launcher = Some(Arc::new(tokio::sync::Mutex::new(writer)));
+        let mut pending = HashMap::from([(
+            "fork".to_owned(),
+            ThreadRegistration {
+                thread_id: "fork".into(),
+                forked_from_id: Some("parent".into()),
+                cwd: "/work".into(),
+                name: Some("Fork title".into()),
+            },
+        )]);
+        let mut decorations = HashMap::new();
+
+        try_pending_registration(
+            &hook_base,
+            &mut pending,
+            &mut decorations,
+            "fork",
+            &launcher,
+        )
+        .await;
+
+        let request = tokio::time::timeout(Duration::from_secs(3), hook_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["session_id"], "fork");
+        assert_eq!(
+            decorations["fork"].current_name.as_deref(),
+            Some("Fork title")
+        );
+        assert!(!decorations.contains_key("parent"));
     }
 
     #[tokio::test]
@@ -4382,6 +4665,7 @@ mod tests {
             ))),
             AppServerEndpoint::WebSocket(format!("ws://{app_address}")),
             Some(launcher),
+            None,
         )
         .await
         .unwrap();
@@ -4467,6 +4751,7 @@ mod tests {
             ))),
             AppServerEndpoint::WebSocket(format!("ws://{app_address}")),
             Some(launcher),
+            None,
         )
         .await
         .unwrap();
@@ -4768,7 +5053,7 @@ mod tests {
             connections[0].0.next().await.unwrap().unwrap();
             let registration = thread_registration(&notification).unwrap();
             pending.insert(registration.thread_id.clone(), registration);
-            pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), cwd:"/repo".into(), name:None });
+            pending.insert("unrelated".into(), ThreadRegistration { thread_id:"unrelated".into(), forked_from_id:None, cwd:"/repo".into(), name:None });
             try_pending_registration(&base, &mut pending, &mut decorations, "child", &Some(launcher.clone())).await;
             assert!(pending.contains_key("child"));
             assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
@@ -4904,6 +5189,7 @@ mod tests {
         let proxy = spawn_tui_proxy(
             Some(AppServerEndpoint::Unix(proxy_path.clone())),
             AppServerEndpoint::Unix(app_path),
+            None,
             None,
         )
         .await

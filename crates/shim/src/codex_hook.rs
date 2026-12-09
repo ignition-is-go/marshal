@@ -1,14 +1,11 @@
 //! `marshal-shim codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]`
 //! — the Codex hook bridge, as a shim subcommand.
 //!
-//! Codex invokes this from `[hooks]` in `~/.codex/config.toml`. It reads Codex's
-//! hook JSON on stdin, forwards `session_id` + `cwd` to the marshal daemon's
-//! `/hook/*` endpoint, and emits the daemon's `<marshal_session>` /
-//! `<marshal_inbox>` block as `additionalContext` so Codex injects it into the
-//! model's turn. SessionStart surfaces the identity block; UserPromptSubmit AND
-//! the two tool-use events surface the inbox — the tool-use events let an
-//! actively-working agent pick up peer messages between tool calls, the closest
-//! Codex gets to live delivery (it has no server→model push).
+//! Codex invokes this from its hook configuration. The shim sends the thread's
+//! session ID and working directory to Marshal and returns identity and inbox
+//! content as `additionalContext`. The Codex startup hook also displays the
+//! local identity. Prompt and tool hooks refresh context between actions and
+//! display message receipts when available.
 //!
 //! Living as a SUBCOMMAND of the shim binary (rather than a shell script) makes
 //! the integration cross-platform: the same `marshal-shim` / `marshal-shim.exe`
@@ -110,9 +107,8 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let host = short_host();
     let op = operator();
     // Map the hook entry point to (daemon endpoint, Codex hook-event name). The
-    // tool-use entry points reuse the prompt-submit INBOX endpoint so an
-    // actively-working agent surfaces peer messages at tool boundaries — not only
-    // on a user prompt (Codex has no server→model push; hooks are the only inbound).
+    // tool-use entry points reuse the prompt-submit inbox endpoint to surface
+    // peer messages between tool calls during an active turn.
     let (endpoint, event) = match ep {
         "session-start" => ("session-start", "SessionStart"),
         "session-end" => ("session-end", "SessionEnd"),
@@ -148,6 +144,13 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
         .map(|(context, _)| context.as_str())
         .unwrap_or_default();
     let mut notices = Vec::new();
+    if matches!(harness, Harness::Codex)
+        && event == "SessionStart"
+        && let Some(nickname) = context_nickname(context, sid)
+    {
+        let display_id: String = sid.chars().filter(|ch| !ch.is_control()).collect();
+        notices.push(format!("Marshal · {nickname} · session {display_id}"));
+    }
     if let Some((_, receipts)) = &incoming {
         let notice = marshal_entities::received_summary(receipts);
         if !notice.is_empty() {
@@ -254,6 +257,21 @@ fn outgoing_receipt(
     Some(receipt)
 }
 
+// The daemon puts the authoritative identity before any peer-provided context.
+fn context_nickname<'a>(context: &'a str, session_id: &str) -> Option<&'a str> {
+    let (nickname, rest) = context
+        .strip_prefix("<marshal_session nickname=\"")?
+        .split_once("\" id=\"")?;
+    let id = rest.split_once("\">")?.0;
+    (id == session_id
+        && !nickname.is_empty()
+        && nickname.len() <= 128
+        && nickname
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(nickname)
+}
+
 fn hook_output(event: &str, context: &str, notice: &str) -> Option<serde_json::Value> {
     if context.is_empty() && notice.is_empty() {
         return None;
@@ -336,7 +354,7 @@ mod receipt_tests {
         let output = hook_output("PostToolUse", "", &receipt().sent_summary()).unwrap();
         assert_eq!(
             output["systemMessage"],
-            "Marshal · Sent to calm-tern · session recipien…"
+            "Marshal · Sent to calm-tern · session recipient-full-id"
         );
         assert!(output.get("hookSpecificOutput").is_none());
         let combined = hook_output("UserPromptSubmit", "private context", "human receipt").unwrap();
