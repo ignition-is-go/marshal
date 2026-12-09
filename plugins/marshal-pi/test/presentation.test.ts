@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   incomingFromMessages, incomingFromPush, incomingRenderer, incomingSummary,
-  pendingSendSummary, sendResultComponent,
+  pendingSendSummary, rosterRow, sendResultComponent,
 } from "../src/presentation.ts";
+import type { SessionItem } from "../src/entities.ts";
 import type { MessageView } from "../src/generated/index.ts";
 
 const sender = { sessionId: "sender-123456789", nickname: "helpful-otter" };
@@ -104,5 +105,44 @@ describe("native send tool renderer", () => {
     expect(legacy).toContain("Sent to agent");
     expect(legacy).toContain(recipient.sessionId);
     expect(legacy).not.toContain("requested-alias");
+  });
+});
+
+describe("roster rows", () => {
+  const session = (fields: Partial<SessionItem>) => ({
+    id: "pi-0123456789ab", cwd: "/home/op/src/shop", host: { name: "box" }, gitBranch: "main", operator: "op", ...fields,
+  }) as SessionItem;
+
+  test("lead with the nickname peers address and name a project the directory does not", () => {
+    const row = rosterRow(session({ cwd: "/home/op/src/shop/api", project: "shop", currentTask: "idle" }), "quiet-heron");
+    expect(row).toBe("- quiet-heron on box:api @main project=shop (op) [pi-0123456789ab] — idle");
+  });
+
+  test("open with the session id until the daemon assigns a nickname, and leave out a project equal to the directory", () => {
+    expect(rosterRow(session({ project: "shop" }), "pi-0123456789ab")).toBe("- pi-0123456789ab on box:shop @main (op) [pi-0123456789ab]");
+  });
+
+  test("never let a peer's own host name pass for a nickname", () => {
+    const row = rosterRow(session({ id: "pi-peer", host: { name: "quiet-heron on box" } } as Partial<SessionItem>), "pi-peer");
+    expect(row.startsWith("- pi-peer on quiet-heron on box:")).toBe(true);
+  });
+
+  test("keep one session on one line whatever its peer-set task holds", () => {
+    const row = rosterRow(session({ currentTask: "Continue the goal:\n\nThe objective\u202e" }), "quiet-heron");
+    expect(row).not.toMatch(/[\n\u202e]/);
+    expect(row).toContain("Continue the goal:The objective");
+  });
+
+  test("drop invisible format characters a peer could hide text in", () => {
+    const hidden = "\u200b\u2060\ufeff\u00ad" + String.fromCodePoint(0xe0041, 0xe0042);
+    const row = rosterRow(session({ project: `sh${hidden}op`, currentTask: `idle${hidden}` }), "quiet-heron");
+    expect(row).toBe("- quiet-heron on box:shop @main (op) [pi-0123456789ab] — idle");
+  });
+
+  test("cap each peer field so one session cannot flood the roster", () => {
+    const row = rosterRow(session({ project: "p".repeat(5000), currentTask: "t".repeat(100_000) }), "quiet-heron");
+    expect(row.startsWith("- quiet-heron on box:shop @main project=")).toBe(true);
+    expect(row).toContain(` project=${"p".repeat(200)} (op)`);
+    expect(row.endsWith(` — ${"t".repeat(200)}`)).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { MarshalDaemon } from "./daemon.js";
 import type { Identity } from "./identity.js";
-import { sendResultText } from "./presentation.js";
+import { rosterRow, sendResultText } from "./presentation.js";
 
 function tool<Shape extends z.ZodRawShape>(definition: {
   description: string;
@@ -111,21 +111,14 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
 
     marshal_roster: tool({
       description:
-        "List every live agent session on the marshal roster — host, cwd, operator, branch, " +
-        "and session id (use the id to send_message).",
+        "List every live agent session on the marshal roster — nickname, host, cwd, project, branch, " +
+        "operator, and session id (send_message takes the nickname or the id).",
       args: {},
       async execute(_args, ctx) {
         daemon.registerSession(ctx.sessionID);
         const sessions = await daemon.roster_snapshot();
         if (sessions.length === 0) return "no live sessions on the roster";
-        const rows = sessions.map((s) => {
-          const host = s.host?.name ?? "?";
-          const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
-          const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
-          const op = s.operator ? ` (${s.operator})` : "";
-          const task = s.currentTask ? ` — ${s.currentTask}` : "";
-          return `- ${host}:${dir}${branch}${op} [${s.id}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
-        });
+        const rows = sessions.map((s) => rosterRow(s, daemon.nicknameFor(s.id)));
         return rows.join("\n");
       },
     }),
