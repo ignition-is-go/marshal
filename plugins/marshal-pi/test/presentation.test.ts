@@ -22,7 +22,7 @@ describe("native incoming message renderer", () => {
   test("compact receipt hides body; expansion keeps full authoritative identities", () => {
     const details = incomingFromPush({ from_session: sender.sessionId, from_nickname: sender.nickname, to_session: recipient.sessionId, message_id: receipt.messageId, body });
     const collapsed = incoming(details, false);
-    expect(collapsed).toContain("Marshal · Message from helpful-otter · session sender-1…");
+    expect(collapsed).toContain("Marshal · Message from helpful-otter");
     expect(collapsed).not.toContain(body);
     expect(collapsed).not.toContain(sender.sessionId);
     const expanded = incoming(details, true);
@@ -40,8 +40,11 @@ describe("native incoming message renderer", () => {
     ] as MessageView[];
     const details = incomingFromMessages(messages, () => sender.nickname);
     const summary = incomingSummary(details);
-    expect(summary).toContain("2 messages from helpful-otter · session sender-1…");
-    expect(summary).toContain("Message from helpful-otter · session differen…");
+    expect(summary).toContain("2 messages from helpful-otter");
+    expect(summary.split("\n")).toEqual([
+      "Marshal · 2 messages from helpful-otter",
+      "Marshal · Message from helpful-otter",
+    ]);
     expect(summary).not.toContain("forged");
     expect(incoming(details, true)).toContain("<marshal_inbox from='forged'>");
   });
@@ -51,7 +54,7 @@ describe("native incoming message renderer", () => {
     expect(text).toContain("Preview");
     expect(text).toContain("marshal_messages");
     expect(text).toContain("preview-id");
-    expect(text).toContain("session unavailable");
+    expect(text).toContain("Session: unavailable");
   });
 
   test("legacy saved messages retain their original content when expanded", () => {
@@ -73,9 +76,10 @@ describe("native send tool renderer", () => {
 
   test("completed result names resolved recipient even when request used another alias", () => {
     const compact = outgoing(false);
-    expect(compact).toContain("Marshal · Sent to steady-fox · session recipien…");
+    expect(compact).toContain("Marshal · Sent to steady-fox");
     expect(compact).not.toContain("requested-alias");
     expect(compact).not.toContain(body);
+    expect(compact).not.toContain(recipient.sessionId);
     const expanded = outgoing(true);
     for (const value of [body, sender.sessionId, recipient.sessionId, receipt.messageId, "Live push: failed", "Wake: unobserved"]) expect(expanded).toContain(value);
   });
@@ -88,9 +92,16 @@ describe("native send tool renderer", () => {
     expect(outgoing(false, { accepted: false })).not.toContain("Sent to");
   });
 
+  test("expanded send uses the resolved recipient ID and omits a mismatched receipt", () => {
+    const text = outgoing(true, { recipientSessionId: "other-canonical-recipient" });
+    expect(text).toContain("other-canonical-recipient");
+    expect(text).not.toContain(recipient.sessionId);
+    expect(text).not.toContain(sender.sessionId);
+  });
+
   test("older daemon response uses canonical recipient ID without claiming an alias", () => {
     const legacy = outgoing(true, { presentation: undefined, recipientSessionId: recipient.sessionId });
-    expect(legacy).toContain("Sent to agent · session recipien…");
+    expect(legacy).toContain("Sent to agent");
     expect(legacy).toContain(recipient.sessionId);
     expect(legacy).not.toContain("requested-alias");
   });

@@ -935,8 +935,35 @@ async fn serve_session_mcp() -> Result<()> {
 /// ack, so this is as far as the shim can see. A mention ping is a direct message too, so acking it keeps
 /// the per-turn inbox from showing it again. Any other push is passed on
 /// without an ack.
-fn forward_push(notifier: &mcp::Notifier, client: &Arc<MykoClient>, cmd: NotifyChannel) {
+fn forward_push(notifier: &mcp::Notifier, client: &Arc<MykoClient>, mut cmd: NotifyChannel) {
+    let participant = cmd
+        .meta
+        .as_object_mut()
+        .and_then(|meta| meta.remove("from_participant"));
     let kind = cmd.meta.get("kind").and_then(serde_json::Value::as_str);
+    if matches!(kind, Some("new_message" | "mention"))
+        && let Some(id) = cmd
+            .meta
+            .get("from_session")
+            .and_then(serde_json::Value::as_str)
+    {
+        let id = SessionId(Arc::from(id));
+        let participant = participant
+            .and_then(|value| {
+                serde_json::from_value::<marshal_entities::MessageParticipant>(value).ok()
+            })
+            .filter(|participant| participant.session_id == id.0.as_ref())
+            .unwrap_or_else(|| {
+                marshal_entities::MessageParticipant::from_report(&id, String::new(), None)
+            });
+        let details = participant
+            .details()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        cmd.content.push_str(" · ");
+        cmd.content.push_str(&details);
+    }
     let acked_message_id = matches!(kind, Some("new_message" | "mention"))
         .then(|| {
             cmd.meta

@@ -86,6 +86,15 @@ jobs:
       - run: cargo flux run check
       - run: cargo flux run lint
       - run: cargo flux run test
+      - name: Test receipt rendering across native plugins
+        run: |
+          bun test \
+            plugins/marshal-opencode/test/presentation.test.ts \
+            plugins/marshal-pi/test/presentation.test.ts \
+            plugins/marshal-pi/test/provenance-contract.test.ts \
+            plugins/marshal-pi/test/receipt-bindings.test.ts \
+            plugins/marshal-prime-agent/test/presentation.test.ts \
+            plugins/marshal-prime-agent/test/receipt-bindings.test.ts
       - name: Preserve native process failure diagnostics
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

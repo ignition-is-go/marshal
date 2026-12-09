@@ -156,6 +156,8 @@ export function getAllSessionNicknames(): MarshalQuery<SessionNicknameItem> {
 export interface MessageParticipant {
   sessionId: string;
   nickname: string;
+  host?: string;
+  operator?: string;
 }
 
 export interface MessageReceipt {
@@ -208,6 +210,7 @@ export interface AckMessagesResult {
 export interface MessageView {
   messageId: string;
   fromSessionId: string;
+  fromParticipant?: MessageParticipant;
   toSessionId?: string;
   toRoomId?: string;
   responseRequired?: boolean;
@@ -246,6 +249,7 @@ export interface NotifyChannelMeta {
   message_id?: string;
   from_session?: string;
   from_nickname?: string;
+  from_participant?: MessageParticipant;
   to_session?: string;
   response_required?: boolean;
   body?: string;

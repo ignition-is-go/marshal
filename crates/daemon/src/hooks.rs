@@ -36,8 +36,9 @@ use myko::{
 use serde_json::Value;
 
 use marshal_entities::{
-    AckMessages, CONTEXT_BODY_MAX_CHARS, GetAllWakeWatchers, HostInfo, MessageId, MessageView,
-    ReadMessages, Session, SessionId, WakeWatcher, WakeWatcherId, context_preview, nickname_for,
+    AckMessages, CONTEXT_BODY_MAX_CHARS, GetAllWakeWatchers, GetSessionById, HostInfo, MessageId,
+    MessageParticipant, MessageView, ReadMessages, Session, SessionId, WakeWatcher, WakeWatcherId,
+    context_preview, nickname_for,
 };
 
 const AUTO_INBOX_BODY_BUDGET_CHARS: usize = 8_000;
@@ -72,17 +73,29 @@ pub struct HookOutcome {
 
 impl HookOutcome {
     pub fn response(&self, query: &str) -> (String, &'static str) {
-        if query.split('&').any(|part| part == "format=json-v1")
-            && serde_json::json!(self.receipts).to_string().len() <= RECEIPT_METADATA_BUDGET_BYTES
-        {
-            (
-                serde_json::json!({"version": 1, "context": self.body, "messages": self.receipts})
-                    .to_string(),
-                "application/json",
-            )
-        } else {
-            (self.body.clone(), "text/plain; charset=utf-8")
+        if query.split('&').any(|part| part == "format=json-v1") {
+            let mut messages = serde_json::json!(self.receipts);
+            let mut metadata_bytes = messages.to_string().len();
+            if metadata_bytes > RECEIPT_METADATA_BUDGET_BYTES {
+                for receipt in messages.as_array_mut().into_iter().flatten() {
+                    for key in ["from", "to"] {
+                        if let Some(participant) = receipt[key].as_object_mut() {
+                            participant.remove("host");
+                            participant.remove("operator");
+                        }
+                    }
+                }
+                metadata_bytes = messages.to_string().len();
+            }
+            if metadata_bytes <= RECEIPT_METADATA_BUDGET_BYTES {
+                return (
+                    serde_json::json!({"version": 1, "context": self.body, "messages": messages})
+                        .to_string(),
+                    "application/json",
+                );
+            }
         }
+        (self.body.clone(), "text/plain; charset=utf-8")
     }
 
     fn text(body: String) -> Self {
@@ -637,8 +650,11 @@ fn surface_unread(
             + 2,
     );
     let render_line = |m: &MessageView| -> String {
-        let sender = nickname_for(cmd_ctx, m.from_session_id.0.as_ref())
-            .unwrap_or_else(|_| marshal_entities::nickname(m.from_session_id.0.as_ref()));
+        let sender = m
+            .from_participant
+            .as_ref()
+            .map(|sender| sender.nickname.clone())
+            .unwrap_or_else(|| marshal_entities::nickname(m.from_session_id.0.as_ref()));
         let (preview, truncated) = context_preview(&m.body, per_message_chars);
         let head = format!(
             "- from {} [response_required={}]: ",
@@ -762,22 +778,27 @@ fn surface_unread(
         .chain(&shown_agent)
         .map(|(m, _)| m.message_id.clone())
         .collect();
+    let recipient = cmd_ctx
+        .exec_report(GetSessionById {
+            id: sid_typed.clone(),
+        })
+        .ok()
+        .flatten();
+    let recipient = MessageParticipant::from_report(
+        &sid_typed,
+        nickname_for(cmd_ctx, sid).unwrap_or_else(|_| marshal_entities::nickname(sid)),
+        recipient.as_deref(),
+    );
     let receipts = shown_human
         .iter()
         .chain(&shown_agent)
         .map(|(message, _)| marshal_entities::MessageReceipt {
             message_id: message.message_id.0.to_string(),
-            from: marshal_entities::MessageParticipant {
-                session_id: message.from_session_id.0.to_string(),
-                nickname: nickname_for(cmd_ctx, message.from_session_id.0.as_ref()).unwrap_or_else(
-                    |_| marshal_entities::nickname(message.from_session_id.0.as_ref()),
-                ),
-            },
-            to: marshal_entities::MessageParticipant {
-                session_id: sid.to_string(),
-                nickname: nickname_for(cmd_ctx, sid)
-                    .unwrap_or_else(|_| marshal_entities::nickname(sid)),
-            },
+            from: message.from_participant.clone().unwrap_or_else(|| {
+                let id = &message.from_session_id;
+                MessageParticipant::from_report(id, marshal_entities::nickname(id.0.as_ref()), None)
+            }),
+            to: recipient.clone(),
             sent_at: message.sent_at,
         })
         .collect();
@@ -984,10 +1005,26 @@ mod tests {
         let server = MykoServer::builder().build();
         let ctx = Arc::new(server.ctx());
         let cmd = internal_cmd_ctx(&ctx);
-        for id in ["receipt-sender-full", "receipt-recipient-full"] {
-            let session: Session = serde_json::from_value(
-                serde_json::json!({"id":id,"pid":0,"cwd":"/repo","connectedAt":1}),
-            )
+        for (id, host, operator) in [
+            (
+                "receipt-sender-full",
+                "sending-machine",
+                "sender@example.invalid",
+            ),
+            (
+                "receipt-recipient-full",
+                "receiving-machine",
+                "recipient@example.invalid",
+            ),
+        ] {
+            let session: Session = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "pid": 0,
+                "cwd": "/repo",
+                "connectedAt": 1,
+                "host": {"name": host, "os": "linux", "arch": "x64"},
+                "operator": operator,
+            }))
             .unwrap();
             cmd.emit_set(&session).unwrap();
         }
@@ -1008,6 +1045,18 @@ mod tests {
         assert_eq!(outcome.receipts[0].message_id, sent.message_id.0.as_ref());
         assert_eq!(outcome.receipts[0].from.session_id, "receipt-sender-full");
         assert_eq!(outcome.receipts[0].to.session_id, "receipt-recipient-full");
+        let sent_receipt = sent.presentation.as_ref().unwrap();
+        assert_eq!(sent_receipt.from.host.as_deref(), Some("sending-machine"));
+        assert_eq!(sent_receipt.to.host.as_deref(), Some("receiving-machine"));
+        assert_eq!(
+            sent_receipt.from.operator.as_deref(),
+            Some("sender@example.invalid")
+        );
+        assert_eq!(
+            sent_receipt.to.operator.as_deref(),
+            Some("recipient@example.invalid")
+        );
+        assert_eq!(&outcome.receipts[0], sent_receipt);
         assert_eq!(
             outcome.deferred_ack.as_ref().unwrap().1,
             vec![sent.message_id]
@@ -1028,16 +1077,61 @@ mod tests {
     }
 
     #[test]
+    fn large_provenance_keeps_all_identity_receipts() {
+        let receipts = (0..20)
+            .map(|index| {
+                let participant = |id, nickname: &str| MessageParticipant {
+                    session_id: id,
+                    nickname: nickname.into(),
+                    host: Some("🌍".repeat(128)),
+                    operator: Some("🧑".repeat(128)),
+                };
+                marshal_entities::MessageReceipt {
+                    message_id: format!("message-{index}"),
+                    from: participant(format!("sender-full-id-{index}"), "cedar-fox"),
+                    to: participant("recipient-full-id".into(), "calm-tern"),
+                    sent_at: index,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(serde_json::json!(receipts).to_string().len() > RECEIPT_METADATA_BUDGET_BYTES);
+        let outcome = HookOutcome {
+            body: "private context".into(),
+            receipts,
+            deferred_ack: None,
+        };
+        let (body, content_type) = outcome.response("format=json-v1");
+        assert_eq!(content_type, "application/json");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["context"], "private context");
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 20);
+        for (actual, original) in messages.iter().zip(&outcome.receipts) {
+            assert_eq!(actual["messageId"], original.message_id);
+            assert_eq!(actual["from"]["sessionId"], original.from.session_id);
+            assert_eq!(actual["to"]["sessionId"], original.to.session_id);
+            for key in ["from", "to"] {
+                assert!(actual[key].get("host").is_none());
+                assert!(actual[key].get("operator").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn oversized_receipt_metadata_preserves_the_existing_context_delivery() {
         let receipt = marshal_entities::MessageReceipt {
             message_id: "message".into(),
             from: marshal_entities::MessageParticipant {
                 session_id: "x".repeat(RECEIPT_METADATA_BUDGET_BYTES),
                 nickname: "cedar-fox".into(),
+                host: None,
+                operator: None,
             },
             to: marshal_entities::MessageParticipant {
                 session_id: "recipient".into(),
                 nickname: "calm-tern".into(),
+                host: None,
+                operator: None,
             },
             sent_at: 1,
         };
