@@ -526,6 +526,13 @@ Senders choose between two `delivery` modes on `send_message` and `broadcast`:
 
 When a message is queued by `delivery: "queue"` or by a recipient in `inbox_only`, the Marshal server returns `live_push: deferred` and `wake: not_needed`. See [`docs/intake-policy.md`](docs/intake-policy.md) for the design rationale and references.
 
+### Threads, operator consoles, and drill-down metadata
+
+- **Threaded messaging**: Messages, sends, broadcasts, and reads accept `thread_id` and `reply_to`. Direct sends with `reply_to` automatically link into the parent's conversation thread.
+- **Operator console priority**: Operator-addressed messages (`op:<operator>`) prioritize live, active operator consoles (`is_operator_console`) before interrupting active coding agents.
+- **Operator room management**: Verified operators can manage ad-hoc room membership via `AddRoomMember` and `RemoveRoomMember` to coordinate collaborations without agent self-joining.
+- **Session metadata**: `marshal-client` and hooks expose `session_url` and `levi_task` across `marshal://whoami` and `marshal://roster`, configured through `MARSHAL_SESSION_URL` and `MARSHAL_LEVI_TASK` or updated dynamically via `SetSessionSessionUrl` / `SetSessionLeviTask`.
+
 ## Harness integrations
 
 Claude Code can spawn `marshal-client` as a stdio MCP server. The client

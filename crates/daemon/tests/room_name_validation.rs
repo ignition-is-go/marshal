@@ -67,6 +67,8 @@ fn session(id: &str, client_id: &str) -> Session {
         // the fork's own fixup patch carried acks_pushes, and the rebase onto v0.58.1 needs both.
         acks_pushes: None,
         agent_id: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -566,6 +568,8 @@ fn auto_rooms_are_addressable_by_their_display_name() {
         to_room_id: RoomId(Arc::from("project:acmeapp")),
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         body: "hello room".into(),
         as_session: Some(SessionId(Arc::from("alice"))),
     }
@@ -613,6 +617,8 @@ fn room_commands_reject_ambiguous_room_labels() {
             to_room_id: room,
             response_required: false,
             delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             body: "hello room".into(),
             as_session: Some(SessionId(Arc::from("caller"))),
         }
@@ -662,6 +668,7 @@ fn read_room(room: &str, session_id: &str) -> ReadMessages {
         inbox: false,
         sent: false,
         unread: false,
+        thread_id: None,
         since: None,
         limit: None,
         as_session: Some(SessionId(Arc::from(session_id))),

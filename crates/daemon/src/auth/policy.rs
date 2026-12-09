@@ -71,6 +71,8 @@ mod tests {
             "LeaveRoom",
             "SetSessionLastActivityAt",
             "SetSessionIntake",
+            "SetSessionSessionUrl",
+            "SetSessionLeviTask",
         ] {
             assert!(
                 MarshalPolicy
@@ -87,6 +89,8 @@ mod tests {
             "RegisterOperatorConsole",
             "CloseOperatorConsole",
             "ImportSandboxRun",
+            "AddRoomMember",
+            "RemoveRoomMember",
         ] {
             assert!(
                 MarshalPolicy

@@ -212,6 +212,8 @@ fn read_whoami(
                             "cwd": s.cwd,
                             "operator": s.operator,
                             "agent_id": s.agent_id,
+                            "session_url": s.session_url,
+                            "levi_task": s.levi_task,
                             "host": s.host,
                             "harness": host.harness,
                         }),
@@ -251,6 +253,20 @@ fn read_whoami(
         .find(|s| s.id == snapshot.id)
         .and_then(|s| s.agent_id.clone())
         .or(snapshot.agent_id);
+    let session_url = host
+        .sessions_cell
+        .get()
+        .iter()
+        .find(|s| s.id == snapshot.id)
+        .and_then(|s| s.session_url.clone())
+        .or(snapshot.session_url);
+    let levi_task = host
+        .sessions_cell
+        .get()
+        .iter()
+        .find(|s| s.id == snapshot.id)
+        .and_then(|s| s.levi_task.clone())
+        .or(snapshot.levi_task);
     json_resource(
         uri,
         json!({
@@ -264,6 +280,8 @@ fn read_whoami(
             "cwd": host.cwd,
             "operator": snapshot.operator,
             "agent_id": agent_id,
+            "session_url": session_url,
+            "levi_task": levi_task,
             "host": snapshot.host,
         }),
     )
@@ -300,6 +318,7 @@ async fn read_roster(
             inbox: false,
             sent: false,
             unread: false,
+            thread_id: None,
             since: None,
             limit: Some(500),
             as_session: host.is_codex.then_some(sid),
@@ -399,6 +418,8 @@ fn build_roster_value(
                 "intake": s.effective_intake().as_str(),
                 "operator": s.operator,
                 "agent_id": s.agent_id,
+                "session_url": s.session_url,
+                "levi_task": s.levi_task,
                 "managed_presence": s.managed_presence,
                 "runtime_present": presence.and_then(|snapshot| if snapshot.sessions.contains(&s.id) { Some(true) } else { s.managed_presence.then_some(false) }),
                 "host": s.host,
@@ -506,6 +527,10 @@ async fn read_messages(
         inbox: query.get("inbox").map(|v| parse_bool(v)).unwrap_or(false),
         sent: query.get("sent").map(|v| parse_bool(v)).unwrap_or(false),
         unread: query.get("unread").map(|v| parse_bool(v)).unwrap_or(false),
+        thread_id: query
+            .get("thread_id")
+            .or_else(|| query.get("threadId"))
+            .cloned(),
         since: query.get("since").and_then(|s| s.parse::<i64>().ok()),
         limit: query.get("limit").and_then(|s| s.parse::<u32>().ok()),
         as_session,
@@ -670,9 +695,16 @@ async fn send_message(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
     let to_session_id = resolve_visible_nickname(&sessions, &nicknames, &to)
         .map_err(ToolError::invalid_params)?
         .unwrap_or_else(|| SessionId(std::sync::Arc::from(to.as_str())));
+    let thread_id =
+        optional_arg_str(args, "thread_id").or_else(|| optional_arg_str(args, "threadId"));
+    let reply_to = optional_arg_str(args, "reply_to")
+        .or_else(|| optional_arg_str(args, "replyTo"))
+        .map(|s| MessageId(std::sync::Arc::from(s.as_str())));
     let cmd = SendMessage {
         response_required: response_required(args)?,
         delivery: delivery_mode(args)?,
+        thread_id,
+        reply_to,
         to_session_id,
         body,
         as_session: caller(host, args)?,
@@ -722,9 +754,16 @@ fn send_message_output(result: &SendMessageResult) -> Value {
 async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolError> {
     let to_room = arg_str(args, "to_room", "broadcast: missing `to_room` (room id)")?;
     let body = arg_str(args, "body", "broadcast: missing `body`")?;
+    let thread_id =
+        optional_arg_str(args, "thread_id").or_else(|| optional_arg_str(args, "threadId"));
+    let reply_to = optional_arg_str(args, "reply_to")
+        .or_else(|| optional_arg_str(args, "replyTo"))
+        .map(|s| MessageId(std::sync::Arc::from(s.as_str())));
     let cmd = BroadcastMessage {
         response_required: response_required(args)?,
         delivery: delivery_mode(args)?,
+        thread_id,
+        reply_to,
         to_room_id: RoomId(Arc::<str>::from(to_room.as_str())),
         body,
         as_session: caller(host, args)?,
@@ -908,7 +947,9 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
                         "enum": ["interrupt", "queue"],
                         "default": "interrupt",
                         "description": "Delivery mode: `interrupt` (default) attempts live push, idle wake, and mid-turn tool-hook delivery for blockers or time-sensitive coordination; `queue` persists to the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook interrupt."
-                    }
+                    },
+                    "thread_id": { "type": "string", "description": "Optional thread conversation ID (at most 128 chars)." },
+                    "reply_to": { "type": "string", "description": "Optional message ID being replied to." }
                 }),
                 &["to", "body"],
             ),
@@ -926,7 +967,9 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
                         "enum": ["interrupt", "queue"],
                         "default": "interrupt",
                         "description": "Delivery mode for @mention pings: `interrupt` (default) attempts live push, idle wake, and mid-turn tool-hook delivery; `queue` persists @mention pings to the recipient's durable inbox without interrupting."
-                    }
+                    },
+                    "thread_id": { "type": "string", "description": "Optional thread conversation ID (at most 128 chars)." },
+                    "reply_to": { "type": "string", "description": "Optional message ID being replied to." }
                 }),
                 &["to_room", "body"],
             ),
@@ -1019,7 +1062,7 @@ pub fn resources_def(is_codex: bool) -> Vec<ResourceDef> {
             uri: "marshal://messages".into(),
             name: "messages".into(),
             description: format!(
-                "Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership).{codex_as}"
+                "Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, thread_id=ID, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership).{codex_as}"
             ),
             mime_type: "application/json".into(),
         },
@@ -1035,6 +1078,14 @@ fn arg_str(args: &Value, key: &str, missing_msg: &str) -> Result<String, ToolErr
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| ToolError::invalid_params(missing_msg))
+}
+
+fn optional_arg_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn parse_bool(s: &str) -> bool {
@@ -1335,6 +1386,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         })
     }
 
@@ -1777,6 +1830,8 @@ mod tests {
             to_operator: None,
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             body: "hi".into(),
             sent_at: 1,
             read_by_me: true,

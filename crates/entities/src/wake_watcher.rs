@@ -92,6 +92,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         }
     }
 

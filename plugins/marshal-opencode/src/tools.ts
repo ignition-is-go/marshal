@@ -38,6 +38,8 @@ export function marshalTools(
           .enum(["interrupt", "queue"])
           .optional()
           .describe("Delivery mode: interrupt (default, live push if permitted) or queue (persist to durable inbox without interrupting)"),
+        thread_id: z.string().optional().describe("Optional thread conversation ID (at most 128 chars)"),
+        reply_to: z.string().optional().describe("Optional message ID being replied to"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);
@@ -47,6 +49,8 @@ export function marshalTools(
           args.body,
           args.response_required,
           args.delivery,
+          args.thread_id,
+          args.reply_to,
         );
         return sendResultText(r);
       },
@@ -64,6 +68,8 @@ export function marshalTools(
           .enum(["interrupt", "queue"])
           .optional()
           .describe("Delivery mode for @mentions: interrupt (default) or queue (persist without live push)"),
+        thread_id: z.string().optional().describe("Optional thread conversation ID (at most 128 chars)"),
+        reply_to: z.string().optional().describe("Optional message ID being replied to"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);
@@ -73,6 +79,8 @@ export function marshalTools(
           args.body,
           args.response_required,
           args.delivery,
+          args.thread_id,
+          args.reply_to,
         );
         return `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}`;
       },
@@ -146,6 +154,8 @@ export function marshalTools(
           `intake:    ${intake}`,
           `operator:  ${identity.operator}`,
           `agent_id:  ${JSON.stringify(identity.agentId ?? null)}`,
+          `session_url: ${JSON.stringify(identity.sessionUrl ?? null)}`,
+          `levi_task:   ${JSON.stringify(identity.leviTask ?? null)}`,
           `host:      ${host}`,
           `project:   ${identity.project ?? "(none)"}`,
           `branch:    ${identity.gitBranch ?? "(none)"}`,
@@ -171,7 +181,12 @@ export function marshalTools(
           const op = s.operator ? ` (${s.operator})` : "";
           const intake = s.intake ?? defaultIntake(s.agentId, s.kind);
           const task = s.currentTask ? ` — ${s.currentTask}` : "";
-          return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
+          const extra = [
+            s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : "",
+            s.sessionUrl ? ` session_url=${JSON.stringify(s.sessionUrl)}` : "",
+            s.leviTask ? ` levi_task=${JSON.stringify(s.leviTask)}` : "",
+          ].join("");
+          return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${extra}${task}`;
         });
         return rows.join("\n");
       },
@@ -193,6 +208,7 @@ export function marshalTools(
           .optional()
           .describe("only messages after this unix-millis timestamp"),
         limit: z.number().optional().describe("max messages (default 50)"),
+        thread_id: z.string().optional().describe("Optional thread conversation ID filter"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);

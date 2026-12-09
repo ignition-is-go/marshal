@@ -119,6 +119,8 @@ fn session_set_event(id: &str) -> MEvent {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     };
     MEvent::from_item(&session, MEventType::SET, &uuid::Uuid::new_v4().to_string())
 }

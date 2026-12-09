@@ -3725,6 +3725,8 @@ mod tests {
             project: Some("repo".into()),
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         })
     }
 
@@ -3732,6 +3734,8 @@ mod tests {
         Arc::new(Message {
             response_required: false,
             delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             id: MessageId(Arc::from(id)),
             from_session_id: SessionId(Arc::from("sender")),
             to_session_id: recipient.map(|id| SessionId(Arc::from(id))),

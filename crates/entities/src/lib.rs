@@ -78,6 +78,8 @@ myko::register_typegen_type!(
     FailedRecipient,
     JoinRoomResult,
     LeaveRoomResult,
+    AddRoomMemberResult,
+    RemoveRoomMemberResult,
     AckMessagesResult,
     ReadMessagesResult,
     MessageView,

@@ -61,6 +61,10 @@ pub struct ReadMessages {
     #[serde(default)]
     pub unread: bool,
 
+    /// Filter messages by thread conversation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+
     /// `sent_at >= since` (millis). Useful for incremental catch-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
@@ -108,6 +112,10 @@ pub struct MessageView {
     pub response_required: bool,
     #[serde(default)]
     pub delivery: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
 
     pub body: String,
     pub sent_at: i64,
@@ -206,6 +214,10 @@ impl CommandHandler for ReadMessages {
             .filter(|m| !self.inbox || is_addressed_to_me(m, &me.id, &my_rooms))
             .filter(|m| !self.sent || m.from_session_id == me.id)
             .filter(|m| !self.unread || !my_reads.contains(&m.id))
+            .filter(|m| match &self.thread_id {
+                Some(tid) => m.thread_id.as_deref() == Some(tid.as_str()),
+                None => true,
+            })
             .filter(|m| match self.since {
                 Some(since) => m.sent_at >= since,
                 None => true,
@@ -258,6 +270,8 @@ impl CommandHandler for ReadMessages {
                 to_operator: m.to_operator.clone(),
                 response_required: m.response_required,
                 delivery: m.delivery,
+                thread_id: m.thread_id.clone(),
+                reply_to: m.reply_to.clone(),
                 body: m.body.clone(),
                 sent_at: m.sent_at,
                 read_by_me: my_reads.contains(&m.id),

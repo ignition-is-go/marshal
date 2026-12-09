@@ -146,6 +146,8 @@ impl Cell {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                session_url: None,
+                levi_task: None,
             })
             .expect("register sender");
     }
@@ -184,6 +186,8 @@ impl Cell {
         let result = BroadcastMessage {
             response_required: false,
             delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             to_room_id: RoomId(Arc::from(ROOM_ID)),
             body: format!("@{} have a look", marshal_entities::nickname(to)),
             as_session: Some(SessionId(Arc::from(SENDER))),
@@ -201,6 +205,8 @@ impl Cell {
         let result = SendMessage {
             response_required: false,
             delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             to_session_id: SessionId(Arc::from(to)),
             body: body.into(),
             as_session: Some(SessionId(Arc::from(SENDER))),

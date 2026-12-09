@@ -389,6 +389,8 @@ async fn serve_session_mcp() -> Result<()> {
     let intake = Some(codex_hook::intake_from_env().unwrap_or_else(|| {
         marshal_entities::default_intake_for(kind.as_deref(), agent_id.as_deref())
     }));
+    let session_url = codex_hook::session_url_from_env();
+    let levi_task = codex_hook::levi_task_from_env();
 
     let session = Session {
         id: session_id.clone(),
@@ -403,6 +405,8 @@ async fn serve_session_mcp() -> Result<()> {
         activity,
         kind,
         intake,
+        session_url,
+        levi_task,
         connected_at: Utc::now().timestamp_millis(),
         last_activity_at: None,
         last_tool: None,
@@ -1640,6 +1644,8 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                session_url: None,
+                levi_task: None,
             })
         };
         assert!(registered_on_roster(&[row("me", Some("c"))], &me));

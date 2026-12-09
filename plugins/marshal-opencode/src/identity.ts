@@ -12,6 +12,8 @@ export interface Identity {
   host: HostInfo;
   gitBranch?: string;
   project?: string;
+  sessionUrl?: string;
+  leviTask?: string;
 }
 
 /** Bun's `$` shell exactly as handed to the plugin in its context. */
@@ -67,5 +69,30 @@ export async function resolveIdentityWith(
   const toplevel = await tryText("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
   const project = toplevel ? toplevel.split(/[/\\]/).pop() || undefined : undefined;
 
-  return { operator, host, gitBranch, project, agentId: process.env.MARSHAL_AGENT_ID?.trim() || undefined };
+  const sessionUrlRaw = process.env.MARSHAL_SESSION_URL?.trim();
+  const sessionUrl =
+    sessionUrlRaw &&
+    sessionUrlRaw.length <= 512 &&
+    !/[\s\x00-\x1f]/.test(sessionUrlRaw) &&
+    /^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(sessionUrlRaw)
+      ? sessionUrlRaw
+      : undefined;
+
+  const leviTaskRaw = process.env.MARSHAL_LEVI_TASK?.trim();
+  const leviTask =
+    leviTaskRaw &&
+    leviTaskRaw.length <= 64 &&
+    !/[\s<>&"`\x00-\x1f]/.test(leviTaskRaw)
+      ? leviTaskRaw
+      : undefined;
+
+  return {
+    operator,
+    host,
+    gitBranch,
+    project,
+    agentId: process.env.MARSHAL_AGENT_ID?.trim() || undefined,
+    sessionUrl,
+    leviTask,
+  };
 }

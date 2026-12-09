@@ -133,6 +133,8 @@ fn make_session(id: &str) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -204,6 +206,8 @@ fn send_and_wait(client: &MykoClient, to: &str, body: &str) -> SendMessageResult
     let cmd = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from(to)),
         body: body.into(),
         as_session: None,
@@ -367,6 +371,8 @@ fn send_message_delivers_then_persists_when_recipient_is_live() {
     let cmd = SendMessage {
         response_required: true,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo")),
         body: "hello bravo".into(),
         as_session: None, // WS path: sender resolved from the connection
@@ -526,6 +532,8 @@ fn live_client_with_channels_off_is_not_delivered_live() {
     let cmd = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo-off")),
         body: "to a flag-off live client".into(),
         as_session: None,
@@ -637,6 +645,8 @@ fn human_addressed_push_content_carries_the_relay_contract() {
     let cmd = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("max@lucid.rocks")),
         body: "please approve PR #527".into(),
         as_session: None,
@@ -753,6 +763,8 @@ fn queue_delivery_and_inbox_only_skip_live_channel_push_over_ws() {
     let queued = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Queue,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo-q")),
         body: "queued update".into(),
         as_session: None,
@@ -783,6 +795,8 @@ fn queue_delivery_and_inbox_only_skip_live_channel_push_over_ws() {
     let interrupt = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo-q")),
         body: "downgraded by inbox_only".into(),
         as_session: None,

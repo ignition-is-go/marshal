@@ -18,6 +18,7 @@ import type { MEvent } from "@myko/core";
 
 import {
   ackMessages,
+  addRoomMember,
   broadcastMessage,
   defaultIntake,
   getAllSessions,
@@ -27,10 +28,14 @@ import {
   NOTIFY_CHANNEL_COMMAND_ID,
   parseSessionIntake,
   readMessages,
+  removeRoomMember,
   sendMessage,
   setLastActivityAt,
+  setLeviTask,
   setSessionIntake,
   setSessionStatus,
+  setSessionUrl,
+  type AddRoomMemberResult,
   type BroadcastMessageResult,
   type DeliveryMode,
   type JoinRoomResult,
@@ -40,6 +45,7 @@ import {
   type MessageView,
   type NotifyChannelMeta,
   type ReadMessagesResult,
+  type RemoveRoomMemberResult,
   type SendMessageResult,
   type SessionIntake,
   type SessionItem,
@@ -175,6 +181,8 @@ export class MarshalDaemon {
       channelsEnabled: true,
       kind: "prime-agent",
       intake: this.initialIntake,
+      sessionUrl: this.cfg.identity.sessionUrl ?? null,
+      leviTask: this.cfg.identity.leviTask ?? null,
     } as SessionItem;
     (item as any).lastActivityAt = now;
     this.sessions.set(sessionId, item);
@@ -201,9 +209,11 @@ export class MarshalDaemon {
     body: string,
     responseRequired = false,
     delivery?: DeliveryMode,
+    threadId?: string,
+    replyTo?: string,
   ): Promise<SendMessageResult> {
     this.recordCommunication(asSession, to);
-    return this.send(sendMessage(asSession, to, body, responseRequired, delivery));
+    return this.send(sendMessage(asSession, to, body, responseRequired, delivery, threadId, replyTo));
   }
 
   recordCommunication(sessionId: string, peerSessionId: string | undefined): void {
@@ -219,8 +229,10 @@ export class MarshalDaemon {
     body: string,
     responseRequired = false,
     delivery?: DeliveryMode,
+    threadId?: string,
+    replyTo?: string,
   ): Promise<BroadcastMessageResult> {
-    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery));
+    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery, threadId, replyTo));
   }
 
   joinRoom(asSession: string, name: string, description?: string): Promise<JoinRoomResult> {
@@ -229,6 +241,26 @@ export class MarshalDaemon {
 
   leaveRoom(asSession: string, room: string): Promise<LeaveRoomResult> {
     return this.send(leaveRoom(asSession, room));
+  }
+
+  addRoomMember(asSession: string, room: string, sessionId: string): Promise<AddRoomMemberResult> {
+    return this.send(addRoomMember(asSession, room, sessionId));
+  }
+
+  removeRoomMember(asSession: string, room: string, sessionId: string): Promise<RemoveRoomMemberResult> {
+    return this.send(removeRoomMember(asSession, room, sessionId));
+  }
+
+  async setSessionUrl(sessionId: string, sessionUrl: string | null): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) (item as any).sessionUrl = sessionUrl;
+    await this.send(setSessionUrl(sessionId, sessionUrl));
+  }
+
+  async setLeviTask(sessionId: string, leviTask: string | null): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) (item as any).leviTask = leviTask;
+    await this.send(setLeviTask(sessionId, leviTask));
   }
 
   async setStatus(sessionId: string, text: string): Promise<void> {
@@ -271,13 +303,15 @@ export class MarshalDaemon {
 
   rosterSync(): SessionItem[] { return this.roster; }
 
-  async readHistory(asSession: string, opts: { room?: string; since?: number; limit?: number }): Promise<MessageView[]> {
+  async readHistory(asSession: string, opts: { room?: string; since?: number; limit?: number; thread_id?: string; threadId?: string }): Promise<MessageView[]> {
+    const threadId = opts.threadId ?? opts.thread_id;
     const result = await this.send(readMessages({
       asSession,
       room: opts.room,
       inbox: opts.room ? false : true,
       sent: false,
       unread: false,
+      threadId,
       since: opts.since,
       limit: opts.limit ?? 50,
     }));

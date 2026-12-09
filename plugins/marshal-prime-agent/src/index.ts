@@ -300,9 +300,11 @@ async function init(pi: ExtensionAPI) {
   // ── Agent state → marshal status ───────────────────────────────────────
 
   pi.on("before_agent_start", async (event, _ctx) => {
+    const prompt = (event as { prompt?: unknown }).prompt;
+    if (typeof prompt !== "string") return;
     resetActivity();
-    lastPrompt = event.prompt;
-    pushMarshalStatus(`🤔 "${truncate(event.prompt, 80)}"`);
+    lastPrompt = prompt;
+    pushMarshalStatus(`🤔 "${truncate(prompt, 80)}"`);
   });
 
   pi.on("agent_start", async (_event, _ctx) => {
@@ -400,6 +402,8 @@ async function init(pi: ExtensionAPI) {
           `intake:    ${intake}`,
           `operator:  ${identity.operator}`,
           `agent_id:  ${JSON.stringify(identity.agentId ?? null)}`,
+          `session_url: ${JSON.stringify(identity.sessionUrl ?? null)}`,
+          `levi_task:   ${JSON.stringify(identity.leviTask ?? null)}`,
           `host:      ${host}`,
           `project:   ${identity.project ?? "(none)"}`,
           `branch:    ${identity.gitBranch ?? "(none)"}`,
@@ -429,7 +433,12 @@ async function init(pi: ExtensionAPI) {
         const op = s.operator ? ` (${s.operator})` : "";
         const intake = s.intake ?? defaultIntake(s.agentId, s.kind);
         const task = s.currentTask ? ` — ${s.currentTask}` : "";
-        return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
+        const extra = [
+          s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : "",
+          (s as any).sessionUrl ? ` session_url=${JSON.stringify((s as any).sessionUrl)}` : "",
+          (s as any).leviTask ? ` levi_task=${JSON.stringify((s as any).leviTask)}` : "",
+        ].join("");
+        return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${extra}${task}`;
       });
       return { content: [{ type: "text", text: rows.join("\n") }], details: {} };
     },
@@ -450,12 +459,14 @@ async function init(pi: ExtensionAPI) {
         Type.Literal("interrupt"),
         Type.Literal("queue"),
       ], { description: "Delivery mode: interrupt (default, live push if permitted) or queue (persist to durable inbox without interrupting)" })),
+      thread_id: Type.Optional(Type.String({ description: "Optional thread conversation ID (at most 128 chars)" })),
+      reply_to: Type.Optional(Type.String({ description: "Optional message ID being replied to" })),
     }),
-    async execute(_toolCallId: string, params: { to: string; body: string; response_required?: boolean; delivery?: DeliveryMode }): Promise<MarshalToolResult> {
+    async execute(_toolCallId: string, params: { to: string; body: string; response_required?: boolean; delivery?: DeliveryMode; thread_id?: string; reply_to?: string }): Promise<MarshalToolResult> {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       daemon.registerSession(sessionId);
       try {
-        const r = await daemon.sendMessage(sessionId, params.to, params.body, params.response_required, params.delivery);
+        const r = await daemon.sendMessage(sessionId, params.to, params.body, params.response_required, params.delivery, params.thread_id, params.reply_to);
         const livePush = r.livePush ?? (r.deliveredLive ? "delivered" : "unknown");
         const wake = r.wake ?? (livePush === "delivered" || livePush === "deferred" ? "not_needed" : "unobserved");
         const detail = livePush === "deferred" ? "queued in inbox; " : "";
@@ -486,12 +497,14 @@ async function init(pi: ExtensionAPI) {
         Type.Literal("interrupt"),
         Type.Literal("queue"),
       ], { description: "Delivery mode for @mentions: interrupt (default) or queue (persist without live push)" })),
+      thread_id: Type.Optional(Type.String({ description: "Optional thread conversation ID (at most 128 chars)" })),
+      reply_to: Type.Optional(Type.String({ description: "Optional message ID being replied to" })),
     }),
-    async execute(_toolCallId: string, params: { room: string; body: string; response_required?: boolean; delivery?: DeliveryMode }): Promise<MarshalToolResult> {
+    async execute(_toolCallId: string, params: { room: string; body: string; response_required?: boolean; delivery?: DeliveryMode; thread_id?: string; reply_to?: string }): Promise<MarshalToolResult> {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       daemon.registerSession(sessionId);
       try {
-        const r = await daemon.broadcast(sessionId, params.room, params.body, params.response_required, params.delivery);
+        const r = await daemon.broadcast(sessionId, params.room, params.body, params.response_required, params.delivery, params.thread_id, params.reply_to);
         return {
           content: [{ type: "text", text: `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}` }],
           details: { toRoom: r.toRoomName, delivered: r.delivered.length, total: r.total },
@@ -623,8 +636,9 @@ async function init(pi: ExtensionAPI) {
       room: Type.Optional(Type.String({ description: "room id to read (e.g. project:marshal, everyone); omit for your inbox" })),
       since: Type.Optional(Type.Number({ description: "only messages after this unix-millis timestamp" })),
       limit: Type.Optional(Type.Number({ description: "max messages (default 50)" })),
+      thread_id: Type.Optional(Type.String({ description: "Optional thread conversation ID filter" })),
     }),
-    async execute(_toolCallId: string, params: { room?: string; since?: number; limit?: number }): Promise<MarshalToolResult> {
+    async execute(_toolCallId: string, params: { room?: string; since?: number; limit?: number; thread_id?: string }): Promise<MarshalToolResult> {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       daemon.registerSession(sessionId);
       try {
@@ -632,6 +646,7 @@ async function init(pi: ExtensionAPI) {
           room: params.room,
           since: params.since,
           limit: params.limit,
+          thread_id: params.thread_id,
         });
         if (msgs.length === 0) return { content: [{ type: "text", text: "no messages" }], details: {} };
         const lines = msgs.map((m) => daemon!.formatMessageLine(m));

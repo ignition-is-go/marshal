@@ -124,6 +124,8 @@ fn make_session(id: &str) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -222,6 +224,8 @@ fn del_session_then_reregister_does_not_reinject_acked_direct_dm() {
     let cmd = SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo")),
         body: "the one and only direct DM".into(),
         as_session: None,
@@ -306,6 +310,7 @@ fn del_session_then_reregister_does_not_reinject_acked_direct_dm() {
         inbox: true,
         sent: false,
         unread: true,
+        thread_id: None,
         since: None,
         limit: Some(20),
         as_session: None,

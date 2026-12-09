@@ -60,6 +60,8 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -205,6 +207,8 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     SendMessage {
         response_required: true,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-PROBE-marker".into(),
         as_session: None,
@@ -272,6 +276,8 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-QUEUED-marker".into(),
         as_session: None,
@@ -334,6 +340,8 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-NEW-marker".into(),
         as_session: None,
@@ -405,6 +413,8 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: long_body.clone(),
         as_session: None,
@@ -565,6 +575,8 @@ fn tool_boundary_skips_queued_mail_while_prompt_boundary_surfaces_it_and_inbox_o
     SendMessage {
         response_required: false,
         delivery: DeliveryMode::Queue,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("scoped-peer")),
         body: "QUEUED-ONLY-ON-PROMPT".into(),
         as_session: None,
@@ -592,6 +604,8 @@ fn tool_boundary_skips_queued_mail_while_prompt_boundary_surfaces_it_and_inbox_o
     SendMessage {
         response_required: false,
         delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("scoped-peer")),
         body: "URGENT-INTERRUPT-NOTE".into(),
         as_session: None,
@@ -655,6 +669,8 @@ fn tool_boundary_skips_queued_mail_while_prompt_boundary_surfaces_it_and_inbox_o
         SendMessage {
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             to_session_id: SessionId(Arc::from("inbox-only-peer")),
             body: body.into(),
             as_session: None,

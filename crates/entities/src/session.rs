@@ -79,6 +79,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         };
         let json = serde_json::to_value(&s).unwrap();
         // camelCase on the wire (matches the rest of the codebase).
@@ -118,6 +120,8 @@ mod tests {
             }),
             channels_enabled: None,
             acks_pushes: None,
+            session_url: Some("https://example.com/sessions/s3".into()),
+            levi_task: Some("lv-1234".into()),
         };
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["operator"], "trevor");
@@ -130,6 +134,8 @@ mod tests {
         assert_eq!(json["activity"], "busy");
         assert_eq!(json["kind"], "interactive");
         assert_eq!(json["intake"], "inbox_only");
+        assert_eq!(json["sessionUrl"], "https://example.com/sessions/s3");
+        assert_eq!(json["leviTask"], "lv-1234");
         let back: Session = serde_json::from_value(json).unwrap();
         assert_eq!(back.operator.as_deref(), Some("trevor"));
         assert_eq!(back.host.as_ref().map(|h| h.name.as_str()), Some("laptop"));
@@ -137,6 +143,54 @@ mod tests {
         assert_eq!(back.activity.as_deref(), Some("busy"));
         assert_eq!(back.kind.as_deref(), Some("interactive"));
         assert_eq!(back.intake, Some(SessionIntake::InboxOnly));
+        assert_eq!(
+            back.session_url.as_deref(),
+            Some("https://example.com/sessions/s3")
+        );
+        assert_eq!(back.levi_task.as_deref(), Some("lv-1234"));
+    }
+
+    #[test]
+    fn validate_session_url_rules() {
+        assert_eq!(
+            validate_session_url("  https://lucid.rocks/app?x=1  ").unwrap(),
+            "https://lucid.rocks/app?x=1"
+        );
+        assert_eq!(
+            validate_session_url("http://127.0.0.1:8080/foo").unwrap(),
+            "http://127.0.0.1:8080/foo"
+        );
+        assert_eq!(
+            validate_session_url("http://[::1]:8080/foo").unwrap(),
+            "http://[::1]:8080/foo"
+        );
+        assert!(validate_session_url("").is_err());
+        assert!(validate_session_url("   ").is_err());
+        assert!(validate_session_url("ftp://example.com").is_err());
+        assert!(validate_session_url("https://").is_err());
+        assert!(validate_session_url("http:///path").is_err());
+        assert!(validate_session_url("https://example .com").is_err());
+        assert!(validate_session_url("https://example.com/foo\nbar").is_err());
+        assert!(validate_session_url(&format!("https://example.com/{}", "a".repeat(500))).is_err());
+    }
+
+    #[test]
+    fn validate_levi_task_rules() {
+        assert_eq!(validate_levi_task("  lv-6789  ").unwrap(), "lv-6789");
+        assert_eq!(
+            validate_levi_task("task_123.abc-def").unwrap(),
+            "task_123.abc-def"
+        );
+        assert!(validate_levi_task("").is_err());
+        assert!(validate_levi_task("   ").is_err());
+        assert!(validate_levi_task(&"a".repeat(65)).is_err());
+        assert_eq!(validate_levi_task(&"a".repeat(64)).unwrap().len(), 64);
+        assert!(validate_levi_task("task with spaces").is_err());
+        assert!(validate_levi_task("task<bad>").is_err());
+        assert!(validate_levi_task("task&bad").is_err());
+        assert!(validate_levi_task("task\"bad").is_err());
+        assert!(validate_levi_task("task`bad").is_err());
+        assert!(validate_levi_task("task\nbad").is_err());
     }
 }
 
@@ -291,6 +345,14 @@ pub struct Session {
     /// for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acks_pushes: Option<bool>,
+
+    /// Optional web URL for drilling down into this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_url: Option<String>,
+
+    /// Optional Levi task ID associated with this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levi_task: Option<String>,
 }
 
 impl Session {
@@ -402,6 +464,55 @@ pub fn session_project(cwd: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub fn validate_session_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("session_url cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > 512 {
+        return Err("session_url exceeds maximum length of 512 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("session_url contains whitespace or control characters".to_string());
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err("session_url must start with http:// or https://".to_string());
+    };
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if host_part.starts_with('[') {
+        host_part
+            .find(']')
+            .map(|end| &host_part[1..end])
+            .unwrap_or("")
+    } else {
+        host_part.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("session_url must have a non-empty host".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_levi_task(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("levi_task cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("levi_task exceeds maximum length of 64 characters".to_string());
+    }
+    for ch in trimmed.chars() {
+        if ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>' | '&' | '"' | '`') {
+            return Err(format!("levi_task contains invalid character: {ch:?}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn new_hook_session(id: SessionId, cwd: String, connected_at: i64) -> Session {
     Session {
         id,
@@ -418,6 +529,8 @@ pub fn new_hook_session(id: SessionId, cwd: String, connected_at: i64) -> Sessio
         activity: None,
         kind: None,
         intake: None,
+        session_url: None,
+        levi_task: None,
         last_activity_at: None,
         last_tool: None,
         last_tool_at: None,
@@ -450,6 +563,16 @@ pub fn update_registered_session(
     if session.intake.is_none() {
         session.intake = prior.and_then(|s| s.intake);
     }
+    session.session_url = session
+        .session_url
+        .as_deref()
+        .and_then(|url| validate_session_url(url).ok())
+        .or_else(|| prior.and_then(|s| s.session_url.clone()));
+    session.levi_task = session
+        .levi_task
+        .as_deref()
+        .and_then(|task| validate_levi_task(task).ok())
+        .or_else(|| prior.and_then(|s| s.levi_task.clone()));
     ctx.emit_set(&session)
 }
 
@@ -646,6 +769,62 @@ session_field_command!(
     std::convert::identity
 );
 
+#[myko::myko_command]
+#[myko_scope(Session, write)]
+pub struct SetSessionSessionUrl {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_url: Option<String>,
+}
+
+impl myko::command::CommandHandler for SetSessionSessionUrl {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<(), CommandError> {
+        unreachable!("Session field updates are server-only")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let validated = match self.session_url.as_deref() {
+            Some(raw) => Some(validate_session_url(raw).map_err(|e| {
+                CommandError::new(ctx.req.tx.to_string(), ctx.command_id.to_string(), e)
+            })?),
+            None => None,
+        };
+        update_session_field(&ctx, &self.id, |session| {
+            session.session_url = validated;
+        })
+    }
+}
+
+#[myko::myko_command]
+#[myko_scope(Session, write)]
+pub struct SetSessionLeviTask {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levi_task: Option<String>,
+}
+
+impl myko::command::CommandHandler for SetSessionLeviTask {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<(), CommandError> {
+        unreachable!("Session field updates are server-only")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let validated = match self.levi_task.as_deref() {
+            Some(raw) => Some(validate_levi_task(raw).map_err(|e| {
+                CommandError::new(ctx.req.tx.to_string(), ctx.command_id.to_string(), e)
+            })?),
+            None => None,
+        };
+        update_session_field(&ctx, &self.id, |session| {
+            session.levi_task = validated;
+        })
+    }
+}
+
 macro_rules! public_session_commands {
     ($($command:ty),* $(,)?) => { $(
         #[cfg(not(target_arch = "wasm32"))]
@@ -664,6 +843,8 @@ public_session_commands!(
     SetSessionLastTool,
     SetSessionLastToolAt,
     SetSessionIntake,
+    SetSessionSessionUrl,
+    SetSessionLeviTask,
     DeleteSession
 );
 

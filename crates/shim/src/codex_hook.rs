@@ -927,6 +927,18 @@ pub(crate) fn intake_from_env() -> Option<marshal_entities::SessionIntake> {
         .and_then(|value| marshal_entities::SessionIntake::parse(&value))
 }
 
+pub(crate) fn session_url_from_env() -> Option<String> {
+    std::env::var("MARSHAL_SESSION_URL")
+        .ok()
+        .and_then(|v| marshal_entities::validate_session_url(&v).ok())
+}
+
+pub(crate) fn levi_task_from_env() -> Option<String> {
+    std::env::var("MARSHAL_LEVI_TASK")
+        .ok()
+        .and_then(|v| marshal_entities::validate_levi_task(&v).ok())
+}
+
 fn hook_endpoint_and_path(
     harness: Harness,
     ep: &str,
@@ -983,6 +995,12 @@ fn registration_body(session_id: &str, cwd: &str, agent_id: Option<&str>) -> Str
     let mut body = serde_json::json!({ "session_id": session_id, "cwd": cwd });
     if let Some(agent_id) = agent_id {
         body["agent_id"] = agent_id.into();
+    }
+    if let Some(session_url) = session_url_from_env() {
+        body["session_url"] = session_url.into();
+    }
+    if let Some(levi_task) = levi_task_from_env() {
+        body["levi_task"] = levi_task.into();
     }
     body.to_string()
 }

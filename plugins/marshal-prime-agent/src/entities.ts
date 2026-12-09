@@ -14,6 +14,7 @@
 
 import type {
   AckMessagesResult,
+  AddRoomMemberResult,
   BroadcastMessageResult,
   DeliveryMode,
   JoinRoomResult,
@@ -23,6 +24,7 @@ import type {
   MessageView,
   ReadMessagesArgs,
   ReadMessagesResult,
+  RemoveRoomMemberResult,
   Room,
   RoomMember,
   SendMessageResult,
@@ -35,6 +37,7 @@ import type {
 
 export type {
   AckMessagesResult,
+  AddRoomMemberResult,
   BroadcastMessageResult,
   DeliveryMode,
   HostInfo,
@@ -43,6 +46,7 @@ export type {
   LivePushStatus,
   MessageView,
   ReadMessagesResult,
+  RemoveRoomMemberResult,
   Room,
   RoomMember,
   SendMessageResult,
@@ -106,6 +110,8 @@ export interface NotifyChannelMeta {
   to_operator?: string | null;
   response_required?: boolean;
   delivery?: DeliveryMode;
+  thread_id?: string;
+  reply_to?: string;
   body?: string;
   body_truncated?: boolean;
   sent_at?: number;
@@ -136,10 +142,12 @@ export function sendMessage(
   body: string,
   responseRequired = false,
   delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
 ): MarshalCommand<SendMessageResult> {
   return {
     commandId: "SendMessage",
-    command: stripUndefined({ toSessionId, body, responseRequired, delivery, asSession }),
+    command: stripUndefined({ toSessionId, body, responseRequired, delivery, threadId, replyTo, asSession }),
   };
 }
 
@@ -149,10 +157,12 @@ export function broadcastMessage(
   body: string,
   responseRequired = false,
   delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
 ): MarshalCommand<BroadcastMessageResult> {
   return {
     commandId: "BroadcastMessage",
-    command: stripUndefined({ toRoomId, body, responseRequired, delivery, asSession }),
+    command: stripUndefined({ toRoomId, body, responseRequired, delivery, threadId, replyTo, asSession }),
   };
 }
 
@@ -169,6 +179,36 @@ export function leaveRoom(
   room: string,
 ): MarshalCommand<LeaveRoomResult> {
   return { commandId: "LeaveRoom", command: { room, asSession } };
+}
+
+export function addRoomMember(
+  asSession: string,
+  room: string,
+  sessionId: string,
+): MarshalCommand<AddRoomMemberResult> {
+  return { commandId: "AddRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function removeRoomMember(
+  asSession: string,
+  room: string,
+  sessionId: string,
+): MarshalCommand<RemoveRoomMemberResult> {
+  return { commandId: "RemoveRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function setSessionUrl(
+  sessionId: string,
+  sessionUrl: string | null,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionSessionUrl", command: { id: sessionId, sessionUrl } };
+}
+
+export function setLeviTask(
+  sessionId: string,
+  leviTask: string | null,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionLeviTask", command: { id: sessionId, leviTask } };
 }
 
 export function ackMessages(
@@ -211,6 +251,7 @@ export function readMessages(args: ReadMessagesInput): MarshalCommand<ReadMessag
     inbox: args.inbox ?? false,
     sent: args.sent ?? false,
     unread: args.unread ?? false,
+    threadId: (args as any).threadId ?? (args as any).thread_id,
     room: args.room,
     from: args.from,
     toSession: args.toSession,

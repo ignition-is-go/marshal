@@ -145,15 +145,71 @@ pub struct Message {
     #[serde(default)]
     pub delivery: DeliveryMode,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
+
     pub body: String,
 
     /// Wall-clock millis when the daemon accepted the message.
     pub sent_at: i64,
 }
 
+pub const THREAD_ID_MAX_CHARS: usize = 128;
+
+pub fn validate_thread_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("thread_id cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > THREAD_ID_MAX_CHARS {
+        return Err(format!(
+            "thread_id exceeds maximum length of {THREAD_ID_MAX_CHARS} characters"
+        ));
+    }
+    for ch in trimmed.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | '&' | '"' | '`') {
+            return Err(format!("thread_id contains invalid character: {ch:?}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn resolve_thread(
+    reply_to: Option<&MessageId>,
+    explicit_thread: Option<&str>,
+    visible_messages: &[std::sync::Arc<Message>],
+) -> Result<(Option<String>, Option<MessageId>), String> {
+    let validated_explicit = match explicit_thread {
+        Some(raw) => Some(validate_thread_id(raw)?),
+        None => None,
+    };
+    if let Some(parent_id) = reply_to {
+        let parent = visible_messages
+            .iter()
+            .find(|m| &m.id == parent_id)
+            .ok_or_else(|| format!("reply_to message '{}' not found", parent_id.0))?;
+        let parent_thread = parent
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| parent.id.0.to_string());
+        if let Some(explicit) = &validated_explicit
+            && explicit != &parent_thread
+        {
+            return Err("thread_id conflicts with reply_to thread".to_string());
+        }
+        Ok((Some(parent_thread), Some(parent.id.clone())))
+    } else {
+        Ok((validated_explicit, None))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn coordination_guidance_preserves_authorized_delegation_without_duplicate_approval() {
@@ -181,6 +237,87 @@ mod tests {
         let required: Message = serde_json::from_value(required).unwrap();
         assert!(required.response_required);
         assert_eq!(required.body, "Node released.");
+    }
+
+    #[test]
+    fn validate_thread_id_rules() {
+        assert_eq!(validate_thread_id(" th-123 ").unwrap(), "th-123");
+        assert!(validate_thread_id("").is_err());
+        assert!(validate_thread_id("   ").is_err());
+        assert!(validate_thread_id(&"a".repeat(129)).is_err());
+        assert_eq!(validate_thread_id(&"a".repeat(128)).unwrap().len(), 128);
+        assert!(validate_thread_id("bad<thread").is_err());
+        assert!(validate_thread_id("bad>thread").is_err());
+        assert!(validate_thread_id("bad&thread").is_err());
+        assert!(validate_thread_id("bad\"thread").is_err());
+        assert!(validate_thread_id("bad`thread").is_err());
+        assert!(validate_thread_id("bad\nthread").is_err());
+    }
+
+    #[test]
+    fn resolve_thread_logic() {
+        let parent = Arc::new(Message {
+            id: MessageId(Arc::from("msg-1")),
+            from_session_id: SessionId(Arc::from("s1")),
+            to_session_id: Some(SessionId(Arc::from("s2"))),
+            to_room_id: None,
+            to_operator: None,
+            response_required: false,
+            delivery: DeliveryMode::Interrupt,
+            thread_id: Some("thread-alpha".into()),
+            reply_to: None,
+            body: "parent".into(),
+            sent_at: 10,
+        });
+        let parent_without_thread = Arc::new(Message {
+            id: MessageId(Arc::from("msg-2")),
+            from_session_id: SessionId(Arc::from("s1")),
+            to_session_id: Some(SessionId(Arc::from("s2"))),
+            to_room_id: None,
+            to_operator: None,
+            response_required: false,
+            delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
+            body: "parent 2".into(),
+            sent_at: 20,
+        });
+        let visible = vec![Arc::clone(&parent), Arc::clone(&parent_without_thread)];
+
+        // Explicit thread without reply_to
+        let (tid, reply) = resolve_thread(None, Some("custom-thread"), &visible).unwrap();
+        assert_eq!(tid.as_deref(), Some("custom-thread"));
+        assert_eq!(reply, None);
+
+        // Neither
+        let (tid, reply) = resolve_thread(None, None, &visible).unwrap();
+        assert_eq!(tid, None);
+        assert_eq!(reply, None);
+
+        // reply_to parent with thread_id
+        let (tid, reply) = resolve_thread(Some(&parent.id), None, &visible).unwrap();
+        assert_eq!(tid.as_deref(), Some("thread-alpha"));
+        assert_eq!(reply.as_ref(), Some(&parent.id));
+
+        // reply_to parent without thread_id -> derives from parent.id
+        let (tid, reply) = resolve_thread(Some(&parent_without_thread.id), None, &visible).unwrap();
+        assert_eq!(tid.as_deref(), Some("msg-2"));
+        assert_eq!(reply.as_ref(), Some(&parent_without_thread.id));
+
+        // reply_to with matching explicit thread
+        let (tid, reply) =
+            resolve_thread(Some(&parent.id), Some("thread-alpha"), &visible).unwrap();
+        assert_eq!(tid.as_deref(), Some("thread-alpha"));
+        assert_eq!(reply.as_ref(), Some(&parent.id));
+
+        // reply_to with conflicting explicit thread
+        let err = resolve_thread(Some(&parent.id), Some("other-thread"), &visible).unwrap_err();
+        assert_eq!(err, "thread_id conflicts with reply_to thread");
+
+        // reply_to missing from visible
+        let missing = MessageId(Arc::from("non-existent"));
+        let err = resolve_thread(Some(&missing), None, &visible).unwrap_err();
+        assert_eq!(err, "reply_to message 'non-existent' not found");
     }
 
     #[test]

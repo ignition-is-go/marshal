@@ -66,6 +66,8 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -146,6 +148,8 @@ fn plain_broadcast_persists_one_ambient_room_message() {
     let res = BroadcastMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: "deploy starting".into(),
         as_session: None,
@@ -177,6 +181,8 @@ fn mention_delivers_a_direct_ping_to_the_named_member() {
     let res = BroadcastMessage {
         response_required: true,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("heads up @{alice_nick}, redeploying"),
         as_session: None,
@@ -215,6 +221,8 @@ fn mention_reaches_a_peer_who_is_not_a_room_member() {
     let res = BroadcastMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("@{out_nick} can you take a look"),
         as_session: None,
@@ -246,6 +254,8 @@ fn operator_mention_routes_to_the_humans_agent() {
     let res = BroadcastMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: "@max@lucid.rocks need a call on the redeploy".into(),
         as_session: None,
@@ -269,6 +279,8 @@ fn self_mention_is_ignored() {
     let res = BroadcastMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("note to self @{sender_nick}"),
         as_session: None,
@@ -304,6 +316,8 @@ fn mention_of_unrelated_scoped_peer_records_failure_without_aborting_broadcast()
     let res = BroadcastMessage {
         response_required: false,
         delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("ping @{unrelated_nick} and @{worker_nick}"),
         as_session: None,
@@ -349,6 +363,8 @@ fn mention_respects_queue_delivery_and_inbox_only_downgrade() {
     let res = BroadcastMessage {
         response_required: false,
         delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("fyi @{inbox_nick} @{dnd_nick}"),
         as_session: None,

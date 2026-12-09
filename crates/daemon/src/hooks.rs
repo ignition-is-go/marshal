@@ -380,6 +380,16 @@ fn register_hook_session(
     let intake = q
         .get("intake")
         .and_then(|value| SessionIntake::parse(value));
+    let session_url = body
+        .get("session_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("session_url").map(String::as_str))
+        .and_then(|v| marshal_entities::validate_session_url(v).ok());
+    let levi_task = body
+        .get("levi_task")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("levi_task").map(String::as_str))
+        .and_then(|v| marshal_entities::validate_levi_task(v).ok());
 
     let cmd_ctx = internal_cmd_ctx(ctx);
     let sid_typed = SessionId(Arc::from(sid.as_str()));
@@ -416,6 +426,12 @@ fn register_hook_session(
                 if intake.is_some() {
                     updated.intake = intake;
                 }
+                if session_url.is_some() {
+                    updated.session_url = session_url;
+                }
+                if levi_task.is_some() {
+                    updated.levi_task = levi_task;
+                }
                 updated
             }
             None => {
@@ -426,6 +442,8 @@ fn register_hook_session(
                 session.host = host;
                 session.project = project;
                 session.intake = intake;
+                session.session_url = session_url;
+                session.levi_task = levi_task;
                 session
             }
         });
@@ -455,10 +473,7 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         SurfaceBoundary::Prompt
     };
     let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid, boundary);
-    let mut context = if matches!(
-        q.get("harness").map(String::as_str),
-        Some("codex" | "grok")
-    ) {
+    let mut context = if matches!(q.get("harness").map(String::as_str), Some("codex" | "grok")) {
         session_identity(query, &cmd_ctx, &sid)
     } else {
         String::new()
@@ -600,6 +615,8 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         activity: None,
         kind: None,
         intake: None,
+        session_url: None,
+        levi_task: None,
         connected_at: 0,
         last_activity_at: None,
         last_tool: None,
@@ -672,6 +689,7 @@ fn surface_unread(
         unread: true,
         since: None,
         limit: Some(query_limit),
+        thread_id: None,
         as_session: Some(sid_typed.clone()),
     };
     let result = match read.execute(cmd_ctx.clone()) {
@@ -1115,6 +1133,8 @@ mod tests {
             body: "private message body".into(),
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             as_session: Some(SessionId(Arc::from("receipt-sender-full"))),
         }
         .execute(cmd)
@@ -1267,6 +1287,8 @@ mod tests {
             body: "lease this exactly once".into(),
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             as_session: Some(sender),
         }
         .execute(cmd_ctx.clone())

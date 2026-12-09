@@ -184,13 +184,19 @@ def register(ctx):
         }
         if "delivery" in args:
             payload["delivery"] = args["delivery"]
+        if "thread_id" in args:
+            payload["threadId"] = args["thread_id"]
+        if "reply_to" in args:
+            payload["replyTo"] = args["reply_to"]
         return marshal.execute("command", "SendMessage", payload)
 
     add_tool(ctx, "marshal_send_message",
              "Send a direct message to a Marshal session. Pass delivery='queue' to persist to the inbox without interrupting.",
              {"to": {"type": "string"}, "body": {"type": "string"},
               "response_required": {"type": "boolean"},
-              "delivery": {"type": "string", "enum": ["interrupt", "queue"]}}, ["to", "body"], send)
+              "delivery": {"type": "string", "enum": ["interrupt", "queue"]},
+              "thread_id": {"type": "string"},
+              "reply_to": {"type": "string"}}, ["to", "body"], send)
 
     def set_intake(args, session_id):
         marshal.execute("command", "SetSessionIntake", {
@@ -205,10 +211,12 @@ def register(ctx):
 
     add_tool(ctx, "marshal_messages", "Read this session's Marshal inbox.",
              {"limit": {"type": "integer", "minimum": 1, "maximum": 50},
-              "unread": {"type": "boolean"}}, [],
+              "unread": {"type": "boolean"},
+              "thread_id": {"type": "string"}}, [],
              lambda args, sid: marshal.execute("command", "ReadMessages", {
                  "asSession": sid, "inbox": True, "limit": args.get("limit", 20),
                  "unread": args.get("unread", False),
+                 **({"threadId": args["thread_id"]} if "thread_id" in args else {}),
              }))
 
     def status(_args, *, session_id=None, **_):

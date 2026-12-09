@@ -48,6 +48,10 @@ pub struct SendMessage {
     pub response_required: bool,
     #[serde(default)]
     pub delivery: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
 
     pub body: String,
 
@@ -219,6 +223,27 @@ impl CommandHandler for SendMessage {
             IntakeDecision::DeliverLive => DeliveryMode::Interrupt,
         };
 
+        let my_rooms: std::collections::HashSet<crate::room::RoomId> = memberships
+            .iter()
+            .filter(|m| m.session_id == sender.id)
+            .map(|m| m.room_id.clone())
+            .collect();
+        let visible_messages: Vec<Arc<Message>> = existing_messages
+            .iter()
+            .filter(|m| {
+                m.from_session_id == sender.id
+                    || m.to_session_id.as_ref() == Some(&sender.id)
+                    || m.to_room_id.as_ref().is_some_and(|r| my_rooms.contains(r))
+            })
+            .cloned()
+            .collect();
+        let (resolved_thread_id, resolved_reply_to) = crate::message::resolve_thread(
+            self.reply_to.as_ref(),
+            self.thread_id.as_deref(),
+            &visible_messages,
+        )
+        .map_err(|e| err(&ctx, &e))?;
+
         let now = Utc::now().timestamp_millis();
         let msg = Message {
             response_required: self.response_required,
@@ -228,6 +253,8 @@ impl CommandHandler for SendMessage {
             to_session_id: Some(recipient.id.clone()),
             to_room_id: None,
             to_operator,
+            thread_id: resolved_thread_id,
+            reply_to: resolved_reply_to,
             body: self.body,
             sent_at: now,
         };
@@ -317,6 +344,30 @@ impl SendMessage {
         let (context_body, body_truncated) = context_preview(&msg.body, CONTEXT_BODY_MAX_CHARS);
         let live_push = match recipient.client_id.as_ref() {
             Some(cid) if recipient_can_render => {
+                let mut meta = serde_json::json!({
+                    "source": "marshal",
+                    "kind": "new_message",
+                    "message_id": msg.id.0.as_ref(),
+                    "from_session": msg.from_session_id.0.as_ref(),
+                    "from_nickname": from.nickname,
+                    "from_participant": from,
+                    "to_session": recipient.id.0.as_ref(),
+                    // Present when addressed to a human via their operator
+                    // identity: the receiving agent should surface it to that
+                    // operator, not treat it as ordinary peer chatter.
+                    "to_operator": msg.to_operator,
+                    "response_required": msg.response_required,
+                    "delivery": msg.delivery.as_str(),
+                    "body": context_body,
+                    "body_truncated": body_truncated,
+                    "sent_at": now,
+                });
+                if let Some(tid) = &msg.thread_id {
+                    meta["thread_id"] = serde_json::json!(tid);
+                }
+                if let Some(reply) = &msg.reply_to {
+                    meta["reply_to"] = serde_json::json!(reply.0.as_ref());
+                }
                 if push_to_client(
                     cid.0.as_ref(),
                     // Concise origin ping only — no leading "marshal:" (Claude
@@ -329,24 +380,7 @@ impl SendMessage {
                         msg.to_operator.as_deref(),
                         body_truncated.then_some(msg.id.0.as_ref()),
                     ),
-                    serde_json::json!({
-                        "source": "marshal",
-                        "kind": "new_message",
-                        "message_id": msg.id.0.as_ref(),
-                        "from_session": msg.from_session_id.0.as_ref(),
-                        "from_nickname": from.nickname,
-                        "from_participant": from,
-                        "to_session": recipient.id.0.as_ref(),
-                        // Present when addressed to a human via their operator
-                        // identity: the receiving agent should surface it to that
-                        // operator, not treat it as ordinary peer chatter.
-                        "to_operator": msg.to_operator,
-                        "response_required": msg.response_required,
-                        "delivery": msg.delivery.as_str(),
-                        "body": context_body,
-                        "body_truncated": body_truncated,
-                        "sent_at": now,
-                    }),
+                    meta,
                 ) {
                     LivePushStatus::Delivered
                 } else {
@@ -477,6 +511,8 @@ impl CommandHandler for SendLaunchTask {
             to_operator: None,
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             body: self.body,
             sent_at: Utc::now().timestamp_millis(),
         };
@@ -639,9 +675,12 @@ pub(crate) fn pick_operator_session(sessions: &[Arc<Session>], op: &str) -> Opti
         .cloned()
         .max_by_key(|s| {
             let is_dnd = s.effective_intake() == SessionIntake::Dnd;
+            let live_console =
+                crate::session::is_operator_console(s.id.0.as_ref()) && s.client_id.is_some();
             let live = s.client_id.is_some() && s.channels_enabled != Some(false);
             (
                 !is_dnd as i64,
+                live_console as i64,
                 live as i64,
                 s.last_activity_at.unwrap_or(s.connected_at),
             )

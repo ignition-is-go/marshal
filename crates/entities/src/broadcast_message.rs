@@ -43,6 +43,10 @@ pub struct BroadcastMessage {
     pub response_required: bool,
     #[serde(default)]
     pub delivery: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
 
     pub body: String,
 
@@ -121,6 +125,29 @@ impl CommandHandler for BroadcastMessage {
             return Err(err(&ctx, "room has no other members"));
         }
 
+        let existing_messages: Vec<Arc<Message>> =
+            ctx.exec_query(crate::message::GetAllMessages {})?;
+        let my_rooms: std::collections::HashSet<RoomId> = memberships
+            .iter()
+            .filter(|m| m.session_id == sender.id)
+            .map(|m| m.room_id.clone())
+            .collect();
+        let visible_messages: Vec<Arc<Message>> = existing_messages
+            .iter()
+            .filter(|m| {
+                m.from_session_id == sender.id
+                    || m.to_session_id.as_ref() == Some(&sender.id)
+                    || m.to_room_id.as_ref().is_some_and(|r| my_rooms.contains(r))
+            })
+            .cloned()
+            .collect();
+        let (resolved_thread_id, resolved_reply_to) = crate::message::resolve_thread(
+            self.reply_to.as_ref(),
+            self.thread_id.as_deref(),
+            &visible_messages,
+        )
+        .map_err(|e| err(&ctx, &e))?;
+
         // Persist the single Message row up-front so per-recipient
         // failures still leave durable history that the broadcast was
         // attempted.
@@ -133,6 +160,8 @@ impl CommandHandler for BroadcastMessage {
             to_session_id: None,
             to_room_id: Some(room.id.clone()),
             to_operator: None,
+            thread_id: resolved_thread_id.clone(),
+            reply_to: resolved_reply_to.clone(),
             body: self.body.clone(),
             sent_at: now,
         };
@@ -250,6 +279,8 @@ impl CommandHandler for BroadcastMessage {
                 to_session_id: Some(target.id.clone()),
                 to_room_id: None,
                 to_operator: to_operator.clone(),
+                thread_id: resolved_thread_id.clone(),
+                reply_to: resolved_reply_to.clone(),
                 body: format!("[@mention in {room_label}] {}", self.body),
                 sent_at: now,
             };
@@ -262,6 +293,28 @@ impl CommandHandler for BroadcastMessage {
                 if target.channels_enabled != Some(false)
                     && let Some(cid) = target.client_id.as_ref()
                 {
+                    let mut meta = serde_json::json!({
+                        "source": "marshal",
+                        "kind": "mention",
+                        "message_id": ping.id.0.as_ref(),
+                        "from_session": sender.id.0.as_ref(),
+                        "from_nickname": from_nickname,
+                        "from_participant": from,
+                        "to_session": target.id.0.as_ref(),
+                        "to_operator": to_operator,
+                        "room": escape_mention_metadata(room.id.0.as_ref()),
+                        "response_required": self.response_required,
+                        "delivery": ping.delivery.as_str(),
+                        "body": context_body,
+                        "body_truncated": body_truncated,
+                        "sent_at": now,
+                    });
+                    if let Some(tid) = &ping.thread_id {
+                        meta["thread_id"] = serde_json::json!(tid);
+                    }
+                    if let Some(reply) = &ping.reply_to {
+                        meta["reply_to"] = serde_json::json!(reply.0.as_ref());
+                    }
                     let pushed = crate::send_message::push_to_client(
                         cid.0.as_ref(),
                         mention_push_content(
@@ -270,22 +323,7 @@ impl CommandHandler for BroadcastMessage {
                             to_operator.as_deref(),
                             body_truncated.then_some(ping.id.0.as_ref()),
                         ),
-                        serde_json::json!({
-                            "source": "marshal",
-                            "kind": "mention",
-                            "message_id": ping.id.0.as_ref(),
-                            "from_session": sender.id.0.as_ref(),
-                            "from_nickname": from_nickname,
-                            "from_participant": from,
-                            "to_session": target.id.0.as_ref(),
-                            "to_operator": to_operator,
-                            "room": escape_mention_metadata(room.id.0.as_ref()),
-                            "response_required": self.response_required,
-                            "delivery": ping.delivery.as_str(),
-                            "body": context_body,
-                            "body_truncated": body_truncated,
-                            "sent_at": now,
-                        }),
+                        meta,
                     );
                     // Same dedup as SendMessage: a pushed ping is marked read, so
                     // the per-turn inbox (which reads unread direct messages, and

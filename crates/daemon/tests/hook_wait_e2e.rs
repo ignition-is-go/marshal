@@ -57,6 +57,8 @@ fn sender() -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -79,6 +81,8 @@ fn send(ctx: &MykoServerContext, body: &str) {
     SendMessage {
         response_required: false,
         delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: body.into(),
         as_session: None,
@@ -371,6 +375,8 @@ fn wait_skips_queued_messages_and_inbox_only_sessions() {
     SendMessage {
         response_required: false,
         delivery: DeliveryMode::Queue,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "WAIT-QUEUED-MARKER".into(),
         as_session: None,
@@ -399,6 +405,8 @@ fn wait_skips_queued_messages_and_inbox_only_sessions() {
     SendMessage {
         response_required: false,
         delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("inbox-only-waiter")),
         body: "WAIT-INBOX-ONLY-MARKER".into(),
         as_session: None,

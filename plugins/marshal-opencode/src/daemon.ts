@@ -22,6 +22,7 @@ import type { MEvent } from "@myko/core";
 
 import {
   ackMessages,
+  addRoomMember,
   broadcastMessage,
   defaultIntake,
   getAllSessions,
@@ -31,10 +32,14 @@ import {
   NOTIFY_CHANNEL_COMMAND_ID,
   parseSessionIntake,
   readMessages,
+  removeRoomMember,
   sendMessage,
   setLastActivityAt,
+  setLeviTask,
   setSessionIntake,
   setSessionStatus,
+  setSessionUrl,
+  type AddRoomMemberResult,
   type BroadcastMessageResult,
   type DeliveryMode,
   type JoinRoomResult,
@@ -44,6 +49,7 @@ import {
   type MessageView,
   type NotifyChannelMeta,
   type ReadMessagesResult,
+  type RemoveRoomMemberResult,
   type SendMessageResult,
   type SessionIntake,
   type SessionItem,
@@ -233,6 +239,8 @@ export class MarshalDaemon {
       connectedAt: now,
       agentId: this.cfg.identity.agentId,
       intake: this.initialIntake,
+      sessionUrl: this.cfg.identity.sessionUrl,
+      leviTask: this.cfg.identity.leviTask,
       operator: this.cfg.identity.operator,
       host: this.cfg.identity.host,
       gitBranch: this.cfg.identity.gitBranch,
@@ -272,9 +280,11 @@ export class MarshalDaemon {
     body: string,
     responseRequired = false,
     delivery?: DeliveryMode,
+    threadId?: string,
+    replyTo?: string,
   ): Promise<SendMessageResult> {
     this.recordCommunication(asSession, to);
-    return this.send(sendMessage(asSession, to, body, responseRequired, delivery));
+    return this.send(sendMessage(asSession, to, body, responseRequired, delivery, threadId, replyTo));
   }
 
   recordCommunication(sessionId: string, peerSessionId: string | undefined): void {
@@ -290,8 +300,10 @@ export class MarshalDaemon {
     body: string,
     responseRequired = false,
     delivery?: DeliveryMode,
+    threadId?: string,
+    replyTo?: string,
   ): Promise<BroadcastMessageResult> {
-    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery));
+    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery, threadId, replyTo));
   }
 
   joinRoom(asSession: string, name: string, description?: string): Promise<JoinRoomResult> {
@@ -300,6 +312,26 @@ export class MarshalDaemon {
 
   leaveRoom(asSession: string, room: string): Promise<LeaveRoomResult> {
     return this.send(leaveRoom(asSession, room));
+  }
+
+  addRoomMember(asSession: string, room: string, sessionId: string): Promise<AddRoomMemberResult> {
+    return this.send(addRoomMember(asSession, room, sessionId));
+  }
+
+  removeRoomMember(asSession: string, room: string, sessionId: string): Promise<RemoveRoomMemberResult> {
+    return this.send(removeRoomMember(asSession, room, sessionId));
+  }
+
+  setSessionUrl(sessionId: string, sessionUrl: string | null): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) item.sessionUrl = sessionUrl ?? undefined;
+    return this.send(setSessionUrl(sessionId, sessionUrl));
+  }
+
+  setLeviTask(sessionId: string, leviTask: string | null): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) item.leviTask = leviTask ?? undefined;
+    return this.send(setLeviTask(sessionId, leviTask));
   }
 
   setStatus(sessionId: string, text: string): Promise<void> {
@@ -366,8 +398,9 @@ export class MarshalDaemon {
    *  and past DMs. This is what un-blinds broadcasts for opencode. */
   async readHistory(
     asSession: string,
-    opts: { room?: string; since?: number; limit?: number },
+    opts: { room?: string; since?: number; limit?: number; threadId?: string; thread_id?: string },
   ): Promise<MessageView[]> {
+    const threadId = opts.threadId ?? opts.thread_id;
     const result = await this.send(
       readMessages({
         asSession,
@@ -376,6 +409,7 @@ export class MarshalDaemon {
         inbox: opts.room ? false : true,
         sent: false,
         unread: false,
+        threadId,
         since: opts.since,
         limit: opts.limit ?? 50,
       }),

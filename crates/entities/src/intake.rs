@@ -322,6 +322,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         }
     }
 
@@ -361,6 +363,8 @@ mod tests {
             to_operator: None,
             response_required: false,
             delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             body: "hi".into(),
             sent_at: 1,
         })
