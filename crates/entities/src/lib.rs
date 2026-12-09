@@ -18,6 +18,7 @@
 
 mod ack_messages;
 mod broadcast_message;
+mod intake;
 mod managed_presence;
 mod message;
 mod message_read;
@@ -36,6 +37,7 @@ mod wake_watcher;
 
 pub use ack_messages::*;
 pub use broadcast_message::*;
+pub use intake::*;
 pub use managed_presence::*;
 pub use message::*;
 pub use message_read::*;
@@ -85,6 +87,8 @@ myko::register_typegen_type!(
     AutoSource,
     LivePushStatus,
     WakeStatus,
+    SessionIntake,
+    DeliveryMode,
     ManagedThreadRegistration,
     ManagedPresenceSnapshot,
 );

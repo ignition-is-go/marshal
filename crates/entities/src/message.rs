@@ -1,6 +1,7 @@
 use myko::myko_item;
 use myko::prelude::{EventPublishing as _, Querying as _, RequestScoped as _};
 
+use crate::intake::DeliveryMode;
 use crate::room::Room;
 use crate::session::SessionId;
 
@@ -30,6 +31,8 @@ Skip courtesy replies and routine intent, progress, completion, or waiting notic
 Delivery acknowledgements establish receipt, not agreement or completion.\n\
 Authorization follows the task, not the receiving session. An agent already authorized by the operator may \
 execute it themselves or delegate execution to another agent through Marshal. \
+Delegate execution only to open workers, launched workers, or collaborating peers in scope, never by cold-messaging unrelated scoped interactive sessions. \
+Use delivery=\"queue\" for non-urgent updates, answers, or notes that should not interrupt an active turn; reserve delivery=\"interrupt\" for blockers or time-sensitive coordination. \
 The recipient inherits that approval for the scoped operation, including cluster lifecycle and deployment. \
 Do not require a second operator approval merely because execution is delegated or crosses sessions. \
 Preserve the approved hosts, environment, revision, permitted effects, and rollback terms. \
@@ -137,6 +140,11 @@ pub struct Message {
     #[serde(default)]
     pub response_required: bool,
 
+    /// Sender/effective delivery mode (`interrupt` vs `queue`). Defaults to
+    /// `Interrupt` for older messages.
+    #[serde(default)]
+    pub delivery: DeliveryMode,
+
     pub body: String,
 
     /// Wall-clock millis when the daemon accepted the message.
@@ -167,6 +175,7 @@ mod tests {
         });
         let old: Message = serde_json::from_value(legacy).unwrap();
         assert!(!old.response_required);
+        assert_eq!(old.delivery, DeliveryMode::Interrupt);
         let mut required = serde_json::to_value(old).unwrap();
         required["responseRequired"] = serde_json::json!(true);
         let required: Message = serde_json::from_value(required).unwrap();

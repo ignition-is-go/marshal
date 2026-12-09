@@ -118,7 +118,7 @@ impl Cell {
     }
 
     /// Register a hook-owned sender (no connection) to send from.
-    fn add_sender(&self) {
+    fn add_sender(&self, cwd: &str) {
         self.context()
             .emit_set(&Session {
                 id: SessionId(Arc::from(SENDER)),
@@ -126,12 +126,13 @@ impl Cell {
                 client_id: None,
                 agent_id: None,
                 pid: 0,
-                cwd: "/".into(),
+                cwd: cwd.into(),
                 git_branch: None,
                 current_task: None,
                 session_name: None,
                 activity: None,
                 kind: None,
+                intake: None,
                 connected_at: 1,
                 last_activity_at: Some(1),
                 last_tool: None,
@@ -182,6 +183,7 @@ impl Cell {
         }
         let result = BroadcastMessage {
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
             to_room_id: RoomId(Arc::from(ROOM_ID)),
             body: format!("@{} have a look", marshal_entities::nickname(to)),
             as_session: Some(SessionId(Arc::from(SENDER))),
@@ -198,6 +200,7 @@ impl Cell {
     fn send(&self, to: &str, body: &str) -> MessageId {
         let result = SendMessage {
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
             to_session_id: SessionId(Arc::from(to)),
             body: body.into(),
             as_session: Some(SessionId(Arc::from(SENDER))),
@@ -329,10 +332,10 @@ fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
 #[test]
 fn a_push_the_shim_wrote_to_claude_is_acked() {
     let cell = Cell::spawn();
-    cell.add_sender();
     let me = "push-ack-written";
     let mut shim = ClaudeShim::spawn(&cell, me);
     let session = shim.wait_registered(&cell, me);
+    cell.add_sender(&session.cwd);
     assert_eq!(session.acks_pushes, Some(true));
 
     let message_id = cell.send(me, "hello from the test");
@@ -358,10 +361,10 @@ fn a_push_the_shim_wrote_to_claude_is_acked() {
 #[test]
 fn a_push_the_shim_could_not_write_stays_unread() {
     let cell = Cell::spawn();
-    cell.add_sender();
     let me = "push-ack-unwritten";
     let mut shim = ClaudeShim::spawn(&cell, me);
-    shim.wait_registered(&cell, me);
+    let session = shim.wait_registered(&cell, me);
+    cell.add_sender(&session.cwd);
     // Claude stopped reading: every write to it now fails.
     drop(shim.wrapper.stdout.take());
     let stderr = lines_of(shim.wrapper.stderr.take().expect("shim stderr"));
@@ -384,10 +387,10 @@ fn a_push_the_shim_could_not_write_stays_unread() {
 #[test]
 fn a_mention_the_shim_wrote_to_claude_is_acked() {
     let cell = Cell::spawn();
-    cell.add_sender();
     let me = "push-ack-mention";
     let mut shim = ClaudeShim::spawn(&cell, me);
-    shim.wait_registered(&cell, me);
+    let session = shim.wait_registered(&cell, me);
+    cell.add_sender(&session.cwd);
 
     cell.mention(me);
 

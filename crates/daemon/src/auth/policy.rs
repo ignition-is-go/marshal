@@ -70,6 +70,7 @@ mod tests {
             "JoinRoom",
             "LeaveRoom",
             "SetSessionLastActivityAt",
+            "SetSessionIntake",
         ] {
             assert!(
                 MarshalPolicy
@@ -127,6 +128,10 @@ mod tests {
             ("SendMessage", json!({"asSession":"console-user:tab"})),
             ("DeleteSession", json!({"id":"console-user:tab"})),
             ("SetSessionLastActivityAt", json!({"id":"console-user:tab"})),
+            (
+                "SetSessionIntake",
+                json!({"id":"console-user:tab","intake":"open"}),
+            ),
         ] {
             assert!(
                 MarshalPolicy

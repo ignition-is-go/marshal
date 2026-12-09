@@ -109,6 +109,7 @@ fn session_set_event(id: &str) -> MEvent {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: chrono::Utc::now().timestamp_millis(),
         last_activity_at: None,
         last_tool: None,

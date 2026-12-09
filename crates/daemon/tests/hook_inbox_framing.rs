@@ -35,6 +35,7 @@ fn sender() -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -62,6 +63,7 @@ fn send(ctx: &MykoServerContext, body: &str) {
     );
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_session_id: SessionId(Arc::from("recipient")),
         body: body.into(),
         as_session: None,

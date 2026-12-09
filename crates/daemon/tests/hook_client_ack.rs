@@ -42,6 +42,7 @@ fn sender() -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -72,6 +73,7 @@ fn cmd_ctx(ctx: &MykoServerContext) -> CommandContext {
 fn send(ctx: &MykoServerContext, body: &str) {
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_session_id: SessionId(Arc::from("recipient")),
         body: body.into(),
         as_session: None,
@@ -231,6 +233,7 @@ fn store_message(ctx: &MykoServerContext, id: &str, body: &str, sent_at: i64) {
         to_room_id: None,
         to_operator: None,
         response_required: true,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         body: body.into(),
         sent_at,
     };

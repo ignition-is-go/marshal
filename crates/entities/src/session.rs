@@ -8,6 +8,8 @@ use myko::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::intake::{SessionIntake, default_intake_for};
+
 /// Per-session host environment summary the shim auto-populates at startup
 /// so the roster can show "which machine is this session on" without
 /// every consumer running its own probe. Optional — some shims (older
@@ -67,6 +69,7 @@ mod tests {
             session_name: None,
             activity: None,
             kind: None,
+            intake: None,
             connected_at: 1_700_000_000_000_i64,
             last_activity_at: Some(1_700_000_005_000_i64),
             last_tool: Some("send_message".into()),
@@ -101,6 +104,7 @@ mod tests {
             session_name: Some("auth refactor".into()),
             activity: Some("busy".into()),
             kind: Some("interactive".into()),
+            intake: Some(SessionIntake::InboxOnly),
             connected_at: 1_700_000_000_000_i64,
             last_activity_at: None,
             last_tool: None,
@@ -125,12 +129,14 @@ mod tests {
         assert_eq!(json["sessionName"], "auth refactor");
         assert_eq!(json["activity"], "busy");
         assert_eq!(json["kind"], "interactive");
+        assert_eq!(json["intake"], "inbox_only");
         let back: Session = serde_json::from_value(json).unwrap();
         assert_eq!(back.operator.as_deref(), Some("trevor"));
         assert_eq!(back.host.as_ref().map(|h| h.name.as_str()), Some("laptop"));
         assert_eq!(back.session_name.as_deref(), Some("auth refactor"));
         assert_eq!(back.activity.as_deref(), Some("busy"));
         assert_eq!(back.kind.as_deref(), Some("interactive"));
+        assert_eq!(back.intake, Some(SessionIntake::InboxOnly));
     }
 }
 
@@ -204,6 +210,12 @@ pub struct Session {
     /// `None` when unknown (no manifest).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+
+    /// Server-enforced intake policy controlling which peers may send direct
+    /// messages or `@mentions` to this session and whether they may live-push.
+    /// `None` falls back to `default_intake_for(kind, agent_id)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<SessionIntake>,
 
     /// Wall-clock millis since unix epoch when the session connected.
     pub connected_at: i64,
@@ -279,6 +291,13 @@ pub struct Session {
     /// for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acks_pushes: Option<bool>,
+}
+
+impl Session {
+    pub fn effective_intake(&self) -> SessionIntake {
+        self.intake
+            .unwrap_or_else(|| default_intake_for(self.kind.as_deref(), self.agent_id.as_deref()))
+    }
 }
 
 /// Resolve the session a write command is acting *as*.
@@ -398,6 +417,7 @@ pub fn new_hook_session(id: SessionId, cwd: String, connected_at: i64) -> Sessio
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         last_activity_at: None,
         last_tool: None,
         last_tool_at: None,
@@ -427,6 +447,9 @@ pub fn update_registered_session(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .or_else(|| prior.and_then(|s| s.agent_id.clone()));
+    if session.intake.is_none() {
+        session.intake = prior.and_then(|s| s.intake);
+    }
     ctx.emit_set(&session)
 }
 
@@ -616,6 +639,12 @@ session_field_command!(
     Option<i64>,
     std::convert::identity
 );
+session_field_command!(
+    SetSessionIntake,
+    intake,
+    Option<SessionIntake>,
+    std::convert::identity
+);
 
 macro_rules! public_session_commands {
     ($($command:ty),* $(,)?) => { $(
@@ -634,6 +663,7 @@ public_session_commands!(
     SetSessionLastActivityAt,
     SetSessionLastTool,
     SetSessionLastToolAt,
+    SetSessionIntake,
     DeleteSession
 );
 

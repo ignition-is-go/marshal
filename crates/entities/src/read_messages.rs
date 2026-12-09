@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     GetSessionNicknamesByIds, MessageParticipant, SessionNickname, SessionNicknameId,
+    intake::DeliveryMode,
     message::{GetAllMessages, Message, MessageId},
     message_read::{GetAllMessageReads, MessageRead},
     room::{GetAllRooms, Room, RoomId, RoomLookupError, resolve_room},
@@ -105,6 +106,8 @@ pub struct MessageView {
     pub to_operator: Option<String>,
     #[serde(default)]
     pub response_required: bool,
+    #[serde(default)]
+    pub delivery: DeliveryMode,
 
     pub body: String,
     pub sent_at: i64,
@@ -254,6 +257,7 @@ impl CommandHandler for ReadMessages {
                 to_room_id: m.to_room_id.clone(),
                 to_operator: m.to_operator.clone(),
                 response_required: m.response_required,
+                delivery: m.delivery,
                 body: m.body.clone(),
                 sent_at: m.sent_at,
                 read_by_me: my_reads.contains(&m.id),

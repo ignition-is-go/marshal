@@ -3711,6 +3711,7 @@ mod tests {
             session_name: None,
             activity: None,
             kind: None,
+            intake: None,
             connected_at: 1,
             last_activity_at: None,
             last_tool: None,
@@ -3730,6 +3731,7 @@ mod tests {
     fn message(id: &str, recipient: Option<&str>) -> Arc<Message> {
         Arc::new(Message {
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
             id: MessageId(Arc::from(id)),
             from_session_id: SessionId(Arc::from("sender")),
             to_session_id: recipient.map(|id| SessionId(Arc::from(id))),

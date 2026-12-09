@@ -82,6 +82,7 @@ mod tests {
             session_name: None,
             activity: None,
             kind: None,
+            intake: None,
             connected_at: 0,
             last_activity_at: None,
             last_tool: None,

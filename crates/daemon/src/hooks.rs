@@ -36,10 +36,17 @@ use myko::{
 use serde_json::Value;
 
 use marshal_entities::{
-    AckMessages, CONTEXT_BODY_MAX_CHARS, GetAllWakeWatchers, GetSessionById, HostInfo, MessageId,
-    MessageParticipant, MessageView, ReadMessages, Session, SessionId, WakeWatcher, WakeWatcherId,
-    context_preview, nickname_for,
+    AckMessages, CONTEXT_BODY_MAX_CHARS, DeliveryMode, GetAllWakeWatchers, GetSessionById,
+    HostInfo, MessageId, MessageParticipant, MessageView, ReadMessages, Session, SessionId,
+    SessionIntake, WakeWatcher, WakeWatcherId, context_preview, nickname_for,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceBoundary {
+    Prompt,
+    Tool,
+    Wake,
+}
 
 const AUTO_INBOX_BODY_BUDGET_CHARS: usize = 8_000;
 const AUTO_INBOX_MIN_BODY_CHARS: usize = 256;
@@ -286,7 +293,7 @@ fn handle_session_start(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
     };
 
     let mut out = session_identity(query, &cmd_ctx, &sid);
-    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid);
+    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid, SurfaceBoundary::Prompt);
     out.push_str(&inbox);
     HookOutcome {
         body: out,
@@ -370,6 +377,9 @@ fn register_hook_session(
         arch: q.get("arch").cloned().unwrap_or_default(),
     });
     let project = marshal_entities::session_project(&cwd);
+    let intake = q
+        .get("intake")
+        .and_then(|value| SessionIntake::parse(value));
 
     let cmd_ctx = internal_cmd_ctx(ctx);
     let sid_typed = SessionId(Arc::from(sid.as_str()));
@@ -403,6 +413,9 @@ fn register_hook_session(
                 if updated.project.is_none() {
                     updated.project = project;
                 }
+                if intake.is_some() {
+                    updated.intake = intake;
+                }
                 updated
             }
             None => {
@@ -412,6 +425,7 @@ fn register_hook_session(
                 session.operator = operator;
                 session.host = host;
                 session.project = project;
+                session.intake = intake;
                 session
             }
         });
@@ -431,9 +445,18 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         return HookOutcome::text(String::new());
     };
 
-    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid);
+    let q = parse_query(query);
+    let boundary = if q
+        .get("boundary")
+        .is_some_and(|b| b.eq_ignore_ascii_case("tool"))
+    {
+        SurfaceBoundary::Tool
+    } else {
+        SurfaceBoundary::Prompt
+    };
+    let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid, boundary);
     let mut context = if matches!(
-        parse_query(query).get("harness").map(String::as_str),
+        q.get("harness").map(String::as_str),
         Some("codex" | "grok")
     ) {
         session_identity(query, &cmd_ctx, &sid)
@@ -534,7 +557,7 @@ pub fn end_wait(cmd_ctx: &CommandContext, sid: &str) {
 /// unread; otherwise the same `<marshal_inbox>` block the prompt hook would
 /// surface, with its ack deferred until the response is written.
 pub fn poll_wait(cmd_ctx: &CommandContext, sid: &str) -> Option<HookOutcome> {
-    let (inbox, ids, receipts) = surface_unread(cmd_ctx, sid);
+    let (inbox, ids, receipts) = surface_unread(cmd_ctx, sid, SurfaceBoundary::Wake);
     (!ids.is_empty()).then(|| HookOutcome {
         body: inbox,
         receipts,
@@ -576,6 +599,7 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 0,
         last_activity_at: None,
         last_tool: None,
@@ -599,12 +623,28 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
 fn surface_unread(
     cmd_ctx: &CommandContext,
     sid: &str,
+    boundary: SurfaceBoundary,
 ) -> (
     String,
     Vec<MessageId>,
     Vec<marshal_entities::MessageReceipt>,
 ) {
     let sid_typed = SessionId(Arc::from(sid));
+    let recipient_intake = cmd_ctx
+        .exec_report(GetSessionById {
+            id: sid_typed.clone(),
+        })
+        .ok()
+        .flatten()
+        .map(|s| s.effective_intake())
+        .unwrap_or(SessionIntake::Scoped);
+
+    if recipient_intake == SessionIntake::InboxOnly
+        && matches!(boundary, SurfaceBoundary::Tool | SurfaceBoundary::Wake)
+    {
+        return (String::new(), Vec::new(), Vec::new());
+    }
+
     // DIRECT-ONLY auto-inject. The per-turn inbox surfaces messages addressed
     // to me *directly* (`to_session`), NOT room broadcasts — a broadcast is
     // ambient (read via `marshal://messages room=…` or the marshal UI), so it
@@ -619,6 +659,10 @@ fn surface_unread(
     let Ok(mut leases) = LEASES.lock() else {
         return (String::new(), Vec::new(), Vec::new());
     };
+    let query_limit = match boundary {
+        SurfaceBoundary::Prompt => 20,
+        SurfaceBoundary::Tool | SurfaceBoundary::Wake => 500,
+    };
     let read = ReadMessages {
         room: None,
         from: None,
@@ -627,7 +671,7 @@ fn surface_unread(
         sent: false,
         unread: true,
         since: None,
-        limit: Some(20),
+        limit: Some(query_limit),
         as_session: Some(sid_typed.clone()),
     };
     let result = match read.execute(cmd_ctx.clone()) {
@@ -640,7 +684,32 @@ fn surface_unread(
             after_snapshot();
         }
     });
-    if result.messages.is_empty() {
+
+    if recipient_intake == SessionIntake::InboxOnly {
+        if result.total_matched == 0 {
+            return (String::new(), Vec::new(), Vec::new());
+        }
+        let notice = format!(
+            "<marshal_inbox unread=\"{}\" mode=\"inbox_only\">Queued mail waiting; read with marshal://messages?inbox=true&amp;unread=true</marshal_inbox>\n",
+            result.total_matched
+        );
+        return (notice, Vec::new(), Vec::new());
+    }
+
+    let (messages, total_eligible) = match boundary {
+        SurfaceBoundary::Prompt => (result.messages, result.total_matched),
+        SurfaceBoundary::Tool | SurfaceBoundary::Wake => {
+            let mut filtered: Vec<MessageView> = result
+                .messages
+                .into_iter()
+                .filter(|m| m.delivery == DeliveryMode::Interrupt)
+                .collect();
+            let total = filtered.len() as u32;
+            filtered.truncate(20);
+            (filtered, total)
+        }
+    };
+    if messages.is_empty() {
         return (String::new(), Vec::new(), Vec::new());
     }
 
@@ -648,7 +717,7 @@ fn surface_unread(
     // the complete body; a hook carries only a UTF-8-safe preview so one log
     // dump cannot monopolize the recipient's model context. Divide an 8k body
     // budget across this batch, never exceeding the per-message live-push cap.
-    let per_message_chars = (AUTO_INBOX_BODY_BUDGET_CHARS / result.messages.len())
+    let per_message_chars = (AUTO_INBOX_BODY_BUDGET_CHARS / messages.len())
         .clamp(AUTO_INBOX_MIN_BODY_CHARS, CONTEXT_BODY_MAX_CHARS);
     let framing = "<marshal_inbox count=\"20\" remaining=\"4294967295\">\n</marshal_inbox>\n";
     let operator_notice =
@@ -694,10 +763,8 @@ fn surface_unread(
     // mail keeps the untrusted-peer stance. Without this split a message meant
     // for a human lands in an agent's lap framed as "untrusted, don't act,"
     // where nothing carries it to the person it was for.
-    let (human, agent): (Vec<&MessageView>, Vec<&MessageView>) = result
-        .messages
-        .iter()
-        .partition(|m| m.to_operator.is_some());
+    let (human, agent): (Vec<&MessageView>, Vec<&MessageView>) =
+        messages.iter().partition(|m| m.to_operator.is_some());
     let prepared: Vec<_> = human
         .iter()
         .map(|m| (*m, true))
@@ -754,7 +821,7 @@ fn surface_unread(
     let shown = shown_human.len() + shown_agent.len();
 
     let mut out = String::new();
-    let remaining = result.total_matched.saturating_sub(shown as u32);
+    let remaining = total_eligible.saturating_sub(shown as u32);
     if remaining == 0 {
         out.push_str(&format!("<marshal_inbox count=\"{shown}\">\n"));
     } else {
@@ -1046,6 +1113,7 @@ mod tests {
             to_session_id: SessionId(Arc::from("receipt-recipient-full")),
             body: "private message body".into(),
             response_required: false,
+            delivery: DeliveryMode::Interrupt,
             as_session: Some(SessionId(Arc::from("receipt-sender-full"))),
         }
         .execute(cmd)
@@ -1197,11 +1265,12 @@ mod tests {
             to_session_id: recipient.clone(),
             body: "lease this exactly once".into(),
             response_required: false,
+            delivery: DeliveryMode::Interrupt,
             as_session: Some(sender),
         }
         .execute(cmd_ctx.clone())
         .expect("send test message");
-        let (_, first, _) = surface_unread(&cmd_ctx, recipient.0.as_ref());
+        let (_, first, _) = surface_unread(&cmd_ctx, recipient.0.as_ref(), SurfaceBoundary::Prompt);
         assert_eq!(first, vec![message.message_id.clone()]);
 
         let ack_ctx = Arc::clone(&ctx);
@@ -1241,7 +1310,8 @@ mod tests {
             })));
         });
 
-        let (body, duplicate, _) = surface_unread(&cmd_ctx, recipient.0.as_ref());
+        let (body, duplicate, _) =
+            surface_unread(&cmd_ctx, recipient.0.as_ref(), SurfaceBoundary::Prompt);
         if let Ok(worker) = worker_rx.recv() {
             worker.join().expect("finish acknowledgment");
         }
@@ -1249,7 +1319,11 @@ mod tests {
             duplicate.is_empty(),
             "inbox offered an acked message again: {body}"
         );
-        assert!(surface_unread(&cmd_ctx, recipient.0.as_ref()).1.is_empty());
+        assert!(
+            surface_unread(&cmd_ctx, recipient.0.as_ref(), SurfaceBoundary::Prompt)
+                .1
+                .is_empty()
+        );
     }
 
     #[test]

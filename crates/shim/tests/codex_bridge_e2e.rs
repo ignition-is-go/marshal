@@ -669,6 +669,7 @@ fn hook_session(id: &str, cwd: &str) -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 1,
         last_activity_at: Some(1),
         last_tool: None,
@@ -703,6 +704,7 @@ fn emit_message(ctx: &Arc<MykoServerContext>, id: &str, recipient: &str) {
     internal_context(ctx)
         .emit_set(&Message {
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
             id: MessageId(Arc::from(id)),
             from_session_id: SessionId(Arc::from("wake-canary-sender")),
             to_session_id: Some(SessionId(Arc::from(recipient))),

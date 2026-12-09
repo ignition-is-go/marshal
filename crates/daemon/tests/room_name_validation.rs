@@ -54,6 +54,7 @@ fn session(id: &str, client_id: &str) -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -564,6 +565,7 @@ fn auto_rooms_are_addressable_by_their_display_name() {
     let result = BroadcastMessage {
         to_room_id: RoomId(Arc::from("project:acmeapp")),
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         body: "hello room".into(),
         as_session: Some(SessionId(Arc::from("alice"))),
     }
@@ -610,6 +612,7 @@ fn room_commands_reject_ambiguous_room_labels() {
         BroadcastMessage {
             to_room_id: room,
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
             body: "hello room".into(),
             as_session: Some(SessionId(Arc::from("caller"))),
         }

@@ -512,6 +512,7 @@ async fn send_message(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
         .unwrap_or_else(|| SessionId(std::sync::Arc::from(to.as_str())));
     let cmd = SendMessage {
         response_required: response_required(args)?,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_session_id,
         body,
         as_session: caller(host, args)?,
@@ -558,6 +559,7 @@ async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolErr
     let body = arg_str(args, "body", "broadcast: missing `body`")?;
     let cmd = BroadcastMessage {
         response_required: response_required(args)?,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::<str>::from(to_room.as_str())),
         body,
         as_session: caller(host, args)?,
@@ -1121,6 +1123,7 @@ mod tests {
             session_name: None,
             activity: None,
             kind: None,
+            intake: None,
             connected_at: 0,
             last_activity_at: None,
             last_tool: None,

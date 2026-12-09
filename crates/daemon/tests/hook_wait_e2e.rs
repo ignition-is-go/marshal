@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use marshal_entities::{GetAllWakeWatchers, SendMessage, Session, SessionId, WakeWatcher};
+use marshal_entities::{
+    DeliveryMode, GetAllWakeWatchers, SendMessage, Session, SessionId, WakeWatcher,
+};
 use myko::{
     command::{CommandContext, CommandHandler},
     entities::client::ClientId,
@@ -45,6 +47,7 @@ fn sender() -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -75,6 +78,7 @@ fn cmd_ctx(ctx: &MykoServerContext) -> CommandContext {
 fn send(ctx: &MykoServerContext, body: &str) {
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_session_id: SessionId(Arc::from("recipient")),
         body: body.into(),
         as_session: None,
@@ -358,4 +362,58 @@ fn a_wait_that_registers_a_session_does_not_mark_it_active() {
         .find(|s| s.id.0.as_ref() == "newcomer")
         .expect("a wait still registers a missing session");
     assert_eq!(row.last_activity_at, None);
+}
+
+#[test]
+fn wait_skips_queued_messages_and_inbox_only_sessions() {
+    let (ctx, addr) = start();
+
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Queue,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "WAIT-QUEUED-MARKER".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx))
+    .expect("send queued message");
+
+    let wait_body = http_post(addr, "/hook/wait?harness=claude&timeout=1", RECIPIENT);
+    assert_eq!(
+        wait_body, "",
+        "queued mail must not wake /hook/wait; got: {wait_body:?}"
+    );
+
+    let prompt_body = http_post(addr, "/hook/prompt-submit", RECIPIENT);
+    assert!(
+        prompt_body.contains("WAIT-QUEUED-MARKER"),
+        "queued mail must remain unread for prompt-submit; got: {prompt_body:?}"
+    );
+
+    let inbox_only = r#"{"session_id":"inbox-only-waiter","cwd":"/work/repo"}"#;
+    http_post(
+        addr,
+        "/hook/session-register?harness=claude&intake=inbox_only",
+        inbox_only,
+    );
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_session_id: SessionId(Arc::from("inbox-only-waiter")),
+        body: "WAIT-INBOX-ONLY-MARKER".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx))
+    .expect("send to inbox_only");
+
+    let wait_inbox_only = http_post(addr, "/hook/wait?harness=claude&timeout=1", inbox_only);
+    assert_eq!(
+        wait_inbox_only, "",
+        "inbox_only session must never wake on /hook/wait; got: {wait_inbox_only:?}"
+    );
+    let notice = http_post(addr, "/hook/prompt-submit", inbox_only);
+    assert!(
+        notice.contains("unread=\"1\" mode=\"inbox_only\""),
+        "inbox_only mail must remain unread for prompt notice; got: {notice:?}"
+    );
 }

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use hyphae::{Gettable, Materialize};
 use marshal_entities::{
-    AutoSource, BroadcastMessage, Message, Room, RoomId, RoomKind, RoomMember, RoomMemberId,
-    Session, SessionId,
+    AutoSource, BroadcastMessage, DeliveryMode, Message, Room, RoomId, RoomKind, RoomMember,
+    RoomMemberId, Session, SessionId, SessionIntake,
 };
 use myko::{
     command::{CommandContext, CommandHandler},
@@ -56,6 +56,7 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -144,6 +145,7 @@ fn plain_broadcast_persists_one_ambient_room_message() {
 
     let res = BroadcastMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::from("everyone")),
         body: "deploy starting".into(),
         as_session: None,
@@ -174,6 +176,7 @@ fn mention_delivers_a_direct_ping_to_the_named_member() {
     let alice_nick = marshal_entities::nickname("alice");
     let res = BroadcastMessage {
         response_required: true,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("heads up @{alice_nick}, redeploying"),
         as_session: None,
@@ -211,6 +214,7 @@ fn mention_reaches_a_peer_who_is_not_a_room_member() {
     let out_nick = marshal_entities::nickname("outsider");
     let res = BroadcastMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("@{out_nick} can you take a look"),
         as_session: None,
@@ -241,6 +245,7 @@ fn operator_mention_routes_to_the_humans_agent() {
 
     let res = BroadcastMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::from("everyone")),
         body: "@max@lucid.rocks need a call on the redeploy".into(),
         as_session: None,
@@ -263,6 +268,7 @@ fn self_mention_is_ignored() {
     let sender_nick = marshal_entities::nickname("sender");
     let res = BroadcastMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("note to self @{sender_nick}"),
         as_session: None,
@@ -272,4 +278,91 @@ fn self_mention_is_ignored() {
 
     assert!(res.mentioned.is_empty(), "the sender never pings itself");
     assert_eq!(messages(&ctx).len(), 1, "only the ambient room message");
+}
+
+#[test]
+fn mention_of_unrelated_scoped_peer_records_failure_without_aborting_broadcast() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/alpha".into();
+    let mut unrelated = session("unrelated", Some("c-unrelated"));
+    unrelated.cwd = "/work/beta".into();
+    let mut open_worker = session("worker", Some("c-worker"));
+    open_worker.cwd = "/work/gamma".into();
+    open_worker.kind = Some("worker".into());
+    set_session(&ctx, &sender);
+    set_session(&ctx, &unrelated);
+    set_session(&ctx, &open_worker);
+    set_room(&ctx, "everyone");
+    set_member(&ctx, "everyone", "sender");
+    set_member(&ctx, "everyone", "unrelated");
+    set_member(&ctx, "everyone", "worker");
+
+    let unrelated_nick = marshal_entities::nickname("unrelated");
+    let worker_nick = marshal_entities::nickname("worker");
+    let res = BroadcastMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_room_id: RoomId(Arc::from("everyone")),
+        body: format!("ping @{unrelated_nick} and @{worker_nick}"),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("broadcast succeeds even when one mention is rejected");
+
+    assert_eq!(res.mentioned, vec![SessionId(Arc::from("worker"))]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].session_id, SessionId(Arc::from("unrelated")));
+    assert!(res.failed[0].reason.contains("scoped"), "{:?}", res.failed);
+
+    let msgs = messages(&ctx);
+    assert_eq!(
+        msgs.len(),
+        2,
+        "ambient room message + open worker ping only"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| m.to_session_id != Some(SessionId(Arc::from("unrelated")))),
+        "rejected mention must not persist a ping"
+    );
+}
+
+#[test]
+fn mention_respects_queue_delivery_and_inbox_only_downgrade() {
+    let ctx = setup();
+    set_session(&ctx, &session("sender", Some("c-sender")));
+    let mut inbox_peer = session("inbox-peer", Some("c-inbox"));
+    inbox_peer.intake = Some(SessionIntake::InboxOnly);
+    let mut dnd_peer = session("dnd-peer", Some("c-dnd"));
+    dnd_peer.intake = Some(SessionIntake::Dnd);
+    set_session(&ctx, &inbox_peer);
+    set_session(&ctx, &dnd_peer);
+    set_room(&ctx, "everyone");
+    set_member(&ctx, "everyone", "sender");
+    set_member(&ctx, "everyone", "inbox-peer");
+    set_member(&ctx, "everyone", "dnd-peer");
+
+    let inbox_nick = marshal_entities::nickname("inbox-peer");
+    let dnd_nick = marshal_entities::nickname("dnd-peer");
+    let res = BroadcastMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_room_id: RoomId(Arc::from("everyone")),
+        body: format!("fyi @{inbox_nick} @{dnd_nick}"),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("broadcast succeeds");
+
+    assert_eq!(res.mentioned, vec![SessionId(Arc::from("inbox-peer"))]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].session_id, SessionId(Arc::from("dnd-peer")));
+    assert!(res.failed[0].reason.contains("dnd"), "{:?}", res.failed);
+
+    let ping = messages(&ctx)
+        .into_iter()
+        .find(|m| m.to_session_id == Some(SessionId(Arc::from("inbox-peer"))))
+        .expect("inbox-only mention persists as queued ping");
+    assert_eq!(ping.delivery, DeliveryMode::Queue);
 }
