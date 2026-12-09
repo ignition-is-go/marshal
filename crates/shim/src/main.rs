@@ -1,13 +1,13 @@
-//! marshal-shim — stdio MCP server backed by a MykoClient.
-//!
-//! On startup the shim:
-//! 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
-//!    ws://localhost:6155),
-//! 2. SETs a `Session` entity describing this Claude session,
-//! 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
-//!    (currently: peer messages via `MessageNotifySaga`) are forwarded as
-//!    `notifications/claude/channel` MCP events,
-//! 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
+// marshal-shim — stdio MCP server backed by a MykoClient.
+//
+// On startup the shim:
+// 1. connects MykoClient to MARSHAL_DAEMON_ADDRESS (default
+//    ws://localhost:6155),
+// 2. SETs a `Session` entity describing this Claude session,
+// 3. registers `on_command::<NotifyChannel>` so daemon-pushed notifications
+//    (currently: peer messages via `MessageNotifySaga`) are forwarded as
+//    `notifications/claude/channel` MCP events,
+// 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
 mod channels;
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!("marshal-shim {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("--check") if argv.next().is_none() => {
@@ -196,17 +196,18 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?
-        .block_on(serve())
+        .block_on(serve_session_mcp())
 }
 
 /// The `--help` text: the subcommands dispatched in `main`, and how the
 /// default MCP-server mode finds the daemon.
 fn usage() -> String {
     format!(
-        "marshal-shim {version}
-Connects an agent session to the Marshal daemon.
+        "{binary} {version}
+Host-side integration for agent sessions. Connects the local harness to
+the shared Marshal server.
 
-Usage: marshal-shim [COMMAND]
+Usage: {binary} [COMMAND]
 
 With no command, serves MCP on stdio for the agent session that started it.
 
@@ -218,7 +219,7 @@ Commands:
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
   codex-setup   Wire Marshal into a Codex install (codex-setup --help for options)
-  codex-run     Start Codex with Marshal live delivery
+  codex-run     Start local Codex with Marshal live delivery
   codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
   codex-presence-observer  Observe one existing Linux runtime without waking it
 
@@ -227,15 +228,16 @@ Options:
   -h, --help     Print this help and exit
   -V, --version  Print the version and exit
 
-Daemon address, first match wins: the marshal/{ADDRESS_FILE} file in the
+Marshal server address, first match wins: the marshal/{ADDRESS_FILE} file in the
 per-user config directory, then {ADDRESS_ENV}, then {ADDRESS_ENV_LEGACY},
 then {DEFAULT_DAEMON_ADDRESS}.
 ",
+        binary = env!("CARGO_BIN_NAME"),
         version = env!("CARGO_PKG_VERSION"),
     )
 }
 
-async fn serve() -> Result<()> {
+async fn serve_session_mcp() -> Result<()> {
     // Capture the spawner's pid FIRST — before any other startup work — so
     // the parent-death watchdog below baselines against the real spawner.
     // Captured later, a spawner that died during our own startup would have

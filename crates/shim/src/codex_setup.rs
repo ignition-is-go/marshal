@@ -128,8 +128,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     write_managed(&agents_path, MD_BEGIN, MD_END, &agents_block)?;
 
     println!("marshal wired into Codex:");
-    println!("  daemon      {ws}");
-    println!("  shim        {exe}");
+    println!("  server      {ws}");
+    println!("  client      {exe}");
     if !install_note.is_empty() {
         print!("{install_note}");
     }
@@ -317,7 +317,13 @@ fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
             return Ok(InstalledShim::at(src, String::new()));
         }
     };
-    let dest = dir.join("marshal-shim");
+    let dest = dir.join(format!(
+        "{}{}",
+        env!("CARGO_BIN_NAME"),
+        std::env::consts::EXE_SUFFIX
+    ));
+    // Skip the copy when we're already running the installed copy (can't copy onto
+    // self); still refresh PATH.
     let is_self =
         dest.exists() && std::fs::canonicalize(src).ok() == std::fs::canonicalize(&dest).ok();
     if !is_self {
@@ -334,6 +340,15 @@ fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    if env!("CARGO_BIN_NAME") == "marshal-client" {
+        let legacy = dir.join(format!("marshal-shim{}", std::env::consts::EXE_SUFFIX));
+        if let Err(error) = install_legacy_entry(&dest, &legacy) {
+            eprintln!(
+                "warning: could not install compatibility entry {} ({error})",
+                legacy.display()
+            );
         }
     }
     Ok(InstalledShim::at(&dest, ensure_on_path(&dir)))
@@ -372,7 +387,7 @@ fn install_windows_images(src: &Path, bin: &Path, mcp: &Path) -> anyhow::Result<
     std::fs::create_dir_all(mcp).context("creating the Windows Marshal MCP install directory")?;
     let (mcp_exe, digest) = with_staged_exe(src, mcp, |staged| {
         let digest = file_digest(staged)?;
-        let destination = mcp.join(format!("marshal-shim-{digest}.exe"));
+        let destination = mcp.join(format!("{}-{digest}.exe", env!("CARGO_BIN_NAME")));
         match std::fs::hard_link(staged, &destination) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -387,7 +402,7 @@ fn install_windows_images(src: &Path, bin: &Path, mcp: &Path) -> anyhow::Result<
     })?;
 
     std::fs::create_dir_all(bin).context("creating the Windows Marshal bin directory")?;
-    let launcher = bin.join("marshal-shim.exe");
+    let launcher = bin.join(format!("{}.exe", env!("CARGO_BIN_NAME")));
     let current_digest = match file_digest(&launcher) {
         Ok(digest) => Some(digest),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -397,6 +412,15 @@ fn install_windows_images(src: &Path, bin: &Path, mcp: &Path) -> anyhow::Result<
         with_staged_exe(&mcp_exe, bin, |staged| {
             std::fs::rename(staged, &launcher).context("replacing the Windows Marshal launcher")
         })?;
+    }
+    if env!("CARGO_BIN_NAME") == "marshal-client" {
+        let legacy = bin.join("marshal-shim.exe");
+        if let Err(error) = install_legacy_entry(&launcher, &legacy) {
+            eprintln!(
+                "warning: could not install compatibility entry {} ({error})",
+                legacy.display()
+            );
+        }
     }
     Ok(InstalledShim {
         launcher: launcher.display().to_string(),
@@ -440,6 +464,24 @@ fn file_digest(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn install_legacy_entry(client: &Path, legacy: &Path) -> std::io::Result<()> {
+    let directory = legacy.parent().unwrap_or_else(|| Path::new("."));
+    if legacy.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let mut source = std::fs::File::open(client)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut source, &mut staged)?;
+    staged
+        .as_file()
+        .set_permissions(source.metadata()?.permissions())?;
+    match staged.persist_noclobber(legacy) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
 /// Stable per-user bin dir: `%LOCALAPPDATA%\marshal\bin` on Windows, `~/.local/bin`
 /// elsewhere.
 fn install_dir() -> anyhow::Result<PathBuf> {
@@ -470,6 +512,7 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 /// across shells is too invasive. Never fails setup.
 fn ensure_on_path(dir: &Path) -> String {
     let dir_s = dir.display().to_string();
+    let binary = env!("CARGO_BIN_NAME");
     let sep = if cfg!(windows) { ';' } else { ':' };
     let already = std::env::var_os("PATH")
         .map(|p| p.to_string_lossy().split(sep).any(|e| e == dir_s))
@@ -495,13 +538,13 @@ fn ensure_on_path(dir: &Path) -> String {
         if ok {
             format!("  path        {dir_s} (added to your user PATH; restart your shell)\n")
         } else {
-            format!("  path        {dir_s} (add this to PATH to run `marshal-shim` by name)\n")
+            format!("  path        {dir_s} (add this to PATH to run `{binary}` by name)\n")
         }
     }
     #[cfg(not(windows))]
     {
         format!(
-            "  path        {dir_s} — add to PATH (export PATH=\"{dir_s}:$PATH\" in ~/.profile) to run `marshal-shim` by name\n"
+            "  path        {dir_s} — add to PATH (export PATH=\"{dir_s}:$PATH\" in ~/.profile) to run `{binary}` by name\n"
         )
     }
 }
@@ -736,6 +779,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_installs_publish_one_complete_compatibility_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("marshal-client");
+        let shim = directory.path().join("marshal-shim");
+        let image = vec![0x5a; 1024 * 1024];
+        std::fs::write(&client, &image).unwrap();
+
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    install_legacy_entry(&client, &shim).unwrap();
+                    assert_eq!(std::fs::read(&shim).unwrap(), image);
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn canonical_install_supplies_the_legacy_entry_without_replacing_an_old_install() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("marshal-client");
+        let shim = directory.path().join("marshal-shim");
+        std::fs::write(&client, "candidate").unwrap();
+        install_legacy_entry(&client, &shim).unwrap();
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), "candidate");
+
+        std::fs::write(&shim, "existing shim").unwrap();
+        install_legacy_entry(&client, &shim).unwrap();
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), "existing shim");
+        assert_eq!(std::fs::read_to_string(&client).unwrap(), "candidate");
+    }
+
+    #[test]
     fn setup_keeps_user_delegation_policy_and_emits_shared_approval_guidance() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("AGENTS.md");
@@ -821,6 +900,30 @@ mod tests {
         let mcp = root.path().join("mcp");
         std::fs::write(&source, b"first build").unwrap();
         let first = install_windows_images(&source, &bin, &mcp).unwrap();
+        assert_eq!(
+            Path::new(&first.launcher).file_name().unwrap(),
+            format!("{}.exe", env!("CARGO_BIN_NAME")).as_str()
+        );
+        assert_eq!(
+            Path::new(&first.mcp).file_name().unwrap(),
+            format!(
+                "{}-{}.exe",
+                env!("CARGO_BIN_NAME"),
+                file_digest(&source).unwrap()
+            )
+            .as_str()
+        );
+        #[cfg(windows)]
+        let _locked_mcp = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&first.mcp)
+                .unwrap();
+            assert!(std::fs::write(&first.mcp, b"cannot replace active MCP").is_err());
+            file
+        };
         let repeated = install_windows_images(&source, &bin, &mcp).unwrap();
         assert_eq!(first.launcher, repeated.launcher);
         assert_eq!(first.mcp, repeated.mcp);
@@ -832,6 +935,12 @@ mod tests {
         assert_eq!(std::fs::read(&first.mcp).unwrap(), b"first build");
         assert_eq!(std::fs::read(&second.mcp).unwrap(), b"second build");
         assert_eq!(std::fs::read(&second.launcher).unwrap(), b"second build");
+        if env!("CARGO_BIN_NAME") == "marshal-client" {
+            assert_eq!(
+                std::fs::read(bin.join("marshal-shim.exe")).unwrap(),
+                b"first build"
+            );
+        }
 
         let hooks = hook_commands(&second.launcher, "http://fixture:6156", true);
         let config = config_block(&second.mcp, "ws://fixture:6155", &hooks);
