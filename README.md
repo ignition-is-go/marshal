@@ -207,6 +207,44 @@ Use `/marshal-status` in Prime Agent to verify the connection. See
 [`plugins/marshal-prime-agent/README.md`](plugins/marshal-prime-agent/README.md) for tools,
 development loading, and delivery details.
 
+### Grok and Cursor
+
+Grok, including a Grok session in Cursor, joins the same roster through
+`marshal-shim`. The MCP process is not the mailbox. The hook session id is,
+and writes pass it as `asSession`.
+
+```bash
+marshal-shim grok-setup --daemon ws://<marshal-host>:6155
+```
+
+On Windows, after downloading `marshal-shim-x86_64-pc-windows-gnu.exe`:
+
+```powershell
+& $download grok-setup --daemon 'ws://<marshal-host>:6155'
+```
+
+Restart Grok and Cursor. The command writes:
+
+- Grok's `[mcp_servers.marshal]` block, with `MARSHAL_HARNESS=grok`
+- `~/.grok/hooks/marshal.json` for `PreToolUse`, `PostToolUse`, and `Stop`
+- Cursor's `mcp.json` entry for the same server
+- Cursor `hooks.json` only when that file does not already exist
+
+Grok does not deliver hook output on the prompt you submit, so mail is not
+prepended to that prompt. It arrives around tool calls. A `Stop` hook
+continues the turn when unread mail is waiting, and stays quiet otherwise.
+`SessionStart` only registers the roster row; it does not consume the inbox.
+
+A hook cannot wake an idle Grok session. The injected `<marshal_session>`
+block names the id to pass to a persistent monitor:
+
+```text
+marshal-shim watch <session id>
+```
+
+Each line that command prints starts a turn. `marshal-shim watch <session id> --once`,
+started as a background command, wakes on the next message and then exits.
+
 ### Codex: local setup without Ansible
 
 These steps give a laptop, workstation, or manually managed VM the same

@@ -18,6 +18,12 @@
 //! the same bridge for Claude Code (see [`Harness`]), so Claude sessions get the
 //! inbox without the live-channel launch flag.
 //!
+//! `marshal-shim grok-hook` is the Grok and Cursor path. Grok does not deliver
+//! hook output on `UserPromptSubmit` or `SessionStart`, so those events are not
+//! how mail arrives. `pre-tool-use` and `post-tool-use` inject the inbox around
+//! tool calls, and `stop` continues a turn only when unread mail is present.
+//! Idle wake is `marshal-shim watch <session_id>` under Grok's monitor tool.
+//!
 //! Best-effort by design: any failure prints nothing and returns, so marshal
 //! can never block or break a Codex or Claude turn.
 
@@ -42,6 +48,9 @@ pub enum Harness {
     /// after every tool call, so a slow daemon must not stall each one for the
     /// Codex budget.
     Claude,
+    /// Grok, including a Grok session hosted by Cursor. Tool hooks share
+    /// Claude's short budget so they do not stall every tool call.
+    Grok,
 }
 
 impl Harness {
@@ -49,13 +58,14 @@ impl Harness {
         match self {
             Harness::Codex => "codex",
             Harness::Claude => "claude",
+            Harness::Grok => "grok",
         }
     }
 
     fn timeout(self) -> Duration {
         match self {
             Harness::Codex => TIMEOUT,
-            Harness::Claude => Duration::from_secs(2),
+            Harness::Claude | Harness::Grok => Duration::from_secs(2),
         }
     }
 }
@@ -107,14 +117,21 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let host = short_host();
     let op = operator();
     // Map the hook entry point to (daemon endpoint, Codex hook-event name). The
-    // tool-use entry points reuse the prompt-submit inbox endpoint to surface
-    // peer messages between tool calls during an active turn.
-    let (endpoint, event) = match ep {
-        "session-start" => ("session-start", "SessionStart"),
-        "session-end" => ("session-end", "SessionEnd"),
-        "prompt-submit" => ("prompt-submit", "UserPromptSubmit"),
-        "pre-tool-use" => ("prompt-submit", "PreToolUse"),
-        "post-tool-use" => ("prompt-submit", "PostToolUse"),
+    // tool-use entry points reuse the prompt-submit INBOX endpoint so an
+    // actively-working agent surfaces peer messages at tool boundaries — not only
+    // on a user prompt (Codex has no server→model push; hooks are the only inbound).
+    // Grok's SessionStart hook cannot deliver context, and acknowledging mail
+    // there would drop it. Register the roster row without surfacing the inbox.
+    // `stop` reuses the inbox endpoint but prints only when mail is present:
+    // an identity-only body would keep Grok's turn alive with nothing to do.
+    let (endpoint, event) = match (harness, ep) {
+        (Harness::Grok, "session-start") => ("session-register", "SessionStart"),
+        (_, "session-start") => ("session-start", "SessionStart"),
+        (_, "session-end") => ("session-end", "SessionEnd"),
+        (_, "prompt-submit") => ("prompt-submit", "UserPromptSubmit"),
+        (_, "pre-tool-use") => ("prompt-submit", "PreToolUse"),
+        (_, "post-tool-use") => ("prompt-submit", "PostToolUse"),
+        (Harness::Grok, "stop") => ("prompt-submit", "Stop"),
         _ => ("prompt-submit", "UserPromptSubmit"),
     };
     let body = registration_body(sid, cwd, agent_id_from_env().as_deref());
@@ -143,6 +160,13 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
         .as_ref()
         .map(|(context, _)| context.as_str())
         .unwrap_or_default();
+    let context = if matches!((harness, event), (Harness::Grok, "Stop"))
+        && !context.contains("<marshal_inbox")
+    {
+        ""
+    } else {
+        context
+    };
     let mut notices = Vec::new();
     if matches!(harness, Harness::Codex)
         && event == "SessionStart"
@@ -970,6 +994,22 @@ mod tests {
         ] {
             assert_eq!(hook_identity(Harness::Codex, &payload), Some("root"));
         }
+    }
+
+    #[test]
+    fn grok_identity_is_the_hook_session_even_when_a_child_agent_id_is_present() {
+        let payload = serde_json::json!({
+            "session_id": "grok-session",
+            "sessionId": "grok-session",
+            "agent_id": "child",
+            "cwd": "C:/repo"
+        });
+        assert_eq!(hook_identity(Harness::Grok, &payload), Some("grok-session"));
+        assert_eq!(
+            hook_identity(Harness::Claude, &payload),
+            Some("grok-session")
+        );
+        assert_eq!(hook_identity(Harness::Codex, &payload), Some("child"));
     }
 
     #[test]

@@ -36,6 +36,9 @@ pub struct ToolHost {
     /// and request metadata binds each call to its active thread. Older clients
     /// without metadata use explicit `asSession` from the latest hook context.
     pub is_codex: bool,
+    /// Roster label for an unbound session. `codex` or `grok`; both use
+    /// `asSession` because the MCP process is not the mailbox.
+    pub harness: &'static str,
     /// The shim's local copy of its Session entity. Mutations
     /// (set_status) update this and re-emit a SET event so the
     /// server's view stays in sync. A placeholder under Codex (never
@@ -206,7 +209,7 @@ fn read_whoami(
                             "operator": s.operator,
                             "agent_id": s.agent_id,
                             "host": s.host,
-                            "harness": "codex",
+                            "harness": host.harness,
                         }),
                     ),
                     // Given, but not on the roster yet (SessionStart hook lag).
@@ -215,7 +218,7 @@ fn read_whoami(
                         json!({
                             "session_id": sid,
                             "nickname": handle_for(host, sid),
-                            "harness": "codex",
+                            "harness": host.harness,
                             "note": "This id isn't on the live roster yet (the SessionStart hook may not have registered it); identity is derived from the id.",
                         }),
                     ),
@@ -226,8 +229,11 @@ fn read_whoami(
                 json!({
                     "session_id": null,
                     "nickname": null,
-                    "harness": "codex",
-                    "note": "Under Codex this MCP server isn't told which session it serves. Your identity is the session_id in your <marshal_session> block — pass it as ?asSession=<id> here (marshal://whoami?asSession=<id>) and as asSession=<id> on every write tool.",
+                    "harness": host.harness,
+                    "note": format!(
+                        "Under {} this MCP server isn't told which session it serves. Your identity is the session_id in your <marshal_session> block — pass it as ?asSession=<id> here (marshal://whoami?asSession=<id>) and as asSession=<id> on every write tool.",
+                        harness_product(host.harness)
+                    ),
                 }),
             ),
         };
@@ -360,12 +366,13 @@ async fn read_messages(
         {
             Some(sid) => Some(SessionId(Arc::from(sid))),
             None => {
-                return Err(ResourceError::invalid_params(
-                    "Under Codex, marshal://messages needs your session id: pass \
-                     ?asSession=<the id from your <marshal_session> block>, e.g. \
-                     marshal://messages?asSession=<id>&inbox=true. (This MCP server \
-                     isn't told which Codex session it serves.)",
-                ));
+                return Err(ResourceError::invalid_params(format!(
+                    "Under {}, marshal://messages needs your session id: pass \
+                         ?asSession=<the id from your <marshal_session> block>, e.g. \
+                         marshal://messages?asSession=<id>&inbox=true. (This MCP server \
+                         isn't told which session it serves.)",
+                    harness_product(host.harness)
+                )));
             }
         }
     } else {
@@ -769,6 +776,13 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
     ]
 }
 
+fn harness_product(harness: &str) -> &'static str {
+    match harness {
+        "grok" => "Grok",
+        _ => "Codex",
+    }
+}
+
 pub fn resources_def(is_codex: bool) -> Vec<ResourceDef> {
     // Under Codex the shim isn't told which session it serves, so the two
     // caller-relative reads take the agent's own id as a `?asSession=` query
@@ -951,6 +965,7 @@ mod tests {
             pid: 1,
             cwd: "/repo".into(),
             is_codex: true,
+            harness: "codex",
             session: Arc::new(Mutex::new(local)),
             sessions_cell: Cell::new(vec![Arc::new(row)]).lock(),
             rooms_cell: Cell::new(vec![]).lock(),
@@ -977,6 +992,7 @@ mod tests {
             pid: 1,
             cwd: "/repo".into(),
             is_codex: true,
+            harness: "codex",
             session: Arc::new(Mutex::new((*session("placeholder")).clone())),
             sessions_cell: Cell::new(vec![session("parent"), session("fork")]).lock(),
             rooms_cell: Cell::new(vec![]).lock(),
@@ -1051,6 +1067,7 @@ mod tests {
             pid: 1,
             cwd: "/repo".into(),
             is_codex: true,
+            harness: "codex",
             session: Arc::new(Mutex::new((*session("caller")).clone())),
             sessions_cell: Cell::new(vec![]).lock(),
             rooms_cell: Cell::new(vec![Arc::clone(&room)]).lock(),

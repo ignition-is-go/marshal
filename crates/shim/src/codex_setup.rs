@@ -183,7 +183,7 @@ pub(crate) fn codex_home(override_: Option<String>) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".codex"))
 }
 
-fn validate_hook_base(base: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_hook_base(base: &str) -> anyhow::Result<()> {
     let valid = base.strip_prefix("http://").is_some_and(|authority| {
         !authority.is_empty()
             && authority
@@ -296,14 +296,14 @@ fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::
     Ok(())
 }
 
-struct InstalledShim {
-    launcher: String,
-    mcp: String,
-    note: String,
+pub(crate) struct InstalledShim {
+    pub(crate) launcher: String,
+    pub(crate) mcp: String,
+    pub(crate) note: String,
 }
 
 impl InstalledShim {
-    fn at(path: &Path, note: String) -> Self {
+    pub(crate) fn at(path: &Path, note: String) -> Self {
         let path = path.display().to_string();
         Self {
             launcher: path.clone(),
@@ -314,7 +314,7 @@ impl InstalledShim {
 }
 
 #[cfg(not(windows))]
-fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
+pub(crate) fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
     let dir = match install_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -360,7 +360,7 @@ fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
 }
 
 #[cfg(windows)]
-fn lock_windows_install(bin: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_windows_install(bin: &Path) -> anyhow::Result<std::fs::File> {
     use anyhow::Context;
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -375,7 +375,7 @@ fn lock_windows_install(bin: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 #[cfg(windows)]
-fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
+pub(crate) fn install_self(src: &Path) -> anyhow::Result<InstalledShim> {
     let bin = install_dir()?;
     let root = bin
         .parent()
@@ -489,7 +489,7 @@ fn install_legacy_entry(client: &Path, legacy: &Path) -> std::io::Result<()> {
 
 /// Stable per-user bin dir: `%LOCALAPPDATA%\marshal\bin` on Windows, `~/.local/bin`
 /// elsewhere.
-fn install_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn install_dir() -> anyhow::Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -556,7 +556,7 @@ fn ensure_on_path(dir: &Path) -> String {
 
 /// TOML basic-string quote+escape (backslashes in Windows paths must be escaped).
 /// JSON string escaping is a valid TOML basic-string escape, so borrow serde_json's.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
 }
 
@@ -587,7 +587,7 @@ fn hook_commands(exe: &str, hook_base: &str, windows: bool) -> HookCmds {
     }
 }
 
-fn shell_quote_executable(exe: &str, windows: bool) -> String {
+pub(crate) fn shell_quote_executable(exe: &str, windows: bool) -> String {
     if windows {
         // Avoid quotes for simple paths. Codex delegates hooks to cmd.exe and
         // some Windows builds mishandle the nested outer+inner quote form even
@@ -724,7 +724,12 @@ fn hook_hash(event_label: &str, matcher: Option<&str>, command: &str, timeout: u
 }
 
 /// Replace (or append) the marker-delimited managed block in `path`.
-fn write_managed(path: &PathBuf, begin: &str, end: &str, body: &str) -> anyhow::Result<()> {
+pub(crate) fn write_managed(
+    path: &PathBuf,
+    begin: &str,
+    end: &str,
+    body: &str,
+) -> anyhow::Result<()> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let stripped = strip_block(&existing, begin, end);
     let mut out = stripped.trim_end().to_string();

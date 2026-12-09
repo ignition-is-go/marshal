@@ -534,6 +534,60 @@ fn second_waiter_for_a_session_exits_quietly() {
     assert!(second.stderr.is_empty());
 }
 
+#[test]
+fn grok_session_start_registers_without_surfacing_mail() {
+    let (base, seen) =
+        fake_hook_listener("{\"session_id\":\"itest-claude\",\"nickname\":\"cedar\"}");
+    let stdout = run_hook(&["grok-hook", "session-start"], &base);
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.request_line.contains("/hook/session-register?"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.request_line.contains("harness=grok"),
+        "{}",
+        seen.request_line
+    );
+    assert!(stdout.trim().is_empty(), "{stdout:?}");
+}
+
+#[test]
+fn grok_post_tool_use_injects_the_inbox() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let (base, seen) = fake_hook_listener(inbox);
+    let stdout = run_hook(&["grok-hook", "post-tool-use"], &base);
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.request_line.contains("harness=grok"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.request_line.contains("/hook/prompt-submit?"),
+        "{}",
+        seen.request_line
+    );
+    assert_eq!(additional_context(&stdout, "PostToolUse"), inbox);
+}
+
+#[test]
+fn grok_stop_continues_only_when_mail_is_waiting() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let (base, seen) = fake_hook_listener(inbox);
+    let stdout = run_hook(&["grok-hook", "stop"], &base);
+    let _ = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(additional_context(&stdout, "Stop"), inbox);
+
+    let identity =
+        "<marshal_session nickname=\"cedar\" id=\"itest-claude\">identity</marshal_session>\n";
+    let (base, seen) = fake_hook_listener(identity);
+    let stdout = run_hook(&["grok-hook", "stop"], &base);
+    let _ = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(stdout.trim().is_empty(), "{stdout:?}");
+}
+
 fn boundary_listener(response: Vec<u8>, delay: Duration) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
