@@ -1,4 +1,4 @@
-import type { MessageParticipant, NotifyChannelMeta, SendMessageResult } from "./entities.js";
+import type { MessageParticipant, NotifyChannelMeta, SendMessageResult, SessionItem } from "./entities.js";
 
 function oneLine(value: unknown): string {
   return typeof value === "string"
@@ -49,4 +49,18 @@ export function sendResultText(result: SendMessageResult): string {
   if (receipt) lines.push(`From: ${sessionDescription(receipt.from)}`);
   lines.push(`sent (message ${oneLine(result.messageId)}; persisted=true; live_push=${livePush}; wake=${wake})`);
   return lines.join("\n");
+}
+
+/** One `marshal_roster` line. `nickname` is the daemon's nickname lookup, which answers with the
+ *  session id until the daemon assigns one. The line always opens with it: every later field is set
+ *  by the peer (a host named "x on box" must not pass for a nickname), and the whole line goes
+ *  through `oneLine`, so one session is one line with no control or bidi characters. */
+export function rosterRow(s: SessionItem, nickname: string): string {
+  const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
+  const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
+  const project = s.project && s.project !== dir ? ` project=${s.project}` : "";
+  const op = s.operator ? ` (${s.operator})` : "";
+  const agent = s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : "";
+  const task = s.currentTask ? ` — ${s.currentTask}` : "";
+  return oneLine(`- ${nickname || s.id} on ${s.host?.name ?? "?"}:${dir}${branch}${project}${op} [${s.id}]${agent}${task}`);
 }

@@ -20,7 +20,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { Text } from "@earendil-works/pi-tui";
-import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotice, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
+import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotice, pendingSendSummary, rosterRow, sendResultComponent, type IncomingDetails } from "./presentation.ts";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -368,23 +368,17 @@ async function init(pi: ExtensionAPI) {
   pi.registerTool({
     name: "marshal_roster",
     label: "Marshal Roster",
-    description: "List every live agent session on the marshal roster — host, cwd, operator, branch, and session id (use the id to send_message).",
+    description: "List every live agent session on the marshal roster — nickname, host, cwd, project, branch, operator, and session id (send_message takes the nickname or the id).",
     promptSnippet: "List live peer sessions on the marshal roster",
     parameters: Type.Object({}),
     async execute(): Promise<MarshalToolResult> {
-      if (!daemon || !sessionId || !daemon.isConnected())
+      const d = daemon;
+      if (!d || !sessionId || !d.isConnected())
         return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
-      daemon.registerSession(sessionId);
-      const sessions = await daemon.roster_snapshot();
+      d.registerSession(sessionId);
+      const sessions = await d.roster_snapshot();
       if (sessions.length === 0) return { content: [{ type: "text", text: "no live sessions on the marshal roster" }], details: {} };
-      const rows = sessions.map((s: SessionItem) => {
-        const host = s.host?.name ?? "?";
-        const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
-        const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
-        const op = s.operator ? ` (${s.operator})` : "";
-        const task = s.currentTask ? ` — ${s.currentTask}` : "";
-        return `- ${host}:${dir}${branch}${op} [${s.id}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
-      });
+      const rows = sessions.map((s: SessionItem) => rosterRow(s, d.nicknameFor(s.id)));
       return { content: [{ type: "text", text: rows.join("\n") }], details: {} };
     },
   });

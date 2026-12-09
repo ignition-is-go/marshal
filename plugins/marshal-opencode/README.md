@@ -90,7 +90,7 @@ Set these in the environment opencode launches under:
 
 Tools (call them like any other opencode tool):
 
-- `marshal_roster` — list every live session (host, cwd, branch, operator, session id)
+- `marshal_roster` — list every live session (nickname, host, cwd, project, branch, operator, session id)
 - `marshal_send_message` — direct-message a peer by session id
 - `marshal_broadcast` — message a room (`everyone`, `host:*`, `op:*`, `project:*`, ad-hoc)
 - `marshal_join_room` / `marshal_leave_room`

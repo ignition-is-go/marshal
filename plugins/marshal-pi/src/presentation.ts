@@ -1,7 +1,7 @@
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentToolResult, MessageRenderer } from "@earendil-works/pi-coding-agent";
 import type { MessageParticipant, MessageReceipt, MessageView } from "./generated/index.ts";
-import type { NotifyChannelMeta } from "./entities.ts";
+import type { NotifyChannelMeta, SessionItem } from "./entities.ts";
 
 type Peer = Partial<MessageParticipant>;
 
@@ -135,6 +135,20 @@ export const incomingRenderer: MessageRenderer<IncomingDetails> = (message, opti
   const text = incomingSummary(details);
   return new Text(options.expanded ? `${text}\n\n${details.messages.map(expandedMessage).join("\n\n")}` : text, 0, 0);
 };
+
+/** One `marshal_roster` line. `nickname` is the daemon's nickname lookup, which answers with the
+ *  session id until the daemon assigns one. The line always opens with it: every later field is set
+ *  by the peer (a host named "x on box" must not pass for a nickname), and the whole line goes
+ *  through `oneLine`, so one session is one line with no control or bidi characters. */
+export function rosterRow(s: SessionItem, nickname: string): string {
+  const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
+  const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
+  const project = s.project && s.project !== dir ? ` project=${s.project}` : "";
+  const op = s.operator ? ` (${s.operator})` : "";
+  const agent = s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : "";
+  const task = s.currentTask ? ` — ${s.currentTask}` : "";
+  return oneLine(`- ${nickname || s.id} on ${s.host?.name ?? "?"}:${dir}${branch}${project}${op} [${s.id}]${agent}${task}`);
+}
 
 export function pendingSendSummary(address?: string): string {
   return address ? `Marshal · Sending to ${oneLine(address).trim()}` : "Marshal · Sending message";
