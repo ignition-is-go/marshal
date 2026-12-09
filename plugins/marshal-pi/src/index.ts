@@ -20,7 +20,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { Text } from "@earendil-works/pi-tui";
-import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingSummary, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
+import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotice, pendingSendSummary, sendResultComponent, type IncomingDetails } from "./presentation.ts";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -104,7 +104,7 @@ async function init(pi: ExtensionAPI) {
     daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
 
     if (sessionCtx?.hasUI) {
-      sessionCtx.ui.notify(incomingSummary(incomingFromPush(meta)), "info");
+      sessionCtx.ui.notify(incomingNotice(incomingFromPush(meta)), "info");
     }
 
     deliverLivePush(meta, who, {

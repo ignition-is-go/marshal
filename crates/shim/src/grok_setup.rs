@@ -58,16 +58,31 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     crate::codex_setup::validate_hook_base(&hook_base)?;
 
     let src_exe = std::env::current_exe()?;
-    let (exe, install_note) = if no_install {
-        (src_exe.display().to_string(), String::new())
+    #[cfg(windows)]
+    let _install_lock = if no_install {
+        None
     } else {
-        crate::codex_setup::install_self(&src_exe)
+        Some(crate::codex_setup::lock_windows_install(
+            &crate::codex_setup::install_dir()?,
+        )?)
     };
+    let install = if no_install {
+        crate::codex_setup::InstalledShim::at(&src_exe, String::new())
+    } else {
+        crate::codex_setup::install_self(&src_exe)?
+    };
+    let exe = install.launcher;
+    let install_note = install.note;
 
     let grok_home = grok_home(grok_home_override)?;
     std::fs::create_dir_all(grok_home.join("hooks"))?;
     let config_path = grok_home.join("config.toml");
-    crate::codex_setup::write_managed(&config_path, CFG_BEGIN, CFG_END, &config_block(&exe, &ws))?;
+    crate::codex_setup::write_managed(
+        &config_path,
+        CFG_BEGIN,
+        CFG_END,
+        &config_block(&install.mcp, &ws),
+    )?;
     let hooks_path = grok_home.join("hooks").join("marshal.json");
     std::fs::write(&hooks_path, hook_file(&exe, &hook_base)?)?;
 
@@ -85,7 +100,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             Ok(cursor) => {
                 std::fs::create_dir_all(&cursor)?;
                 let mcp_path = cursor.join("mcp.json");
-                write_cursor_mcp(&mcp_path, &exe, &ws)?;
+                write_cursor_mcp(&mcp_path, &install.mcp, &ws)?;
                 println!("  cursor mcp  {}", mcp_path.display());
                 let cursor_hooks = cursor.join("hooks.json");
                 if cursor_hooks.exists() {

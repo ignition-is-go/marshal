@@ -1,18 +1,28 @@
-//! `marshal-launch <backend> <harness>`: start an agent and wait for it to join.
-//! See docs/agent-launcher.md.
+// `marshal-launch <backend> <harness>`: start an agent and wait for it to join.
+// See docs/agent-launcher.md.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agent_attachment_protocol::Observation;
 use anyhow::{Context, Result, bail, ensure};
 use marshal_launch::{address, api, new_agent_id, tmux};
 
-const USAGE: &str =
-    "usage: marshal-launch <backend> <claude|codex> [--cwd <dir>] [--name <label>] \
+fn launch_usage() -> String {
+    let command = if env!("CARGO_BIN_NAME") == "marshal" {
+        "marshal launch"
+    } else {
+        "marshal-launch"
+    };
+    format!("--daemon selects the Marshal server URL. SSH backend --host selects the worker host.
+
+usage: {command} <backend> <claude|codex> [--cwd <dir>] [--name <label>] \
 [--task <text>] [--daemon <url>] [--timeout <secs>] [--no-check] [--id <launch-id>] [-- <backend options>]
-       marshal-launch list [--daemon <url>]
-       marshal-launch get|stop <launch-id> [--daemon <url>]
-       marshal-launch attachment-plan|attach <launch-id> [--daemon <url>] [--owner-local | --on <ssh-host> [--owner-daemon <url>] [--owner-program </path>]]";
+       {command} list [--daemon <url>]
+       {command} get|stop <launch-id> [--daemon <url>]
+       {command} attachment-plan|attach <launch-id> [--daemon <url>] [--owner-local | --on <ssh-host> [--owner-daemon <url>] [--owner-program </path>]]")
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,9 +41,9 @@ struct Args {
 
 fn parse_args(args: &[String]) -> Result<Args> {
     let mut it = args.iter();
-    let adapter = it.next().context(USAGE)?.clone();
-    let harness = it.next().context(USAGE)?.clone();
-    marshal_launch::harness_argv(&harness).context(USAGE)?;
+    let adapter = it.next().with_context(launch_usage)?.clone();
+    let harness = it.next().with_context(launch_usage)?.clone();
+    marshal_launch::harness_argv(&harness).with_context(launch_usage)?;
     let mut a = Args {
         adapter,
         harness,
@@ -50,7 +60,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
         let mut value = || {
             it.next()
                 .cloned()
-                .with_context(|| format!("{flag} needs a value\n{USAGE}"))
+                .with_context(|| format!("{flag} needs a value\n{}", launch_usage()))
         };
         match flag.as_str() {
             "--cwd" => a.cwd = Some(value()?),
@@ -58,23 +68,27 @@ fn parse_args(args: &[String]) -> Result<Args> {
             "--daemon" => a.daemon = Some(value()?),
             "--id" => a.launch_id = Some(value()?),
             "--timeout" => {
-                let secs: u64 = value()?
-                    .parse()
-                    .with_context(|| format!("--timeout takes whole seconds\n{USAGE}"))?;
+                let secs: u64 = value()?.parse().with_context(|| {
+                    format!("--timeout takes whole seconds\n{}", launch_usage())
+                })?;
                 ensure!(secs > 0, "--timeout must be at least 1 second");
                 a.timeout = Duration::from_secs(secs);
             }
             "--no-check" => a.check = false,
             "--task" => {
                 let task = value()?;
-                ensure!(!task.trim().is_empty(), "--task needs some text\n{USAGE}");
+                ensure!(
+                    !task.trim().is_empty(),
+                    "--task needs some text\n{}",
+                    launch_usage()
+                );
                 a.task = Some(task);
             }
             // Everything after `--` is the adapter's, never the harness's.
             "--" => {
                 a.options = it.by_ref().cloned().collect();
             }
-            other => bail!("unknown argument {other:?}\n{USAGE}"),
+            other => bail!("unknown argument {other:?}\n{}", launch_usage()),
         }
     }
     Ok(a)
@@ -144,11 +158,15 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{}", launch_usage());
+            Ok(())
+        }
         Some("list") => {
             let daemon = match &args[1..] {
                 [] => None,
                 [flag, url] if flag == "--daemon" => Some(url.clone()),
-                _ => bail!("list takes only --daemon <url>\n{USAGE}"),
+                _ => bail!("list takes only --daemon <url>\n{}", launch_usage()),
             };
             let launches: Vec<api::LaunchView> = runtime()?.block_on(api::call(
                 &service_base(daemon)?,
@@ -159,7 +177,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some(operation @ ("get" | "stop" | "attachment-plan" | "attach")) => {
-            let key = args.get(1).context(USAGE)?;
+            let key = args.get(1).with_context(launch_usage)?;
             let attachment = matches!(operation, "attachment-plan" | "attach");
             let (daemon, route) = marshal_launch::attachment::options(&args[2..])?;
             if !attachment {
@@ -172,8 +190,16 @@ fn dispatch(args: &[String]) -> Result<()> {
             if attachment {
                 let view = runtime()?.block_on(marshal_launch::attachment::observe(&base, key))?;
                 return if operation == "attachment-plan" {
-                    let resolution =
+                    let mut resolution =
                         marshal_launch::attachment::resolution(&base, key, &view, &route)?;
+                    if env!("CARGO_BIN_NAME") == "marshal"
+                        && let Observation::Attachable {
+                            plan: marshal_launch::AttachmentPlan::LocalProcess { program, args, .. },
+                        } = &mut resolution.observation
+                    {
+                        *program = "marshal".into();
+                        args.insert(0, "launch".into());
+                    }
                     println!("{}", serde_json::to_string_pretty(&resolution)?);
                     Ok(())
                 } else {
@@ -202,8 +228,31 @@ fn dispatch(args: &[String]) -> Result<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = dispatch(&args) {
-        eprintln!("marshal-launch: {e:#}");
+    let binary = env!("CARGO_BIN_NAME");
+    let (command, launch_args) = if binary == "marshal" {
+        match args.first().map(String::as_str) {
+            Some("launch") => ("marshal launch", &args[1..]),
+            Some("-V" | "--version") => {
+                println!("marshal {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+
+            None | Some("-h" | "--help") => {
+                println!(
+                    "Usage: marshal launch [OPTIONS]\nRun marshal launch --help for launch commands."
+                );
+                return;
+            }
+            Some(arg) => {
+                eprintln!("marshal: unknown command {arg:?}. Run marshal --help.");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        ("marshal-launch", args.as_slice())
+    };
+    if let Err(e) = dispatch(launch_args) {
+        eprintln!("{command}: {e:#}");
         std::process::exit(1);
     }
 }
