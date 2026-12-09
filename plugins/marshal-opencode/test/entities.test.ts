@@ -118,9 +118,9 @@ describe("command payloads are camelCase and carry asSession", () => {
     expect(parseSessionIntake("inbox_only")).toBe("inbox_only");
     expect(parseSessionIntake("dnd")).toBe("dnd");
     expect(parseSessionIntake("bogus")).toBeUndefined();
-    expect(defaultIntake("launch-1234")).toBe("open");
-    expect(defaultIntake(undefined, "bg")).toBe("open");
-    expect(defaultIntake(undefined, "worker")).toBe("open");
+    expect(defaultIntake("launch-1234")).toBe("scoped");
+    expect(defaultIntake(undefined, "bg")).toBe("scoped");
+    expect(defaultIntake(undefined, "worker")).toBe("scoped");
     expect(defaultIntake(undefined)).toBe("scoped");
   });
 

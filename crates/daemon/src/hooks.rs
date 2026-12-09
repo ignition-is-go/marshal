@@ -1101,6 +1101,7 @@ mod tests {
                 "connectedAt": 1,
                 "host": {"name": host, "os": "linux", "arch": "x64"},
                 "operator": operator,
+                "intake": "open",
             }))
             .unwrap();
             cmd.emit_set(&session).unwrap();

@@ -124,7 +124,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     if (!up) throw new Error(`marshal-daemon did not accept connections on ${wsPort} within 15s`);
 
     daemonA = new MarshalDaemon({ address, cwd: "/tmp/itest-a", identity: makeIdentity("alice") });
-    daemonB = new MarshalDaemon({ address, cwd: "/tmp/itest-b", identity: makeIdentity("bob") });
+    daemonB = new MarshalDaemon({ address, cwd: "/tmp/itest-b", identity: makeIdentity("alice") });
     daemonA.start();
     daemonB.start();
     // Let both MykoClients complete their WS handshake before SETs go out.
@@ -199,6 +199,29 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     await daemonA.sendMessage(A, B, "ping over the wire");
     const got = await waitFor(() => seen.some((b) => b.includes("ping over the wire")), 5_000);
     expect(got).toBe(true);
+  }, 20_000);
+
+  test("cross-operator message in same project is rejected under scoped", async () => {
+    const C = "ses_itest_c";
+    const daemonC = new MarshalDaemon({ address, cwd: "/tmp/itest-c", identity: makeIdentity("charlie") });
+    daemonC.start();
+    await sleep(200);
+    daemonC.registerSession(C);
+    await waitFor(async () => {
+      const ids = (await daemonA.roster_snapshot()).map((s) => s.id);
+      return ids.includes(C);
+    }, 5_000);
+
+    let rejected = false;
+    try {
+      await daemonC.sendMessage(C, A, "cross-operator attempt");
+    } catch (err: unknown) {
+      rejected = true;
+      expect((err as Error).message).toContain("scoped");
+    } finally {
+      daemonC.stop();
+    }
+    expect(rejected).toBe(true);
   }, 20_000);
 
   test("join_room and broadcast round-trip over the wire", async () => {

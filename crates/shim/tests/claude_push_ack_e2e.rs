@@ -252,6 +252,7 @@ impl ClaudeShim {
             .env_remove("MYKO_ADDRESS")
             .env("RUST_LOG", "warn")
             .env("MARSHAL_DAEMON_ADDRESS", &cell.address)
+            .env("MARSHAL_OPERATOR", "push-ack")
             .env("CLAUDE_CODE_SESSION_ID", session_id)
             .env_remove("MARSHAL_HARNESS")
             .env_remove("MARSHAL_AGENT_ID")

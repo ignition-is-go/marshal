@@ -290,6 +290,7 @@ fn mention_of_unrelated_scoped_peer_records_failure_without_aborting_broadcast()
     let mut open_worker = session("worker", Some("c-worker"));
     open_worker.cwd = "/work/gamma".into();
     open_worker.kind = Some("worker".into());
+    open_worker.intake = Some(SessionIntake::Open);
     set_session(&ctx, &sender);
     set_session(&ctx, &unrelated);
     set_session(&ctx, &open_worker);

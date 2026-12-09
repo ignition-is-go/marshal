@@ -584,6 +584,7 @@ fn unrelated_cross_project_cold_dm_to_scoped_session_is_rejected_without_persist
     let mut host_worker = session("worker-on-node-1", None);
     host_worker.cwd = "/work/gamma".into();
     host_worker.kind = Some("worker".into());
+    host_worker.intake = Some(SessionIntake::Open);
     host_worker.host = recipient.host.clone();
     set_session(&ctx, &sender);
     set_session(&ctx, &recipient);
@@ -685,6 +686,78 @@ fn shared_adhoc_room_and_recipient_initiated_contact_unlock_cross_project_replie
     .execute(cmd_ctx(&ctx, Some("c-alpha")))
     .expect("reply to recipient-initiated DM succeeds");
     assert_eq!(message_count(&ctx), 3);
+}
+
+#[test]
+fn same_project_different_operator_cold_dm_to_scoped_session_is_rejected_until_room_or_open() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/shared".into();
+    sender.operator = Some("nick@lucid.rocks".into());
+
+    let mut recipient = session("recipient", Some("c-recipient"));
+    recipient.cwd = "/work/shared".into();
+    recipient.operator = Some("max@lucid.rocks".into());
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &recipient);
+
+    let err = SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "cross-operator attempt".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect_err("same-project different-operator cold DM must be rejected under scoped");
+
+    assert!(err.message.contains("scoped"), "{}", err.message);
+    assert_eq!(message_count(&ctx), 0);
+
+    SetSessionIntake {
+        id: SessionId(Arc::from("recipient")),
+        intake: Some(SessionIntake::Open),
+    }
+    .execute(cmd_ctx(&ctx, Some("c-recipient")))
+    .expect("open recipient");
+
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "now open".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("recipient is open");
+
+    SetSessionIntake {
+        id: SessionId(Arc::from("recipient")),
+        intake: Some(SessionIntake::Scoped),
+    }
+    .execute(cmd_ctx(&ctx, Some("c-recipient")))
+    .expect("rescope recipient");
+
+    for client in ["c-sender", "c-recipient"] {
+        JoinRoom {
+            name: "collab-room".into(),
+            description: None,
+            as_session: None,
+        }
+        .execute(cmd_ctx(&ctx, Some(client)))
+        .expect("join adhoc room");
+    }
+
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "unlocked via shared room".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("shared ad-hoc room unlocks DM across operators");
 }
 
 #[test]

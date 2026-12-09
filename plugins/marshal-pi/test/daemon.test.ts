@@ -56,7 +56,7 @@ describe("marshal-pi daemon fails open while disconnected", () => {
       command: { toRoomId: "everyone", body: "@peer fyi", responseRequired: false, delivery: "queue", asSession: "ses_1" },
     });
     expect(parseSessionIntake("inbox-only")).toBe("inbox_only");
-    expect(defaultIntake("launch-worker")).toBe("open");
+    expect(defaultIntake("launch-worker")).toBe("scoped");
     expect(defaultIntake(undefined)).toBe("scoped");
   });
 

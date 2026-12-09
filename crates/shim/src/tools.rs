@@ -1614,7 +1614,12 @@ mod tests {
         let empty = std::collections::HashMap::new();
         let claude_res = read_whoami(&claude_host, "marshal://whoami", &empty);
         let claude_json: Value = serde_json::from_str(&claude_res.text).unwrap();
-        assert_eq!(claude_json["intake"], "open");
+        assert_eq!(claude_json["intake"], "scoped");
+
+        claude_host.session.lock().unwrap().intake = Some(SessionIntake::Open);
+        let open_res = read_whoami(&claude_host, "marshal://whoami", &empty);
+        let open_json: Value = serde_json::from_str(&open_res.text).unwrap();
+        assert_eq!(open_json["intake"], "open");
 
         claude_host.session.lock().unwrap().intake = Some(SessionIntake::Dnd);
         let dnd_res = read_whoami(&claude_host, "marshal://whoami", &empty);
@@ -1624,26 +1629,70 @@ mod tests {
 
     #[test]
     fn roster_reports_intake_and_reachability_and_filters_when_requested() {
-        let make = |id: &str, cwd: &str, kind: Option<&str>, intake: Option<SessionIntake>| {
+        let make = |id: &str,
+                    cwd: &str,
+                    kind: Option<&str>,
+                    intake: Option<SessionIntake>,
+                    operator: Option<&str>| {
             let mut s = (*session(id)).clone();
             s.cwd = cwd.into();
             s.kind = kind.map(str::to_owned);
             s.intake = intake;
+            s.operator = operator.map(str::to_owned);
             Arc::new(s)
         };
 
-        let me = make("self", "/work/alpha", Some("interactive"), None);
-        let same_proj = make("same-proj", "/work/alpha", Some("interactive"), None);
+        let me = make(
+            "self",
+            "/work/alpha",
+            Some("interactive"),
+            None,
+            Some("nick@lucid.rocks"),
+        );
+        let same_proj = make(
+            "same-proj",
+            "/work/alpha",
+            Some("interactive"),
+            None,
+            Some("nick@lucid.rocks"),
+        );
         let same_proj_inbox = make(
             "same-proj-inbox",
             "/work/alpha",
             Some("interactive"),
             Some(SessionIntake::InboxOnly),
+            Some("nick@lucid.rocks"),
         );
-        let other_proj_scoped = make("other-proj", "/work/beta", Some("interactive"), None);
-        let shared_room_peer = make("shared-room", "/work/gamma", Some("interactive"), None);
-        let open_worker = make("open-worker", "/work/delta", Some("worker"), None);
-        let dnd_peer = make("dnd-peer", "/work/alpha", None, Some(SessionIntake::Dnd));
+        let diff_op = make(
+            "diff-op",
+            "/work/alpha",
+            Some("interactive"),
+            None,
+            Some("max@lucid.rocks"),
+        );
+        let other_proj_scoped = make("other-proj", "/work/beta", Some("interactive"), None, None);
+        let shared_room_peer = make(
+            "shared-room",
+            "/work/gamma",
+            Some("interactive"),
+            None,
+            None,
+        );
+        let open_worker = make(
+            "open-worker",
+            "/work/delta",
+            Some("worker"),
+            Some(SessionIntake::Open),
+            None,
+        );
+        let scoped_worker = make("scoped-worker", "/work/delta", Some("worker"), None, None);
+        let dnd_peer = make(
+            "dnd-peer",
+            "/work/alpha",
+            None,
+            Some(SessionIntake::Dnd),
+            None,
+        );
 
         let adhoc_room = Arc::new(Room {
             id: RoomId(Arc::from("sync")),
@@ -1670,9 +1719,11 @@ mod tests {
             Arc::clone(&me),
             same_proj,
             same_proj_inbox,
+            diff_op,
             other_proj_scoped,
             shared_room_peer,
             open_worker,
+            scoped_worker,
             dnd_peer,
         ];
 
@@ -1704,12 +1755,16 @@ mod tests {
         assert_eq!(row_for("same-proj")["reachable"], true);
         assert_eq!(row_for("same-proj-inbox")["intake"], "inbox_only");
         assert_eq!(row_for("same-proj-inbox")["reachable"], true);
+        assert_eq!(row_for("diff-op")["intake"], "scoped");
+        assert_eq!(row_for("diff-op")["reachable"], false);
         assert_eq!(row_for("other-proj")["intake"], "scoped");
         assert_eq!(row_for("other-proj")["reachable"], false);
         assert_eq!(row_for("shared-room")["intake"], "scoped");
         assert_eq!(row_for("shared-room")["reachable"], true);
         assert_eq!(row_for("open-worker")["intake"], "open");
         assert_eq!(row_for("open-worker")["reachable"], true);
+        assert_eq!(row_for("scoped-worker")["intake"], "scoped");
+        assert_eq!(row_for("scoped-worker")["reachable"], false);
         assert_eq!(row_for("dnd-peer")["intake"], "dnd");
         assert_eq!(row_for("dnd-peer")["reachable"], false);
 

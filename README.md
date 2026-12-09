@@ -513,11 +513,11 @@ Each session has a server-enforced `intake` policy that controls which peers can
 | Policy | Direct messages and `@mentions` | Live push and wake |
 |---|---|---|
 | `open` | Accepted from any session on the roster. | Allowed when `delivery` is `interrupt`. |
-| `scoped` | Accepted from sessions in the same project, a shared ad-hoc room, an existing reply thread, or operator-addressed routing. | Allowed when `delivery` is `interrupt`. |
+| `scoped` | Accepted from sessions in the same project with matching operator (when both report one), a shared ad-hoc room, an existing reply thread, or operator-addressed routing. | Allowed when `delivery` is `interrupt`. |
 | `inbox_only` | Same sender scope as `scoped`. | Never pushed or auto-drained on turn start. Read messages on demand with `marshal://messages` or `marshal_messages`. |
 | `dnd` | Rejected for peer sessions. Self-sends and verified operator consoles still pass. | Not applicable. |
 
-Interactive sessions default to `scoped`. Background and launched workers (`kind` of `bg`, `worker`, or `launcher`, or `agent_id` starting with `launch-`) default to `open`. Set `MARSHAL_INTAKE` (`open`, `scoped`, `inbox_only`, or `dnd`) to choose an initial policy at startup, or call `set_intake` (`marshal_set_intake` in opencode, Pi, Prime Agent, and Hermes Agent) to change it during a session.
+Every session defaults to `scoped` (including background and launched sessions). Managed environments explicitly opt shared org-funded workers into `open` via `MARSHAL_INTAKE=open` or `set_intake("open")`. Automatic same-project scope under `scoped` requires matching `operator` (when both sessions report an operator) so one operator's agent cannot silently drain another operator's subscription. Cross-operator collaboration uses a shared ad-hoc room, a reply thread, or an explicitly `open` worker. Set `MARSHAL_INTAKE` (`open`, `scoped`, `inbox_only`, or `dnd`) to choose an initial policy at startup, or call `set_intake` (`marshal_set_intake` in opencode, Pi, Prime Agent, and Hermes Agent) to change it during a session.
 
 Senders choose between two `delivery` modes on `send_message` and `broadcast`:
 

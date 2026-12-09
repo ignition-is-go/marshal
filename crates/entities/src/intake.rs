@@ -83,13 +83,24 @@ pub enum IntakeDecision {
     Reject { reason: String },
 }
 
-pub fn default_intake_for(kind: Option<&str>, agent_id: Option<&str>) -> SessionIntake {
-    if matches!(kind, Some("bg" | "worker" | "launcher"))
-        || agent_id.is_some_and(|id| id.starts_with("launch-"))
-    {
-        SessionIntake::Open
-    } else {
-        SessionIntake::Scoped
+pub fn default_intake_for(_kind: Option<&str>, _agent_id: Option<&str>) -> SessionIntake {
+    SessionIntake::Scoped
+}
+
+pub fn same_operator_or_unset(sender: &Session, recipient: &Session) -> bool {
+    let s_op = sender
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let r_op = recipient
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (s_op, r_op) {
+        (Some(s), Some(r)) => s.eq_ignore_ascii_case(r),
+        _ => true,
     }
 }
 
@@ -193,6 +204,7 @@ pub fn in_scope(
 
     if let Some(sender_project) = effective_project(sender)
         && effective_project(recipient).as_deref() == Some(sender_project.as_str())
+        && same_operator_or_unset(sender, recipient)
     {
         return true;
     }
@@ -267,7 +279,7 @@ pub fn evaluate_intake(
                     .unwrap_or_default();
                 return IntakeDecision::Reject {
                     reason: format!(
-                        "recipient '{recipient_nickname}' has intake={} and only accepts in-scope messages{scope_note}.{host_hint} Join a shared ad-hoc room or launch a worker with `marshal launch`.",
+                        "recipient '{recipient_nickname}' has intake={} and only accepts in-scope messages{scope_note}.{host_hint} Join a shared ad-hoc room or ask the recipient to set intake=open.",
                         intake.as_str()
                     ),
                 };
@@ -394,23 +406,23 @@ mod tests {
     }
 
     #[test]
-    fn default_intake_opens_workers_and_scopes_interactive_sessions() {
-        assert_eq!(default_intake_for(Some("bg"), None), SessionIntake::Open);
+    fn default_intake_defaults_all_sessions_to_scoped() {
+        assert_eq!(default_intake_for(Some("bg"), None), SessionIntake::Scoped);
         assert_eq!(
             default_intake_for(Some("worker"), None),
-            SessionIntake::Open
+            SessionIntake::Scoped
         );
         assert_eq!(
             default_intake_for(Some("launcher"), None),
-            SessionIntake::Open
+            SessionIntake::Scoped
         );
         assert_eq!(
             default_intake_for(Some("interactive"), Some("launch-abc123")),
-            SessionIntake::Open
+            SessionIntake::Scoped
         );
         assert_eq!(
             default_intake_for(None, Some("launch-abc123")),
-            SessionIntake::Open
+            SessionIntake::Scoped
         );
         assert_eq!(
             default_intake_for(Some("interactive"), None),
@@ -421,6 +433,25 @@ mod tests {
             default_intake_for(None, Some("agent-1")),
             SessionIntake::Scoped
         );
+    }
+
+    #[test]
+    fn same_operator_or_unset_matches_case_insensitively_or_when_unset() {
+        let mut s1 = make_session("s1", "/work");
+        let mut s2 = make_session("s2", "/work");
+        assert!(same_operator_or_unset(&s1, &s2));
+
+        s1.operator = Some("nick@lucid.rocks".into());
+        assert!(same_operator_or_unset(&s1, &s2));
+
+        s2.operator = Some("   ".into());
+        assert!(same_operator_or_unset(&s1, &s2));
+
+        s2.operator = Some("NICK@lucid.rocks".into());
+        assert!(same_operator_or_unset(&s1, &s2));
+
+        s2.operator = Some("max@lucid.rocks".into());
+        assert!(!same_operator_or_unset(&s1, &s2));
     }
 
     #[test]
@@ -484,10 +515,12 @@ mod tests {
         let mut worker = make_session("worker-1", "/work/other");
         worker.kind = Some("worker".into());
         worker.host = Some(host("node-1"));
+        worker.intake = Some(SessionIntake::Open);
 
         let mut other_host_worker = make_session("worker-2", "/work/other");
         other_host_worker.kind = Some("bg".into());
         other_host_worker.host = Some(host("node-2"));
+        other_host_worker.intake = Some(SessionIntake::Open);
 
         let mut sender_as_worker = make_session("sender", "/work/alpha");
         sender_as_worker.kind = Some("worker".into());
@@ -538,7 +571,11 @@ mod tests {
             assert!(!reason.contains("nick-worker-2"), "{reason}");
             assert!(!reason.contains("nick-sender"), "{reason}");
             assert!(reason.contains("ad-hoc room"), "{reason}");
-            assert!(reason.contains("marshal launch"), "{reason}");
+            assert!(!reason.contains("marshal launch"), "{reason}");
+            assert!(
+                reason.contains("ask the recipient to set intake=open"),
+                "{reason}"
+            );
         }
 
         let same_project_sender = make_session("sender", "/work/beta");
@@ -580,6 +617,41 @@ mod tests {
             ),
             IntakeDecision::Queue
         );
+
+        // Same project but different operators => rejected under Scoped
+        let mut same_proj_diff_op_sender = make_session("sender", "/work/beta");
+        same_proj_diff_op_sender.operator = Some("nick@lucid.rocks".into());
+        recipient.intake = Some(SessionIntake::Scoped);
+        recipient.operator = Some("max@lucid.rocks".into());
+        let diff_op_ctx =
+            IntakeContext::from_messages(&sessions, &[], &[], &same_proj_diff_op_sender.id, &[]);
+        let diff_decision = evaluate_intake(
+            &same_proj_diff_op_sender,
+            &recipient,
+            DeliveryMode::Interrupt,
+            None,
+            &diff_op_ctx,
+            |id| id.0.to_string(),
+        );
+        assert!(
+            matches!(diff_decision, IntakeDecision::Reject { .. }),
+            "different operators in same project must be rejected under scoped"
+        );
+
+        // Same project with matching operator (case-insensitively) => allowed
+        same_proj_diff_op_sender.operator = Some("MAX@lucid.rocks".into());
+        assert_eq!(
+            evaluate_intake(
+                &same_proj_diff_op_sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &diff_op_ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::DeliverLive
+        );
+        recipient.operator = None;
 
         let adhoc_rooms = vec![make_room("sync-room", RoomKind::Adhoc)];
         let adhoc_members = vec![

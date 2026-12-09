@@ -61,10 +61,7 @@ export function parseSessionIntake(value?: string): SessionIntake | undefined {
   }
 }
 
-export function defaultIntake(agentId?: string, kind?: string): SessionIntake {
-  if (kind === "bg" || kind === "worker" || kind === "launcher" || agentId?.startsWith("launch-")) {
-    return "open";
-  }
+export function defaultIntake(_agentId?: string, _kind?: string): SessionIntake {
   return "scoped";
 }
 

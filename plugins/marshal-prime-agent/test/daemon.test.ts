@@ -40,7 +40,7 @@ describe("inbox pull", () => {
       command: { toRoomId: "everyone", body: "@peer fyi", responseRequired: false, delivery: "queue", asSession: "ses_1" },
     });
     assert.equal(parseSessionIntake("inbox-only"), "inbox_only");
-    assert.equal(defaultIntake("launch-123"), "open");
+    assert.equal(defaultIntake("launch-123"), "scoped");
     assert.equal(defaultIntake(undefined), "scoped");
   });
 
