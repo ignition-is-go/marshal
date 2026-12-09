@@ -1,14 +1,11 @@
 //! `marshal-shim codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]`
 //! — the Codex hook bridge, as a shim subcommand.
 //!
-//! Codex invokes this from `[hooks]` in `~/.codex/config.toml`. It reads Codex's
-//! hook JSON on stdin, forwards `session_id` + `cwd` to the marshal daemon's
-//! `/hook/*` endpoint, and emits the daemon's `<marshal_session>` /
-//! `<marshal_inbox>` block as `additionalContext` so Codex injects it into the
-//! model's turn. SessionStart surfaces the identity block; UserPromptSubmit AND
-//! the two tool-use events surface the inbox — the tool-use events let an
-//! actively-working agent pick up peer messages between tool calls, the closest
-//! Codex gets to live delivery (it has no server→model push).
+//! Codex invokes this from its hook configuration. The shim sends the thread's
+//! session ID and working directory to Marshal and returns identity and inbox
+//! content as `additionalContext`. The Codex startup hook also displays the
+//! local identity. Prompt and tool hooks refresh context between actions and
+//! display message receipts when available.
 //!
 //! Living as a SUBCOMMAND of the shim binary (rather than a shell script) makes
 //! the integration cross-platform: the same `marshal-shim` / `marshal-shim.exe`
@@ -110,9 +107,8 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let host = short_host();
     let op = operator();
     // Map the hook entry point to (daemon endpoint, Codex hook-event name). The
-    // tool-use entry points reuse the prompt-submit INBOX endpoint so an
-    // actively-working agent surfaces peer messages at tool boundaries — not only
-    // on a user prompt (Codex has no server→model push; hooks are the only inbound).
+    // tool-use entry points reuse the prompt-submit inbox endpoint to surface
+    // peer messages between tool calls during an active turn.
     let (endpoint, event) = match ep {
         "session-start" => ("session-start", "SessionStart"),
         "session-end" => ("session-end", "SessionEnd"),
@@ -149,7 +145,7 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
         .unwrap_or_default();
     let mut notices = Vec::new();
     if matches!(harness, Harness::Codex)
-        && matches!(event, "SessionStart" | "UserPromptSubmit")
+        && event == "SessionStart"
         && let Some(nickname) = context_nickname(context, sid)
     {
         let display_id: String = sid.chars().filter(|ch| !ch.is_control()).collect();

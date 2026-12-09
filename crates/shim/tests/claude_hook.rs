@@ -227,26 +227,37 @@ fn a_completed_send_receipt_does_not_wait_out_the_native_timeout_acking_inbox_ma
 }
 
 #[test]
-fn codex_shows_the_current_nickname_at_start_and_prompt_submit() {
+fn codex_shows_the_current_nickname_only_at_session_start() {
     const CONTEXT: &str = "<marshal_session nickname=\"calm-tern\" id=\"01a24219-3ab6-72c1-9ba9-df3b053bd47f\">Identity</marshal_session>\n";
     const INPUT: &str =
         r#"{"session_id":"01a24219-3ab6-72c1-9ba9-df3b053bd47f","cwd":"/tmp/proj"}"#;
+    let (base, _) = fake_hook_listener(CONTEXT);
+    let startup = run_hook_with_input(&["codex-hook", "session-start"], &base, None, INPUT);
+    assert_eq!(
+        additional_context(&startup, "SessionStart"),
+        CONTEXT.trim_end()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&startup).unwrap()["systemMessage"],
+        "Marshal · calm-tern · session 01a24219-3ab6-72c1-9ba9-df3b053bd47f"
+    );
+
     for (hook, event) in [
-        ("session-start", "SessionStart"),
         ("prompt-submit", "UserPromptSubmit"),
+        ("pre-tool-use", "PreToolUse"),
+        ("post-tool-use", "PostToolUse"),
     ] {
         let (base, _) = fake_hook_listener(CONTEXT);
         let output = run_hook_with_input(&["codex-hook", hook], &base, None, INPUT);
         assert_eq!(additional_context(&output, event), CONTEXT.trim_end());
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"],
-            "Marshal · calm-tern · session 01a24219-3ab6-72c1-9ba9-df3b053bd47f"
-        );
+        let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert!(output.get("systemMessage").is_none());
     }
+
     let (base, _) = fake_hook_listener(
         "<marshal_session nickname=\"other-tern\" id=\"other-thread\">Identity</marshal_session>",
     );
-    let output = run_hook_with_input(&["codex-hook", "prompt-submit"], &base, None, INPUT);
+    let output = run_hook_with_input(&["codex-hook", "session-start"], &base, None, INPUT);
     assert!(serde_json::from_str::<serde_json::Value>(&output).unwrap()["systemMessage"].is_null());
 }
 
