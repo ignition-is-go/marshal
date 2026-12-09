@@ -705,16 +705,20 @@ pub(crate) fn model_json(value: &Value) -> String {
 }
 
 fn tool_outcome_to_result(outcome: ToolOutcome) -> Value {
-    let text = match outcome {
-        ToolOutcome::Text(s) => s,
-        ToolOutcome::Json(v) => model_json(&v),
+    let (text, structured) = match outcome {
+        ToolOutcome::Text(s) => (s, None),
+        ToolOutcome::Json(v) => (model_json(&v), v.is_object().then_some(v)),
     };
-    serde_json::json!({
+    let mut result = serde_json::json!({
         "content": [
             { "type": "text", "text": text }
         ],
         "isError": false,
-    })
+    });
+    if let Some(structured) = structured {
+        result["structuredContent"] = structured;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -733,6 +737,7 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains(['<', '>']), "{text}");
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), room);
+        assert_eq!(result["structuredContent"], room);
     }
 
     struct EchoHandler;

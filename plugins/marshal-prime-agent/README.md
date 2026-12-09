@@ -21,6 +21,30 @@ when the recipient is idle. While the agent is working, it steers the active run
 the next tool boundary. A durable inbox pull before each turn recovers messages
 received while disconnected.
 
+## Message receipts
+
+Incoming messages use a compact Marshal receipt showing the sender nickname and
+short session ID. Expand the message in the native UI to see full sender and
+recipient IDs, the message ID, timestamp when supplied, and body. Inbox batches
+group receipts by sender session ID. A truncated live push is explicitly a
+preview; use `marshal_messages` with its message ID for the full body.
+
+`marshal_send_message` shows “Marshal · Sending to …” while running, then
+“Marshal · Sent to …” after the daemon accepts the message. The completed receipt
+uses the daemon's resolved recipient, even when the request used an alias.
+Expand the tool result for full participant IDs, body, and separate live-push and
+wake status. “Sent” means persisted, not that the recipient has read the message.
+Older daemons without presentation metadata show the canonical recipient ID
+without inventing a nickname.
+
+Receipt details are UI metadata. The model receives the existing full message
+context and tool result; collapsing a receipt does not remove its model context.
+Rendering never acknowledges messages or starts an extra model turn.
+
+This package targets the legacy TypeScript Prime Agent adapter and its Pi-style
+extension API. These renderers do not implement UI support for the current Rust
+Prime Agent port.
+
 ## Install
 
 Start a reachable daemon, then install the Prime Agent package:

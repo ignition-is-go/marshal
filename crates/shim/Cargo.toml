@@ -1,6 +1,6 @@
 [package]
 name = "marshal-shim"
-version = "0.62.10"
+version = "0.64.0"
 edition.workspace = true
 license.workspace = true
 description = "Stdio MCP shim that bridges Claude Code sessions to the marshal coordination daemon."
@@ -34,7 +34,7 @@ toml_edit = { version = "0.25.13", default-features = false, features = ["parse"
 sha2 = "0.10"
 tokio = { workspace = true }
 chrono = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 myko = { workspace = true }
 hyphae = { workspace = true }
 marshal-entities = { workspace = true }
@@ -55,6 +55,8 @@ tmux-session = { version = "=0.1.2", default-features = false, features = ["bloc
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }

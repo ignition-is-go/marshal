@@ -15,6 +15,20 @@ Where the Claude integration needs a shim **binary** (an MCP child process), a p
 
 It talks to the daemon with [`@myko/core`](https://www.npmjs.com/package/@myko/core) — the same myko client the rest of the stack uses — so there is no second source of truth for the wire protocol (the marshal command/query/event shapes live in [`src/entities.ts`](src/entities.ts), hand-mirrored from the Rust `marshal-entities` crate).
 
+## Message receipts
+
+Inbound native toasts identify Marshal, the sender nickname, and a short sender
+session ID. The send tool's result identifies the daemon's resolved recipient,
+keeps full participant IDs when supplied, and reports persistence, live-push, and
+wake separately. “Sent” means the daemon accepted the message, not that it was
+read. The original outgoing body remains available in the native tool input.
+
+OpenCode 1.17.11 does not expose a supported per-message custom transcript
+renderer to this plugin. Incoming model delivery remains on the existing prompt
+path; the toast does not create an extra user message or replace the message
+body. There is no separate persistent compact incoming transcript row or custom
+pending-send row on this surface.
+
 ## Requirements
 
 - A reachable `marshal-daemon` (see the [top-level README](../../README.md)). The plugin defaults to `ws://localhost:6155`.

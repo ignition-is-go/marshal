@@ -29,6 +29,7 @@ test("a child session_start cannot initialize a Marshal session", async () => {
       registered.push(handler);
       handlers.set(name, registered);
     },
+    registerMessageRenderer() {},
     registerTool(tool: { name: string; execute: (...args: unknown[]) => unknown }) { tools.push(tool); },
     registerCommand() {},
   };
