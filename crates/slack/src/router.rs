@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use marshal_entities::{Message, Session};
 
 use crate::ledger::LedgerState;
+use crate::roles::{RoleCatalog, RoleSpec};
 
 pub const SLACK_BODY_MAX_CHARS: usize = 3_800;
 
@@ -17,6 +18,11 @@ pub enum InboundSlackAction {
         channel: String,
         thread_ts: Option<String>,
     },
+    PostSlackReply {
+        channel: String,
+        thread_ts: Option<String>,
+        text: String,
+    },
     DirectMessage {
         target: String,
         sender_label: String,
@@ -27,6 +33,23 @@ pub enum InboundSlackAction {
         message_ts: String,
         thread_ts: String,
         bind_owner: bool,
+    },
+    DispatchRole {
+        slack_channel: String,
+        slack_ts: String,
+        slack_thread_ts: String,
+        role: String,
+        body: String,
+        sender_label: String,
+        operator_email: Option<String>,
+    },
+    TriageGoal {
+        slack_channel: String,
+        slack_ts: String,
+        slack_thread_ts: String,
+        body: String,
+        sender_label: String,
+        operator_email: Option<String>,
     },
     BroadcastRoom {
         room_name: String,
@@ -101,12 +124,29 @@ pub fn parse_target_and_body(text: &str) -> Option<(&str, &str)> {
     Some((target, body))
 }
 
+pub fn parse_role_and_body<'a>(
+    text: &'a str,
+    catalog: &'a RoleCatalog,
+) -> Option<(&'a str, &'a RoleSpec, &'a str)> {
+    let trimmed = text.trim();
+    let mut parts = trimmed.splitn(2, |c: char| c.is_whitespace());
+    let first = parts.next()?.trim();
+    let rest = parts.next().map(|s| s.trim()).unwrap_or("");
+    if let Some(spec) = catalog.get_role(first) {
+        Some((first, spec, rest))
+    } else {
+        None
+    }
+}
+
 pub fn route_inbound_slack(
     event: &SlackIncomingEvent<'_>,
     sender_label: &str,
+    operator_email: Option<&str>,
     allowed_channels: &HashSet<String>,
     ledger: &LedgerState,
     room_prefix: &str,
+    catalog: &RoleCatalog,
 ) -> InboundSlackAction {
     if event.bot_id.is_some() || event.subtype.is_some() {
         return InboundSlackAction::Ignore;
@@ -132,17 +172,27 @@ pub fn route_inbound_slack(
 
     let existing_thread = ledger.lookup_slack_thread(event.channel, effective_thread_ts);
 
-    if is_dm {
+    // Owned thread follow-ups bypass triage and route directly via ledger lookup!
+    if let Some(thread) = existing_thread
+        && let Some(ref owner) = thread.owner_session_id
+    {
         if stripped.eq_ignore_ascii_case("roster") {
             return InboundSlackAction::ReplyRoster {
                 channel: event.channel.to_string(),
-                thread_ts: event.thread_ts.map(|s| s.to_string()),
+                thread_ts: Some(effective_thread_ts.to_string()),
+            };
+        }
+        if stripped.eq_ignore_ascii_case("roles") {
+            return InboundSlackAction::PostSlackReply {
+                channel: event.channel.to_string(),
+                thread_ts: Some(effective_thread_ts.to_string()),
+                text: catalog.format_roles(),
             };
         }
         if stripped.eq_ignore_ascii_case("help") {
             return InboundSlackAction::ReplyHelp {
                 channel: event.channel.to_string(),
-                thread_ts: event.thread_ts.map(|s| s.to_string()),
+                thread_ts: Some(effective_thread_ts.to_string()),
             };
         }
         if let Some((target, body)) = parse_target_and_body(stripped) {
@@ -150,43 +200,42 @@ pub fn route_inbound_slack(
                 target: target.to_string(),
                 sender_label: sender_label.to_string(),
                 body: body.to_string(),
-                thread_id,
-                reply_to: existing_thread.and_then(|t| t.last_marshal_message_id.clone()),
-                channel: event.channel.to_string(),
-                message_ts: event.ts.to_string(),
-                thread_ts: effective_thread_ts.to_string(),
-                bind_owner: true,
-            };
-        }
-        if let Some(thread) = existing_thread
-            && let Some(ref owner) = thread.owner_session_id
-        {
-            return InboundSlackAction::DirectMessage {
-                target: owner.clone(),
-                sender_label: sender_label.to_string(),
-                body: stripped.to_string(),
                 thread_id,
                 reply_to: thread.last_marshal_message_id.clone(),
                 channel: event.channel.to_string(),
                 message_ts: event.ts.to_string(),
                 thread_ts: effective_thread_ts.to_string(),
-                bind_owner: false,
+                bind_owner: true,
             };
         }
-        return InboundSlackAction::ReplyHelp {
+        return InboundSlackAction::DirectMessage {
+            target: owner.clone(),
+            sender_label: sender_label.to_string(),
+            body: stripped.to_string(),
+            thread_id,
+            reply_to: thread.last_marshal_message_id.clone(),
             channel: event.channel.to_string(),
-            thread_ts: event.thread_ts.map(|s| s.to_string()),
+            message_ts: event.ts.to_string(),
+            thread_ts: effective_thread_ts.to_string(),
+            bind_owner: false,
         };
     }
 
-    if had_mention {
+    if is_dm || had_mention {
         if stripped.eq_ignore_ascii_case("roster") {
             return InboundSlackAction::ReplyRoster {
                 channel: event.channel.to_string(),
                 thread_ts: Some(effective_thread_ts.to_string()),
             };
         }
-        if stripped.eq_ignore_ascii_case("help") {
+        if stripped.eq_ignore_ascii_case("roles") {
+            return InboundSlackAction::PostSlackReply {
+                channel: event.channel.to_string(),
+                thread_ts: Some(effective_thread_ts.to_string()),
+                text: catalog.format_roles(),
+            };
+        }
+        if stripped.eq_ignore_ascii_case("help") || stripped.is_empty() {
             return InboundSlackAction::ReplyHelp {
                 channel: event.channel.to_string(),
                 thread_ts: Some(effective_thread_ts.to_string()),
@@ -203,6 +252,54 @@ pub fn route_inbound_slack(
                 message_ts: event.ts.to_string(),
                 thread_ts: effective_thread_ts.to_string(),
                 bind_owner: true,
+            };
+        }
+
+        // Direct role entry point: <role> <body>
+        if let Some((_, spec, body)) = parse_role_and_body(stripped, catalog) {
+            return InboundSlackAction::DispatchRole {
+                slack_channel: event.channel.to_string(),
+                slack_ts: event.ts.to_string(),
+                slack_thread_ts: effective_thread_ts.to_string(),
+                role: spec.name.clone(),
+                body: body.to_string(),
+                sender_label: sender_label.to_string(),
+                operator_email: operator_email.map(|s| s.to_string()),
+            };
+        }
+
+        // Bare @Pulse <body> (or bare DM in unowned thread):
+        // 1. Channel default role
+        if let Some(default_role_key) = catalog.channel_defaults.get(event.channel)
+            && let Some(spec) = catalog.get_role(default_role_key)
+        {
+            return InboundSlackAction::DispatchRole {
+                slack_channel: event.channel.to_string(),
+                slack_ts: event.ts.to_string(),
+                slack_thread_ts: effective_thread_ts.to_string(),
+                role: spec.name.clone(),
+                body: stripped.to_string(),
+                sender_label: sender_label.to_string(),
+                operator_email: operator_email.map(|s| s.to_string()),
+            };
+        }
+
+        // 2. Triage goal
+        if catalog.coordinator.is_some() || !catalog.roles.is_empty() {
+            return InboundSlackAction::TriageGoal {
+                slack_channel: event.channel.to_string(),
+                slack_ts: event.ts.to_string(),
+                slack_thread_ts: effective_thread_ts.to_string(),
+                body: stripped.to_string(),
+                sender_label: sender_label.to_string(),
+                operator_email: operator_email.map(|s| s.to_string()),
+            };
+        }
+
+        if is_dm {
+            return InboundSlackAction::ReplyHelp {
+                channel: event.channel.to_string(),
+                thread_ts: Some(effective_thread_ts.to_string()),
             };
         }
 
@@ -220,22 +317,6 @@ pub fn route_inbound_slack(
             channel: event.channel.to_string(),
             message_ts: event.ts.to_string(),
             thread_ts: effective_thread_ts.to_string(),
-        };
-    }
-
-    if let Some(thread) = existing_thread
-        && let Some(ref owner) = thread.owner_session_id
-    {
-        return InboundSlackAction::DirectMessage {
-            target: owner.clone(),
-            sender_label: sender_label.to_string(),
-            body: stripped.to_string(),
-            thread_id,
-            reply_to: thread.last_marshal_message_id.clone(),
-            channel: event.channel.to_string(),
-            message_ts: event.ts.to_string(),
-            thread_ts: effective_thread_ts.to_string(),
-            bind_owner: false,
         };
     }
 
@@ -409,13 +490,22 @@ pub fn format_roster(
     lines.join("\n")
 }
 
-pub fn format_help() -> String {
-    "*Pulse (Marshal Slack Bridge)*\n\
+pub fn format_help(catalog: &RoleCatalog) -> String {
+    let mut help = "*Pulse (Marshal Slack Bridge)*\n\
     • `@Pulse roster` or `/pulse roster`: List live active sessions\n\
+    • `@Pulse roles` or `/pulse roles`: List configured specialist and coordinator roles\n\
     • `@Pulse help` or `/pulse help`: Show this help message\n\
+    • `@Pulse <role> <task>` or `/pulse <role> <task>`: Dispatch work directly to a specialist role\n\
     • `@Pulse @<target> <message>`: Send a direct message to a session by nickname or ID\n\
     • Reply in an active agent thread to continue the conversation."
-        .to_string()
+        .to_string();
+
+    if catalog.coordinator.is_some() || !catalog.roles.is_empty() {
+        help.push_str("\n\n");
+        help.push_str(&catalog.format_roles());
+    }
+
+    help
 }
 
 #[cfg(test)]
@@ -451,6 +541,7 @@ mod tests {
     fn test_inbound_ignore_bot_and_subtypes() {
         let allowed: HashSet<String> = ["C100".into()].into_iter().collect();
         let ledger = LedgerState::default();
+        let catalog = RoleCatalog::default();
 
         let event = SlackIncomingEvent {
             bot_user_id: "UBOT",
@@ -466,7 +557,15 @@ mod tests {
             is_mention: false,
         };
         assert_eq!(
-            route_inbound_slack(&event, "user@test.com", &allowed, &ledger, "slack-"),
+            route_inbound_slack(
+                &event,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
             InboundSlackAction::Ignore
         );
 
@@ -484,7 +583,15 @@ mod tests {
             is_mention: false,
         };
         assert_eq!(
-            route_inbound_slack(&event_bot, "user@test.com", &allowed, &ledger, "slack-"),
+            route_inbound_slack(
+                &event_bot,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
             InboundSlackAction::Ignore
         );
     }
@@ -493,6 +600,7 @@ mod tests {
     fn test_inbound_unmentioned_public_channel_ignored() {
         let allowed: HashSet<String> = ["C100".into()].into_iter().collect();
         let ledger = LedgerState::default();
+        let catalog = RoleCatalog::default();
 
         let event = SlackIncomingEvent {
             bot_user_id: "UBOT",
@@ -508,7 +616,15 @@ mod tests {
             is_mention: false,
         };
         assert_eq!(
-            route_inbound_slack(&event, "user@test.com", &allowed, &ledger, "slack-"),
+            route_inbound_slack(
+                &event,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
             InboundSlackAction::Ignore
         );
     }
@@ -517,6 +633,7 @@ mod tests {
     fn test_inbound_mention_roster_and_direct() {
         let allowed: HashSet<String> = ["C100".into()].into_iter().collect();
         let ledger = LedgerState::default();
+        let catalog = RoleCatalog::default();
 
         let event_roster = SlackIncomingEvent {
             bot_user_id: "UBOT",
@@ -532,7 +649,15 @@ mod tests {
             is_mention: true,
         };
         assert_eq!(
-            route_inbound_slack(&event_roster, "user@test.com", &allowed, &ledger, "slack-"),
+            route_inbound_slack(
+                &event_roster,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
             InboundSlackAction::ReplyRoster {
                 channel: "C100".into(),
                 thread_ts: Some("100.1".into()),
@@ -553,7 +678,15 @@ mod tests {
             is_mention: true,
         };
         assert_eq!(
-            route_inbound_slack(&event_direct, "user@test.com", &allowed, &ledger, "slack-"),
+            route_inbound_slack(
+                &event_direct,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
             InboundSlackAction::DirectMessage {
                 target: "alpha".into(),
                 sender_label: "user@test.com".into(),
@@ -572,12 +705,14 @@ mod tests {
     fn test_inbound_owned_thread_followup() {
         let allowed: HashSet<String> = ["C100".into()].into_iter().collect();
         let mut ledger = LedgerState::default();
+        let catalog = RoleCatalog::default();
         ledger.bind_thread(
             "C100".into(),
             "100.2".into(),
             "slack:C100:100.2".into(),
             Some("sess-alpha".into()),
             false,
+            None,
         );
 
         let event_followup = SlackIncomingEvent {
@@ -597,9 +732,11 @@ mod tests {
             route_inbound_slack(
                 &event_followup,
                 "user@test.com",
+                None,
                 &allowed,
                 &ledger,
-                "slack-"
+                "slack-",
+                &catalog
             ),
             InboundSlackAction::DirectMessage {
                 target: "sess-alpha".into(),
@@ -616,6 +753,193 @@ mod tests {
     }
 
     #[test]
+    fn test_inbound_roles_and_dispatch() {
+        use crate::roles::RoleTarget;
+        use std::collections::BTreeMap;
+
+        let allowed: HashSet<String> = ["C100".into(), "C_DEV".into()].into_iter().collect();
+        let ledger = LedgerState::default();
+
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "infra".into(),
+            RoleSpec {
+                name: "infra".into(),
+                description: "Infrastructure automation".into(),
+                display_name: Some("Pulse · Infra".into()),
+                icon_emoji: Some(":wrench:".into()),
+                target: RoleTarget::OpenSession {
+                    match_project: None,
+                    match_host: None,
+                    match_nickname: None,
+                },
+            },
+        );
+
+        let coordinator = Some(RoleSpec {
+            name: "coordinator".into(),
+            description: "Thread coordinator".into(),
+            display_name: Some("Pulse Coordinator".into()),
+            icon_emoji: Some(":brain:".into()),
+            target: RoleTarget::OpenSession {
+                match_project: None,
+                match_host: None,
+                match_nickname: None,
+            },
+        });
+
+        let mut channel_defaults = std::collections::HashMap::new();
+        channel_defaults.insert("C_DEV".into(), "infra".into());
+
+        let catalog = RoleCatalog {
+            coordinator,
+            roles,
+            channel_defaults,
+        };
+
+        // 1. "@Pulse roles"
+        let event_roles = SlackIncomingEvent {
+            bot_user_id: "UBOT",
+            event_type: "app_mention",
+            user: Some("UUSER"),
+            bot_id: None,
+            subtype: None,
+            text: "<@UBOT> roles",
+            channel: "C100",
+            channel_type: Some("channel"),
+            ts: "100.1",
+            thread_ts: None,
+            is_mention: true,
+        };
+        assert_eq!(
+            route_inbound_slack(
+                &event_roles,
+                "user@test.com",
+                None,
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
+            InboundSlackAction::PostSlackReply {
+                channel: "C100".into(),
+                thread_ts: Some("100.1".into()),
+                text: catalog.format_roles(),
+            }
+        );
+
+        // 2. Direct role call: "@Pulse infra restart staging"
+        let event_role_call = SlackIncomingEvent {
+            bot_user_id: "UBOT",
+            event_type: "app_mention",
+            user: Some("UUSER"),
+            bot_id: None,
+            subtype: None,
+            text: "<@UBOT> infra restart staging",
+            channel: "C100",
+            channel_type: Some("channel"),
+            ts: "100.2",
+            thread_ts: None,
+            is_mention: true,
+        };
+        assert_eq!(
+            route_inbound_slack(
+                &event_role_call,
+                "user@test.com",
+                Some("operator@test.com"),
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
+            InboundSlackAction::DispatchRole {
+                slack_channel: "C100".into(),
+                slack_ts: "100.2".into(),
+                slack_thread_ts: "100.2".into(),
+                role: "infra".into(),
+                body: "restart staging".into(),
+                sender_label: "user@test.com".into(),
+                operator_email: Some("operator@test.com".into()),
+            }
+        );
+
+        // 3. Channel default role in C_DEV: "@Pulse please help"
+        let event_channel_default = SlackIncomingEvent {
+            bot_user_id: "UBOT",
+            event_type: "app_mention",
+            user: Some("UUSER"),
+            bot_id: None,
+            subtype: None,
+            text: "<@UBOT> please help",
+            channel: "C_DEV",
+            channel_type: Some("channel"),
+            ts: "100.3",
+            thread_ts: None,
+            is_mention: true,
+        };
+        assert_eq!(
+            route_inbound_slack(
+                &event_channel_default,
+                "user@test.com",
+                Some("operator@test.com"),
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
+            InboundSlackAction::DispatchRole {
+                slack_channel: "C_DEV".into(),
+                slack_ts: "100.3".into(),
+                slack_thread_ts: "100.3".into(),
+                role: "infra".into(),
+                body: "please help".into(),
+                sender_label: "user@test.com".into(),
+                operator_email: Some("operator@test.com".into()),
+            }
+        );
+
+        // 4. Open-ended goal in C100 (no channel default): "@Pulse fix HRLV stalls" -> TriageGoal
+        let event_triage = SlackIncomingEvent {
+            bot_user_id: "UBOT",
+            event_type: "app_mention",
+            user: Some("UUSER"),
+            bot_id: None,
+            subtype: None,
+            text: "<@UBOT> fix HRLV stalls",
+            channel: "C100",
+            channel_type: Some("channel"),
+            ts: "100.4",
+            thread_ts: None,
+            is_mention: true,
+        };
+        assert_eq!(
+            route_inbound_slack(
+                &event_triage,
+                "user@test.com",
+                Some("operator@test.com"),
+                &allowed,
+                &ledger,
+                "slack-",
+                &catalog
+            ),
+            InboundSlackAction::TriageGoal {
+                slack_channel: "C100".into(),
+                slack_ts: "100.4".into(),
+                slack_thread_ts: "100.4".into(),
+                body: "fix HRLV stalls".into(),
+                sender_label: "user@test.com".into(),
+                operator_email: Some("operator@test.com".into()),
+            }
+        );
+
+        // 5. Help formatting includes catalog
+        let help_text = format_help(&catalog);
+        assert!(help_text.contains("roles"));
+        assert!(help_text.contains("<role> <task>"));
+        assert!(help_text.contains("Pulse · Infra"));
+    }
+
+    #[test]
     fn test_outbound_routing() {
         let mut ledger = LedgerState::default();
         ledger.bind_channel("C100".into(), "room-slack-c100".into(), "slack-c100".into());
@@ -625,6 +949,7 @@ mod tests {
             "slack:C100:100.2".into(),
             Some("sess-alpha".into()),
             false,
+            None,
         );
 
         let msg_operator = Message {

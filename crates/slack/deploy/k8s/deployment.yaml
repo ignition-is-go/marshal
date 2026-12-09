@@ -43,6 +43,10 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /var/lib/marshal-slack
+            # If using MARSHAL_SLACK_ROLES_FILE from a ConfigMap:
+            # - name: roles-config
+            #   mountPath: /etc/marshal-slack
+            #   readOnly: true
           resources:
             requests:
               cpu: 10m
@@ -53,3 +57,6 @@ spec:
       volumes:
         - name: state
           emptyDir: {}
+        # - name: roles-config
+        #   configMap:
+        #     name: marshal-slack-roles

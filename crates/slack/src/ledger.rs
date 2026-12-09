@@ -22,6 +22,8 @@ pub struct ThreadBinding {
     pub last_marshal_message_id: Option<String>,
     #[serde(default)]
     pub is_dm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,7 @@ impl LedgerState {
         marshal_thread_id: String,
         owner_session_id: Option<String>,
         is_dm: bool,
+        role: Option<String>,
     ) {
         let key = thread_key(&slack_channel_id, &slack_thread_ts);
         self.threads.insert(
@@ -95,6 +98,7 @@ impl LedgerState {
                 owner_session_id,
                 last_marshal_message_id: None,
                 is_dm,
+                role,
             },
         );
         self.marshal_thread_index
@@ -165,6 +169,7 @@ mod tests {
             "slack:C123:1700000000.000100".into(),
             Some("sess-agent".into()),
             false,
+            Some("infra".into()),
         );
         state.save(&ledger_path).unwrap();
 
@@ -179,6 +184,27 @@ mod tests {
             .lookup_slack_thread("C123", "1700000000.000100")
             .unwrap();
         assert_eq!(binding.owner_session_id.as_deref(), Some("sess-agent"));
+        assert_eq!(binding.role.as_deref(), Some("infra"));
+    }
+
+    #[test]
+    fn test_backward_compatibility_without_role() {
+        let legacy_json = r#"{
+            "threads": {
+                "C123:1700000000.000100": {
+                    "marshal_thread_id": "slack:C123:1700000000.000100",
+                    "owner_session_id": "sess-old",
+                    "is_dm": false
+                }
+            }
+        }"#;
+
+        let state: LedgerState = serde_json::from_str(legacy_json).unwrap();
+        let binding = state
+            .lookup_slack_thread("C123", "1700000000.000100")
+            .unwrap();
+        assert_eq!(binding.role, None);
+        assert_eq!(binding.owner_session_id.as_deref(), Some("sess-old"));
     }
 
     #[test]

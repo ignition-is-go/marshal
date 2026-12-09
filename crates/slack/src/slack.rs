@@ -30,6 +30,13 @@ pub struct SocketEnvelope {
     pub accepts_response_payload: Option<bool>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlackPersona {
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct SlackClient {
     client: reqwest::Client,
@@ -281,6 +288,17 @@ impl SlackClient {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<String> {
+        self.post_message_with_persona(channel, thread_ts, text, None)
+            .await
+    }
+
+    pub async fn post_message_with_persona(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        text: &str,
+        persona: Option<&SlackPersona>,
+    ) -> Result<String> {
         let url = format!("{}/chat.postMessage", self.api_base);
         let mut payload = serde_json::json!({
             "channel": channel,
@@ -289,6 +307,13 @@ impl SlackClient {
 
         if let Some(ts) = thread_ts {
             payload["thread_ts"] = serde_json::Value::String(ts.to_string());
+        }
+
+        if let Some(p) = persona {
+            payload["username"] = serde_json::Value::String(p.username.clone());
+            if let Some(ref emoji) = p.icon_emoji {
+                payload["icon_emoji"] = serde_json::Value::String(emoji.clone());
+            }
         }
 
         let resp = self
@@ -397,5 +422,54 @@ mod tests {
             urlencoding::encode("user@example.com"),
             "user%40example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn test_post_message_with_persona() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+
+            assert!(req.contains(r#""username":"Pulse · Infra""#));
+            assert!(req.contains(r#""icon_emoji":":wrench:""#));
+            assert!(req.contains(r#""text":"Starting build""#));
+
+            let resp = serde_json::json!({
+                "ok": true,
+                "ts": "123456.789"
+            });
+            let bytes = serde_json::to_vec(&resp).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        });
+
+        let client = SlackClient::new(
+            format!("http://{addr}"),
+            "xoxb-test".into(),
+            "xapp-test".into(),
+        );
+
+        let persona = SlackPersona {
+            username: "Pulse · Infra".into(),
+            icon_emoji: Some(":wrench:".into()),
+        };
+
+        let ts = client
+            .post_message_with_persona("C123", Some("123.456"), "Starting build", Some(&persona))
+            .await
+            .unwrap();
+        assert_eq!(ts, "123456.789");
     }
 }

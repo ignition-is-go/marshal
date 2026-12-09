@@ -28,10 +28,75 @@ cargo run --bin marshal-slack
 
 Once running:
 - Mention `@Pulse roster` or run `/pulse roster` in an allowlisted channel to view active sessions.
+- Mention `@Pulse roles` or run `/pulse roles` to list configured specialist and coordinator roles.
+- Mention `@Pulse <role> <task>` (or `/pulse <role> <task>`) to dispatch work directly to a specialist role (e.g. `@Pulse infra restart staging`).
 - Mention `@Pulse @<nickname> <message>` to route a direct message to a session.
+- Mention `@Pulse <open-ended goal>` in an unowned thread to trigger stateless one-shot triage, launching a per-thread coordinator or routing to the appropriate specialist role.
 - Reply in any thread where Pulse posted to continue the conversation with that agent.
 
-## 3. Deploy to Kubernetes
+## 3. Role Catalog & Managed Launches
+
+`marshal-slack` supports role-based routing and automated worker provisioning via `pulse-agents`.
+
+### Role Catalog Configuration (`MARSHAL_SLACK_ROLES_FILE`)
+
+Point `MARSHAL_SLACK_ROLES_FILE` to a JSON catalog file defining roles, target execution environments, personas, and channel defaults:
+
+```json
+{
+  "coordinator": {
+    "name": "coordinator",
+    "description": "Per-thread coordinator for multi-step tasks",
+    "display_name": "Pulse Coordinator",
+    "icon_emoji": ":brain:",
+    "target": {
+      "kind": "managed_preset",
+      "environment_id": "env-datacenter-us-east-1",
+      "preset_id": "coordinator-v1",
+      "workspace": { "provider": "session" }
+    }
+  },
+  "roles": {
+    "infra": {
+      "name": "infra",
+      "description": "Infrastructure automation and deployments",
+      "display_name": "Pulse · Infra",
+      "icon_emoji": ":wrench:",
+      "target": {
+        "kind": "managed_preset",
+        "environment_id": "env-datacenter-us-east-1",
+        "preset_id": "infra-agent-v1",
+        "workspace": { "provider": "session" }
+      }
+    },
+    "review": {
+      "name": "review",
+      "description": "Code review and PR verification",
+      "display_name": "Pulse · Review",
+      "icon_emoji": ":mag:",
+      "target": {
+        "kind": "open_session",
+        "match_project": "pulse"
+      }
+    }
+  },
+  "channel_defaults": {
+    "C0123456789": "infra"
+  }
+}
+```
+
+### Role Targets
+- `managed_preset`: Provisions a fresh agent session via `pulse-agents-control-plane` using the specified `environment_id` and `preset_id`. When `PULSE_CONSOLE_BASE_URL` is configured, launch notifications include a direct link to the web console.
+- `open_session`: Matches an existing live session registered on the Marshal mesh with open intake policy matching optional project, host, or nickname filters.
+
+### Per-Role Personas (`chat:write.customize`)
+With the `chat:write.customize` bot scope enabled in the Slack app manifest, `marshal-slack` overrides the message sender username and emoji per-role (e.g. `Pulse · Infra` with `:wrench:`), making it immediately clear in Slack which specialist role is speaking.
+
+### Stateless One-Shot Triage
+When an operator provides an open-ended goal without naming a specific role (e.g. `@Pulse investigate memory leaks on host-3`), `marshal-slack` optionally calls a stateless triage LLM (`MARSHAL_SLACK_TRIAGE_URL`). The triage endpoint classifies the task into a single specialist role, routes to the per-thread coordinator with role catalog context, or asks clarifying questions without launching workers. If triage is unconfigured or unavailable, it falls back cleanly to the configured coordinator or sole role.
+
+## 4. Deploy to Kubernetes
 
 Deploy `marshal-slack` as a single-replica Deployment using the Kustomize base in `crates/slack/deploy/k8s/`.
 

@@ -32,3 +32,11 @@ spec:
       ports:
         - protocol: TCP
           port: 6155
+    # If PULSE_AGENTS_URL or MARSHAL_SLACK_TRIAGE_URL connects to in-cluster services on HTTP:
+    # - to:
+    #     - podSelector:
+    #         matchLabels:
+    #           app.kubernetes.io/name: pulse-agents-control-plane
+    #   ports:
+    #     - protocol: TCP
+    #       port: 8080

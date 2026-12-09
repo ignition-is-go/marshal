@@ -21,11 +21,37 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::config::Config;
 use crate::ledger::LedgerState;
+use crate::pulse_agents::PulseAgentsClient;
+use crate::roles::RoleCatalog;
 use crate::router::{
     self, InboundSlackAction, OutboundSlackAction, SlackIncomingEvent, format_help,
     format_human_sender, format_roster,
 };
-use crate::slack::{SlackClient, SocketEnvelope, make_ack_payload};
+use crate::slack::{SlackClient, SlackPersona, SocketEnvelope, make_ack_payload};
+use crate::triage::TriageClient;
+
+#[derive(Clone, Debug)]
+pub struct RoleDispatchRequest {
+    pub channel: String,
+    pub ts: String,
+    pub thread_ts: String,
+    pub role: String,
+    pub body: String,
+    pub sender_label: String,
+    pub operator_email: Option<String>,
+    pub is_dm: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TriageGoalRequest {
+    pub channel: String,
+    pub ts: String,
+    pub thread_ts: String,
+    pub body: String,
+    pub sender_label: String,
+    pub operator_email: Option<String>,
+    pub is_dm: bool,
+}
 
 pub struct BridgeRunner {
     pub config: Config,
@@ -36,6 +62,9 @@ pub struct BridgeRunner {
     pub sessions_store: Arc<RwLock<Vec<Session>>>,
     pub nicknames_store: Arc<RwLock<HashMap<String, String>>>,
     pub started_at: i64,
+    pub catalog: Arc<RoleCatalog>,
+    pub pulse_agents_client: Option<PulseAgentsClient>,
+    pub triage_client: Option<TriageClient>,
 }
 
 impl BridgeRunner {
@@ -44,6 +73,30 @@ impl BridgeRunner {
         let ledger_path = config.state_dir.join("ledger.json");
         let ledger_state = LedgerState::load(&ledger_path)?;
         let ledger = Arc::new(Mutex::new(ledger_state));
+
+        let catalog = if let Some(ref path) = config.roles_file {
+            RoleCatalog::from_json_file(path)?
+        } else {
+            RoleCatalog::default()
+        };
+        let catalog = Arc::new(catalog);
+
+        let pulse_agents_client = config.pulse_agents_url.as_ref().map(|url| {
+            PulseAgentsClient::new(
+                url.clone(),
+                config.pulse_agents_auth_token.clone(),
+                config.pulse_console_base_url.clone(),
+                Duration::from_secs(config.launch_timeout_secs),
+            )
+        });
+
+        let triage_client = config.triage_url.as_ref().map(|url| {
+            TriageClient::new(
+                url.clone(),
+                config.triage_api_key.clone(),
+                config.triage_model.clone(),
+            )
+        });
 
         let slack_client = SlackClient::new(
             config.slack_api_base.clone(),
@@ -159,6 +212,9 @@ impl BridgeRunner {
             sessions_store,
             nicknames_store,
             started_at,
+            catalog,
+            pulse_agents_client,
+            triage_client,
         });
 
         runner.join_configured_channels().await;
@@ -306,7 +362,7 @@ impl BridgeRunner {
     }
 
     async fn handle_socket_stream<S>(
-        &self,
+        self: &Arc<Self>,
         stream: S,
         bot_user_id: &str,
         shutdown_rx: &mut broadcast::Receiver<()>,
@@ -364,7 +420,7 @@ impl BridgeRunner {
         Ok(false)
     }
 
-    async fn process_envelope(&self, envelope: SocketEnvelope, bot_user_id: &str) {
+    async fn process_envelope(self: &Arc<Self>, envelope: SocketEnvelope, bot_user_id: &str) {
         match envelope.envelope_type.as_str() {
             "events_api" => {
                 let event = &envelope.payload["event"];
@@ -383,15 +439,12 @@ impl BridgeRunner {
                 let thread_ts = event.get("thread_ts").and_then(|v| v.as_str());
 
                 let is_mention = event_type == "app_mention";
-                let sender_label = if let Some(uid) = user {
-                    self.slack_client
-                        .user_email(uid)
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| uid.to_string())
+                let (sender_label, operator_email) = if let Some(uid) = user {
+                    let email = self.slack_client.user_email(uid).await.ok().flatten();
+                    let label = email.clone().unwrap_or_else(|| uid.to_string());
+                    (label, email)
                 } else {
-                    "unknown".to_string()
+                    ("unknown".to_string(), None)
                 };
 
                 let incoming = SlackIncomingEvent {
@@ -413,9 +466,11 @@ impl BridgeRunner {
                     router::route_inbound_slack(
                         &incoming,
                         &sender_label,
+                        operator_email.as_deref(),
                         &self.config.allowed_channels,
                         &ledger,
                         &self.config.room_prefix,
+                        &self.catalog,
                     )
                 };
 
@@ -443,12 +498,9 @@ impl BridgeRunner {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                let sender_label = self
-                    .slack_client
-                    .user_email(user_id)
-                    .await
-                    .ok()
-                    .flatten()
+                let operator_email = self.slack_client.user_email(user_id).await.ok().flatten();
+                let sender_label = operator_email
+                    .clone()
                     .unwrap_or_else(|| user_id.to_string());
 
                 if text.eq_ignore_ascii_case("roster") {
@@ -467,10 +519,15 @@ impl BridgeRunner {
                         .slack_client
                         .post_message(channel, None, &roster_text)
                         .await;
+                } else if text.eq_ignore_ascii_case("roles") {
+                    let _ = self
+                        .slack_client
+                        .post_message(channel, None, &self.catalog.format_roles())
+                        .await;
                 } else if text.eq_ignore_ascii_case("help") || text.is_empty() {
                     let _ = self
                         .slack_client
-                        .post_message(channel, None, &format_help())
+                        .post_message(channel, None, &format_help(&self.catalog))
                         .await;
                 } else if text.starts_with('@')
                     && let Some((target, body)) = router::parse_target_and_body(text)
@@ -489,6 +546,51 @@ impl BridgeRunner {
                         bind_owner: true,
                     };
                     self.execute_inbound_action(action, false).await;
+                } else if let Some((_, spec, body)) =
+                    router::parse_role_and_body(text, &self.catalog)
+                {
+                    let now_ts = chrono::Utc::now().timestamp_millis().to_string();
+                    let action = InboundSlackAction::DispatchRole {
+                        slack_channel: channel.to_string(),
+                        slack_ts: now_ts.clone(),
+                        slack_thread_ts: now_ts,
+                        role: spec.name.clone(),
+                        body: body.to_string(),
+                        sender_label,
+                        operator_email,
+                    };
+                    self.execute_inbound_action(action, false).await;
+                } else {
+                    let now_ts = chrono::Utc::now().timestamp_millis().to_string();
+                    if let Some(default_role_key) = self.catalog.channel_defaults.get(channel)
+                        && let Some(spec) = self.catalog.get_role(default_role_key)
+                    {
+                        let action = InboundSlackAction::DispatchRole {
+                            slack_channel: channel.to_string(),
+                            slack_ts: now_ts.clone(),
+                            slack_thread_ts: now_ts,
+                            role: spec.name.clone(),
+                            body: text.to_string(),
+                            sender_label,
+                            operator_email,
+                        };
+                        self.execute_inbound_action(action, false).await;
+                    } else if self.catalog.coordinator.is_some() || !self.catalog.roles.is_empty() {
+                        let action = InboundSlackAction::TriageGoal {
+                            slack_channel: channel.to_string(),
+                            slack_ts: now_ts.clone(),
+                            slack_thread_ts: now_ts,
+                            body: text.to_string(),
+                            sender_label,
+                            operator_email,
+                        };
+                        self.execute_inbound_action(action, false).await;
+                    } else {
+                        let _ = self
+                            .slack_client
+                            .post_message(channel, None, &format_help(&self.catalog))
+                            .await;
+                    }
                 }
             }
             "disconnect" => {
@@ -498,13 +600,13 @@ impl BridgeRunner {
         }
     }
 
-    async fn execute_inbound_action(&self, action: InboundSlackAction, is_dm: bool) {
+    async fn execute_inbound_action(self: &Arc<Self>, action: InboundSlackAction, is_dm: bool) {
         match action {
             InboundSlackAction::Ignore => {}
             InboundSlackAction::ReplyHelp { channel, thread_ts } => {
                 let _ = self
                     .slack_client
-                    .post_message(&channel, thread_ts.as_deref(), &format_help())
+                    .post_message(&channel, thread_ts.as_deref(), &format_help(&self.catalog))
                     .await;
             }
             InboundSlackAction::ReplyRoster { channel, thread_ts } => {
@@ -519,6 +621,16 @@ impl BridgeRunner {
                     .map(|n| n.clone())
                     .unwrap_or_default();
                 let text = format_roster(&sessions, &nicks);
+                let _ = self
+                    .slack_client
+                    .post_message(&channel, thread_ts.as_deref(), &text)
+                    .await;
+            }
+            InboundSlackAction::PostSlackReply {
+                channel,
+                thread_ts,
+                text,
+            } => {
                 let _ = self
                     .slack_client
                     .post_message(&channel, thread_ts.as_deref(), &text)
@@ -587,6 +699,7 @@ impl BridgeRunner {
                                 thread_id,
                                 Some(resolved_id),
                                 is_dm,
+                                None,
                             );
                             let _ = ledger.save(&self.ledger_path);
                         }
@@ -599,6 +712,52 @@ impl BridgeRunner {
                             .await;
                     }
                 }
+            }
+            InboundSlackAction::DispatchRole {
+                slack_channel,
+                slack_ts,
+                slack_thread_ts,
+                role,
+                body,
+                sender_label,
+                operator_email,
+            } => {
+                let runner = Arc::clone(self);
+                let req = RoleDispatchRequest {
+                    channel: slack_channel,
+                    ts: slack_ts,
+                    thread_ts: slack_thread_ts,
+                    role,
+                    body,
+                    sender_label,
+                    operator_email,
+                    is_dm,
+                };
+                tokio::spawn(async move {
+                    runner.handle_dispatch_role(req).await;
+                });
+            }
+            InboundSlackAction::TriageGoal {
+                slack_channel,
+                slack_ts,
+                slack_thread_ts,
+                body,
+                sender_label,
+                operator_email,
+            } => {
+                let runner = Arc::clone(self);
+                let req = TriageGoalRequest {
+                    channel: slack_channel,
+                    ts: slack_ts,
+                    thread_ts: slack_thread_ts,
+                    body,
+                    sender_label,
+                    operator_email,
+                    is_dm,
+                };
+                tokio::spawn(async move {
+                    runner.handle_triage_goal(req).await;
+                });
             }
             InboundSlackAction::BroadcastRoom {
                 room_name,
@@ -645,6 +804,237 @@ impl BridgeRunner {
                         .slack_client
                         .post_message(&channel, Some(&thread_ts), &err_text)
                         .await;
+                }
+            }
+        }
+    }
+
+    async fn handle_triage_goal(self: Arc<Self>, req: TriageGoalRequest) {
+        let decision = if let Some(ref triage) = self.triage_client {
+            triage
+                .classify(&req.body, &req.channel, &self.catalog)
+                .await
+        } else {
+            crate::triage::fallback_triage(&self.catalog)
+        };
+
+        match decision {
+            Some(crate::triage::TriageDecision::Clarify { question }) => {
+                let _ = self
+                    .slack_client
+                    .post_message(&req.channel, Some(&req.thread_ts), &question)
+                    .await;
+            }
+            Some(crate::triage::TriageDecision::SingleRole { role, .. }) => {
+                self.handle_dispatch_role(RoleDispatchRequest {
+                    channel: req.channel,
+                    ts: req.ts,
+                    thread_ts: req.thread_ts,
+                    role,
+                    body: req.body,
+                    sender_label: req.sender_label,
+                    operator_email: req.operator_email,
+                    is_dm: req.is_dm,
+                })
+                .await;
+            }
+            Some(crate::triage::TriageDecision::Coordinator { .. }) => {
+                let mut coordinator_body = req.body.clone();
+                if !self.catalog.roles.is_empty() {
+                    coordinator_body
+                        .push_str("\n\nAvailable specialist roles you can coordinate with:\n");
+                    for spec in self.catalog.roles.values() {
+                        coordinator_body
+                            .push_str(&format!("- {}: {}\n", spec.name, spec.description));
+                    }
+                }
+                self.handle_dispatch_role(RoleDispatchRequest {
+                    channel: req.channel,
+                    ts: req.ts,
+                    thread_ts: req.thread_ts,
+                    role: "coordinator".to_string(),
+                    body: coordinator_body,
+                    sender_label: req.sender_label,
+                    operator_email: req.operator_email,
+                    is_dm: req.is_dm,
+                })
+                .await;
+            }
+            None => {
+                let help = crate::router::format_help(&self.catalog);
+                let _ = self
+                    .slack_client
+                    .post_message(&req.channel, Some(&req.thread_ts), &help)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_dispatch_role(self: Arc<Self>, req: RoleDispatchRequest) {
+        let _ = self
+            .slack_client
+            .add_reaction(&req.channel, &req.ts, "eyes")
+            .await;
+
+        let Some(spec) = self.catalog.get_role(&req.role).cloned() else {
+            let err_text = format!("Role `{}` is not configured in the role catalog.", req.role);
+            let _ = self
+                .slack_client
+                .post_message(&req.channel, Some(&req.thread_ts), &err_text)
+                .await;
+            return;
+        };
+
+        let thread_id = format!("slack:{}:{}", req.channel, req.thread_ts);
+
+        match spec.target {
+            crate::roles::RoleTarget::OpenSession { .. } => {
+                let sessions = self
+                    .sessions_store
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let nicknames = self
+                    .nicknames_store
+                    .read()
+                    .map(|n| n.clone())
+                    .unwrap_or_default();
+
+                let matched_session =
+                    self.catalog
+                        .resolve_open_session(&spec.target, &sessions, &nicknames);
+
+                let Some(sess) = matched_session else {
+                    let err_text = format!(
+                        "No active open session found matching role `{}`.",
+                        spec.name
+                    );
+                    let _ = self
+                        .slack_client
+                        .post_message(&req.channel, Some(&req.thread_ts), &err_text)
+                        .await;
+                    return;
+                };
+
+                let session_id = sess.id.0.to_string();
+
+                let send_cmd = marshal_entities::SendMessage {
+                    to_session_id: sess.id.clone(),
+                    response_required: false,
+                    delivery: DeliveryMode::Interrupt,
+                    thread_id: Some(thread_id.clone()),
+                    reply_to: None,
+                    body: format_human_sender(&req.sender_label, &req.body),
+                    as_session: Some(SessionId(Arc::from(self.config.session_id.clone()))),
+                };
+
+                let cell = self
+                    .myko_client
+                    .send_command::<marshal_entities::SendMessage, marshal_entities::SendMessageResult>(
+                        &send_cmd,
+                    );
+
+                match await_command(cell, Duration::from_secs(5)).await {
+                    Ok(_) => {
+                        let mut ledger = self.ledger.lock().await;
+                        ledger.bind_thread(
+                            req.channel,
+                            req.thread_ts,
+                            thread_id,
+                            Some(session_id),
+                            req.is_dm,
+                            Some(spec.name),
+                        );
+                        let _ = ledger.save(&self.ledger_path);
+                    }
+                    Err(err) => {
+                        let err_text =
+                            format!("Failed to deliver message to role `{}`: {err}", spec.name);
+                        let _ = self
+                            .slack_client
+                            .post_message(&req.channel, Some(&req.thread_ts), &err_text)
+                            .await;
+                    }
+                }
+            }
+            crate::roles::RoleTarget::ManagedPreset {
+                ref environment_id,
+                ref preset_id,
+                ref workspace,
+            } => {
+                let Some(ref pulse_agents) = self.pulse_agents_client else {
+                    let err_text =
+                        "Pulse Agents managed launch is not configured (missing PULSE_AGENTS_URL).";
+                    let _ = self
+                        .slack_client
+                        .post_message(&req.channel, Some(&req.thread_ts), err_text)
+                        .await;
+                    return;
+                };
+
+                let first_task = format_human_sender(&req.sender_label, &req.body);
+                match pulse_agents
+                    .launch_and_submit(
+                        environment_id,
+                        preset_id,
+                        workspace,
+                        &first_task,
+                        req.operator_email.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(identity) => {
+                        {
+                            let mut ledger = self.ledger.lock().await;
+                            ledger.bind_thread(
+                                req.channel.clone(),
+                                req.thread_ts.clone(),
+                                thread_id,
+                                Some(identity.session_id.clone()),
+                                req.is_dm,
+                                Some(spec.name.clone()),
+                            );
+                            let _ = ledger.save(&self.ledger_path);
+                        }
+
+                        let persona = SlackPersona {
+                            username: spec
+                                .display_name
+                                .clone()
+                                .unwrap_or_else(|| spec.name.clone()),
+                            icon_emoji: spec.icon_emoji.clone(),
+                        };
+
+                        let session_url_mrkdwn = pulse_agents
+                            .session_url_for(&identity.session_id)
+                            .map(|url| format!(" (<{url}|open session>)"))
+                            .unwrap_or_default();
+
+                        let confirmation = format!(
+                            "Launched *{}* (`{}`) on `{}`{}",
+                            spec.name, identity.session_id, identity.host, session_url_mrkdwn
+                        );
+
+                        let _ = self
+                            .slack_client
+                            .post_message_with_persona(
+                                &req.channel,
+                                Some(&req.thread_ts),
+                                &confirmation,
+                                Some(&persona),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        let err_text = format!(
+                            "Failed to launch managed agent for role `{}`: {err}",
+                            spec.name
+                        );
+                        let _ = self
+                            .slack_client
+                            .post_message(&req.channel, Some(&req.thread_ts), &err_text)
+                            .await;
+                    }
                 }
             }
         }
@@ -741,11 +1131,32 @@ impl BridgeRunner {
                                 .and_then(|tid| ledger.lookup_marshal_thread(tid))
                                 .map(|(c, t)| (c.to_string(), t.to_string()));
 
+                            let persona = if let Some((ref c, ref t)) = existing_slack_thread {
+                                ledger
+                                    .lookup_slack_thread(c, t)
+                                    .and_then(|tb| tb.role.as_ref())
+                                    .and_then(|r| self.catalog.get_role(r))
+                                    .map(|spec| SlackPersona {
+                                        username: spec
+                                            .display_name
+                                            .clone()
+                                            .unwrap_or_else(|| spec.name.clone()),
+                                        icon_emoji: spec.icon_emoji.clone(),
+                                    })
+                            } else {
+                                None
+                            };
+
                             if let Some((c, t)) = existing_slack_thread {
                                 drop(ledger);
                                 if let Ok(_ts) = self
                                     .slack_client
-                                    .post_message(&c, Some(&t), &formatted_text)
+                                    .post_message_with_persona(
+                                        &c,
+                                        Some(&t),
+                                        &formatted_text,
+                                        persona.as_ref(),
+                                    )
                                     .await
                                 {
                                     let mut ledger = self.ledger.lock().await;
@@ -759,7 +1170,12 @@ impl BridgeRunner {
                                 drop(ledger);
                                 match self
                                     .slack_client
-                                    .post_message(&dm_channel, None, &formatted_text)
+                                    .post_message_with_persona(
+                                        &dm_channel,
+                                        None,
+                                        &formatted_text,
+                                        persona.as_ref(),
+                                    )
                                     .await
                                 {
                                     Ok(posted_ts) => {
@@ -773,6 +1189,7 @@ impl BridgeRunner {
                                             effective_tid,
                                             Some(from_session_id),
                                             true,
+                                            None,
                                         );
                                         if let Some(tb) =
                                             ledger.lookup_slack_thread_mut(&dm_channel, &posted_ts)
@@ -806,9 +1223,29 @@ impl BridgeRunner {
                     formatted_text,
                     marshal_message_id,
                 } => {
+                    let persona = {
+                        let ledger = self.ledger.lock().await;
+                        ledger
+                            .lookup_slack_thread(&slack_channel, &slack_thread_ts)
+                            .and_then(|tb| tb.role.as_ref())
+                            .and_then(|r| self.catalog.get_role(r))
+                            .map(|spec| SlackPersona {
+                                username: spec
+                                    .display_name
+                                    .clone()
+                                    .unwrap_or_else(|| spec.name.clone()),
+                                icon_emoji: spec.icon_emoji.clone(),
+                            })
+                    };
+
                     match self
                         .slack_client
-                        .post_message(&slack_channel, Some(&slack_thread_ts), &formatted_text)
+                        .post_message_with_persona(
+                            &slack_channel,
+                            Some(&slack_thread_ts),
+                            &formatted_text,
+                            persona.as_ref(),
+                        )
                         .await
                     {
                         Ok(_) => {

@@ -90,6 +90,8 @@ pub struct MockRecordedMessage {
     pub channel: String,
     pub thread_ts: Option<String>,
     pub text: String,
+    pub username: Option<String>,
+    pub icon_emoji: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -192,10 +194,14 @@ impl MockSlackHttpServer {
                                 let channel = body_json.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let thread_ts = body_json.get("thread_ts").and_then(|v| v.as_str()).map(|s| s.to_string());
                                 let text = body_json.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let username = body_json.get("username").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                let icon_emoji = body_json.get("icon_emoji").and_then(|v| v.as_str()).map(|s| s.to_string());
                                 state.posted_messages.lock().unwrap().push(MockRecordedMessage {
                                     channel,
                                     thread_ts,
                                     text,
+                                    username,
+                                    icon_emoji,
                                 });
                                 serde_json::json!({
                                     "ok": true,
@@ -314,6 +320,254 @@ impl Drop for MockSlackSocketModeWsServer {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MockManagedLaunchCall {
+    pub environment_id: String,
+    pub preset_id: String,
+    pub workspace: serde_json::Value,
+    pub operator_email: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MockFirstTaskCall {
+    pub environment_id: String,
+    pub launch_id: String,
+    pub task: String,
+    pub operator_email: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct MockPulseAgentsState {
+    pub launches: Arc<Mutex<Vec<MockManagedLaunchCall>>>,
+    pub first_tasks: Arc<Mutex<Vec<MockFirstTaskCall>>>,
+}
+
+pub struct MockPulseAgentsServer {
+    pub base_url: String,
+    pub state: MockPulseAgentsState,
+    shutdown: Option<broadcast::Sender<()>>,
+}
+
+impl MockPulseAgentsServer {
+    pub async fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let state = MockPulseAgentsState::default();
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<()>(1);
+
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut socket, _)) = accept_res else { continue; };
+                        let state = state_clone.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16384];
+                            let n = match socket.read(&mut buf).await {
+                                Ok(n) if n > 0 => n,
+                                _ => return,
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+
+                            let body_start = req.find("\r\n\r\n").map(|idx| idx + 4).unwrap_or(n);
+                            let body_str = &req[body_start..];
+                            let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+
+                            let mut op_email = None;
+                            for line in req.lines() {
+                                if let Some(val) = line.strip_prefix("x-pulse-operator: ") {
+                                    op_email = Some(val.trim().to_string());
+                                } else if let Some(val) = line.strip_prefix("X-Pulse-Operator: ") {
+                                    op_email = Some(val.trim().to_string());
+                                }
+                            }
+
+                            let (status, resp_body) = if method == "POST" && path.ends_with("/managed-launches") {
+                                let env_id = path
+                                    .trim_start_matches("/api/v1/environments/")
+                                    .trim_end_matches("/managed-launches");
+                                let preset_id = body_json.get("presetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let workspace = body_json.get("workspace").cloned().unwrap_or_default();
+                                let launch_id = body_json.get("launchId").and_then(|v| v.as_str()).unwrap_or("launch-default").to_string();
+
+                                state.launches.lock().unwrap().push(MockManagedLaunchCall {
+                                    environment_id: env_id.to_string(),
+                                    preset_id,
+                                    workspace,
+                                    operator_email: op_email,
+                                });
+
+                                ("201 Created", serde_json::json!({
+                                    "launchId": launch_id,
+                                    "state": "pending"
+                                }))
+                            } else if method == "GET" && path.contains("/managed-launches/") {
+                                let launch_id = path.split('/').next_back().unwrap_or("launch-default");
+                                ("200 OK", serde_json::json!({
+                                    "launchId": launch_id,
+                                    "state": "ready",
+                                    "identity": {
+                                        "sessionId": format!("sess-{launch_id}"),
+                                        "host": "worker-host-1",
+                                        "cwd": "/workspace"
+                                    },
+                                    "turnSubmitted": false
+                                }))
+                            } else if method == "POST" && path.ends_with("/first-task") {
+                                let parts: Vec<&str> = path.split('/').collect();
+                                let env_id = parts.get(4).unwrap_or(&"");
+                                let launch_id = parts.get(6).unwrap_or(&"");
+                                let task = body_json.get("task").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                                state.first_tasks.lock().unwrap().push(MockFirstTaskCall {
+                                    environment_id: env_id.to_string(),
+                                    launch_id: launch_id.to_string(),
+                                    task,
+                                    operator_email: op_email,
+                                });
+
+                                ("200 OK", serde_json::json!({ "ok": true }))
+                            } else {
+                                ("404 Not Found", serde_json::json!({ "error": "not found" }))
+                            };
+
+                            let resp_bytes = serde_json::to_vec(&resp_body).unwrap();
+                            let header = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            base_url,
+            state,
+            shutdown: Some(shutdown_tx),
+        }
+    }
+}
+
+impl Drop for MockPulseAgentsServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MockTriageCall {
+    pub prompt: String,
+}
+
+#[derive(Clone, Default)]
+pub struct MockTriageState {
+    pub calls: Arc<Mutex<Vec<MockTriageCall>>>,
+}
+
+pub struct MockTriageServer {
+    pub triage_url: String,
+    pub state: MockTriageState,
+    shutdown: Option<broadcast::Sender<()>>,
+}
+
+impl MockTriageServer {
+    pub async fn spawn() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let triage_url = format!("http://{addr}/v1/chat/completions");
+        let state = MockTriageState::default();
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<()>(1);
+
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut socket, _)) = accept_res else { continue; };
+                        let state = state_clone.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16384];
+                            let n = match socket.read(&mut buf).await {
+                                Ok(n) if n > 0 => n,
+                                _ => return,
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let body_start = req.find("\r\n\r\n").map(|idx| idx + 4).unwrap_or(n);
+                            let body_str = &req[body_start..];
+                            let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+
+                            let user_msg = body_json
+                                .pointer("/messages/1/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+
+                            state.calls.lock().unwrap().push(MockTriageCall {
+                                prompt: user_msg.to_string(),
+                            });
+
+                            let content = if user_msg.contains("fix HRLV stalls") {
+                                r#"{"action": "coordinator", "reason": "multi-step HRLV stalls require coordinator"}"#
+                            } else if user_msg.contains("single role goal") {
+                                r#"{"action": "single_role", "role": "infra", "reason": "infra task"}"#
+                            } else if user_msg.contains("clarify goal") {
+                                r#"{"action": "clarify", "question": "Which cluster are you seeing stalls on?"}"#
+                            } else {
+                                r#"{"action": "coordinator", "reason": "default coordinator"}"#
+                            };
+
+                            let resp_body = serde_json::json!({
+                                "choices": [
+                                    {
+                                        "message": {
+                                            "content": content
+                                        }
+                                    }
+                                ]
+                            });
+
+                            let resp_bytes = serde_json::to_vec(&resp_body).unwrap();
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            triage_url,
+            state,
+            shutdown: Some(shutdown_tx),
+        }
+    }
+}
+
+impl Drop for MockTriageServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn make_agent_session(id: &str, nickname: &str) -> Session {
     Session {
         id: SessionId(Arc::from(id)),
@@ -410,6 +664,14 @@ async fn test_bridge_e2e_full_lifecycle() {
         state_dir: temp_dir.path().to_path_buf(),
         room_prefix: "slack-".into(),
         session_id: "marshal-slack".into(),
+        roles_file: None,
+        pulse_agents_url: None,
+        pulse_agents_auth_token: None,
+        pulse_console_base_url: None,
+        triage_url: None,
+        triage_api_key: None,
+        triage_model: "gpt-4o-mini".into(),
+        launch_timeout_secs: 90,
     };
 
     let runner = BridgeRunner::start(config)
@@ -636,6 +898,442 @@ async fn test_bridge_e2e_full_lifecycle() {
     assert_eq!(
         before_msgs_count, after_msgs_count,
         "Forbidden channel and bot self events must be ignored"
+    );
+
+    // Cleanup
+    let _ = shutdown_tx.send(());
+    let _ = tokio::join!(ws_task, watcher_task);
+}
+
+#[tokio::test]
+async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
+    marshal_entities::link();
+    daemon::link();
+
+    let server_port = pick_free_port();
+    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let _server = spawn_server(server_addr);
+    let marshal_server_url = format!("ws://{server_addr}");
+
+    // 1. Spawn Mock Slack, Mock Pulse Agents, and Mock Triage servers
+    let ws_server = MockSlackSocketModeWsServer::spawn().await;
+    let http_server = MockSlackHttpServer::spawn(ws_server.ws_url.clone()).await;
+    let pulse_agents_server = MockPulseAgentsServer::spawn().await;
+    let triage_server = MockTriageServer::spawn().await;
+
+    // 2. Setup Role Catalog in temporary directory
+    let temp_dir = tempfile::tempdir().unwrap();
+    let roles_path = temp_dir.path().join("roles.json");
+    let roles_json = serde_json::json!({
+        "coordinator": {
+            "name": "coordinator",
+            "description": "Per-thread coordinator for multi-step tasks",
+            "display_name": "Pulse Coordinator",
+            "icon_emoji": ":brain:",
+            "target": {
+                "kind": "managed_preset",
+                "environment_id": "env-prod",
+                "preset_id": "coordinator-v1"
+            }
+        },
+        "roles": {
+            "infra": {
+                "name": "infra",
+                "description": "Infrastructure automation",
+                "display_name": "Pulse · Infra",
+                "icon_emoji": ":wrench:",
+                "target": {
+                    "kind": "managed_preset",
+                    "environment_id": "env-prod",
+                    "preset_id": "infra-v1"
+                }
+            }
+        },
+        "channel_defaults": {
+            "C_INFRA": "infra"
+        }
+    });
+    std::fs::write(&roles_path, serde_json::to_vec_pretty(&roles_json).unwrap()).unwrap();
+
+    let mut allowed_channels = HashSet::new();
+    allowed_channels.insert("C_GENERAL".to_string());
+    allowed_channels.insert("C_INFRA".to_string());
+
+    let config = Config {
+        slack_app_token: "xapp-mock-token".into(),
+        slack_bot_token: "xoxb-mock-token".into(),
+        marshal_server_address: marshal_server_url.clone(),
+        slack_api_base: http_server.base_url.clone(),
+        allowed_channels,
+        state_dir: temp_dir.path().to_path_buf(),
+        room_prefix: "slack-".into(),
+        session_id: "marshal-slack".into(),
+        roles_file: Some(roles_path),
+        pulse_agents_url: Some(pulse_agents_server.base_url.clone()),
+        pulse_agents_auth_token: Some("mock-agents-token".into()),
+        pulse_console_base_url: Some("https://console.pulse.lucid.rocks".into()),
+        triage_url: Some(triage_server.triage_url.clone()),
+        triage_api_key: Some("mock-triage-key".into()),
+        triage_model: "gpt-4o-mini".into(),
+        launch_timeout_secs: 5,
+    };
+
+    let runner = BridgeRunner::start(config)
+        .await
+        .expect("start bridge runner");
+
+    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    let shutdown_rx1 = shutdown_tx.subscribe();
+    let shutdown_rx2 = shutdown_tx.subscribe();
+
+    let runner_clone1 = Arc::clone(&runner);
+    let ws_task = tokio::spawn(async move {
+        let _ = runner_clone1.run_socket_mode_loop(shutdown_rx1).await;
+    });
+
+    let runner_clone2 = Arc::clone(&runner);
+    let watcher_task = tokio::spawn(async move {
+        let _ = runner_clone2.run_outbound_watcher_loop(shutdown_rx2).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // ─── Scenario 1: Direct role call (@Pulse infra restart staging) ───────────
+    let direct_role_env = SocketEnvelope {
+        envelope_id: "env-direct-role".into(),
+        envelope_type: "events_api".into(),
+        payload: serde_json::json!({
+            "event": {
+                "type": "app_mention",
+                "channel": "C_GENERAL",
+                "channel_type": "channel",
+                "user": "U_OPERATOR",
+                "text": "<@UBOT> infra restart staging",
+                "ts": "1000.000100",
+                "thread_ts": null
+            }
+        }),
+        accepts_response_payload: None,
+    };
+    ws_server.event_tx.send(direct_role_env).await.unwrap();
+
+    // Verify envelope ack received
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let acks = ws_server.received_acks.lock().unwrap();
+            acks.contains(&"env-direct-role".to_string())
+        })
+        .await,
+        "Bridge must ack direct role envelope"
+    );
+
+    // Verify :eyes: reaction
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let rxns = http_server.state.added_reactions.lock().unwrap();
+            rxns.iter().any(|r| {
+                r.channel == "C_GENERAL" && r.timestamp == "1000.000100" && r.name == "eyes"
+            })
+        })
+        .await,
+        "Bridge must react :eyes: to direct role call"
+    );
+
+    // Verify triage server was NOT called (direct role call skips triage!)
+    assert_eq!(
+        triage_server.state.calls.lock().unwrap().len(),
+        0,
+        "Direct role call must skip triage"
+    );
+
+    // Verify pulse-agents received managed launch
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let launches = pulse_agents_server.state.launches.lock().unwrap();
+            launches.iter().any(|l| {
+                l.preset_id == "infra-v1"
+                    && l.environment_id == "env-prod"
+                    && l.operator_email.as_deref() == Some("operator@lucid.rocks")
+            })
+        })
+        .await,
+        "pulse-agents must receive managed launch for infra-v1"
+    );
+
+    // Verify first-task was submitted
+    let (launch_id, first_task_body) = wait_until(Duration::from_secs(5), || {
+        let tasks = pulse_agents_server.state.first_tasks.lock().unwrap();
+        !tasks.is_empty()
+    })
+    .await
+    .then(|| {
+        let tasks = pulse_agents_server.state.first_tasks.lock().unwrap();
+        (tasks[0].launch_id.clone(), tasks[0].task.clone())
+    })
+    .expect("first-task must be submitted");
+
+    assert!(first_task_body.contains("restart staging"));
+    assert!(first_task_body.contains("from operator@lucid.rocks via Slack"));
+
+    // Verify Slack thread received confirmation with Persona and session URL
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let msgs = http_server.state.posted_messages.lock().unwrap();
+            msgs.iter().any(|m| {
+                m.channel == "C_GENERAL"
+                    && m.thread_ts.as_deref() == Some("1000.000100")
+                    && m.username.as_deref() == Some("Pulse · Infra")
+                    && m.icon_emoji.as_deref() == Some(":wrench:")
+                    && m.text.contains("Launched *infra*")
+                    && m.text
+                        .contains("<https://console.pulse.lucid.rocks/sessions/sess-launch-")
+            })
+        })
+        .await,
+        "Slack must receive launch confirmation under Pulse · Infra persona with clickable session_url"
+    );
+
+    // Connect the launched worker session to Marshal mesh
+    let worker_session_id = format!("sess-{launch_id}");
+    let worker_client = Arc::new(MykoClient::new());
+    worker_client.set_protocol(MykoProtocol::JSON);
+    worker_client.set_address(Some(marshal_server_url.clone()));
+    let worker_status = worker_client.connection_status();
+    wait_until(Duration::from_secs(5), || {
+        matches!(worker_status.get(), ConnectionStatus::Connected(_))
+    })
+    .await;
+
+    let worker_received_pushes: Arc<Mutex<Vec<NotifyChannel>>> = Arc::new(Mutex::new(Vec::new()));
+    let worker_pushes_clone = Arc::clone(&worker_received_pushes);
+    let worker_notify_guard =
+        worker_client.on_command::<NotifyChannel, _>(move |cmd, _responder| {
+            worker_pushes_clone.lock().unwrap().push(cmd);
+        });
+    Box::leak(Box::new(worker_notify_guard));
+
+    let worker_session = make_agent_session(&worker_session_id, "infra-worker");
+    let reg_worker_cmd = RegisterSession {
+        session: worker_session.clone(),
+    };
+    let cell = worker_client.send_command::<RegisterSession, ()>(&reg_worker_cmd);
+    marshal_slack::runner::await_command(cell, Duration::from_secs(5))
+        .await
+        .expect("worker session registration succeeded");
+
+    // Human operator replies in the thread without mention
+    let followup_env = SocketEnvelope {
+        envelope_id: "env-followup-1".into(),
+        envelope_type: "events_api".into(),
+        payload: serde_json::json!({
+            "event": {
+                "type": "message",
+                "channel": "C_GENERAL",
+                "channel_type": "channel",
+                "user": "U_OPERATOR",
+                "text": "Are the containers restarting?",
+                "ts": "1000.000200",
+                "thread_ts": "1000.000100"
+            }
+        }),
+        accepts_response_payload: None,
+    };
+    ws_server.event_tx.send(followup_env).await.unwrap();
+
+    // Verify worker session received the follow-up push directly
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let pushes = worker_received_pushes.lock().unwrap();
+            pushes.iter().any(|p| {
+                let body = p.meta.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                body.contains("Are the containers restarting?")
+            })
+        })
+        .await,
+        "Worker session must receive follow-up thread reply"
+    );
+
+    // Worker replies back to Slack thread
+    let worker_reply_cmd = SendMessage {
+        to_session_id: SessionId(Arc::from("marshal-slack")),
+        response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: Some("slack:C_GENERAL:1000.000100".into()),
+        reply_to: None,
+        body: "Containers are recycling now.".into(),
+        as_session: Some(SessionId(Arc::from(worker_session_id.clone()))),
+    };
+    let cell = worker_client
+        .send_command::<SendMessage, marshal_entities::SendMessageResult>(&worker_reply_cmd);
+    marshal_slack::runner::await_command(cell, Duration::from_secs(5))
+        .await
+        .expect("worker reply command succeeded");
+
+    // Verify Slack receives outbound message posted with role persona
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let msgs = http_server.state.posted_messages.lock().unwrap();
+            msgs.iter().any(|m| {
+                m.channel == "C_GENERAL"
+                    && m.thread_ts.as_deref() == Some("1000.000100")
+                    && m.username.as_deref() == Some("Pulse · Infra")
+                    && m.icon_emoji.as_deref() == Some(":wrench:")
+                    && m.text.contains("Containers are recycling now.")
+            })
+        })
+        .await,
+        "Outbound reply in thread must use role persona (Pulse · Infra / :wrench:)"
+    );
+
+    // ─── Scenario 2: Open-ended goal triage -> Coordinator ────────────────────
+    let triage_coordinator_env = SocketEnvelope {
+        envelope_id: "env-triage-coord".into(),
+        envelope_type: "events_api".into(),
+        payload: serde_json::json!({
+            "event": {
+                "type": "app_mention",
+                "channel": "C_GENERAL",
+                "channel_type": "channel",
+                "user": "U_OPERATOR",
+                "text": "<@UBOT> fix HRLV stalls",
+                "ts": "2000.000100",
+                "thread_ts": null
+            }
+        }),
+        accepts_response_payload: None,
+    };
+    ws_server
+        .event_tx
+        .send(triage_coordinator_env)
+        .await
+        .unwrap();
+
+    // Verify triage server called
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let calls = triage_server.state.calls.lock().unwrap();
+            calls.iter().any(|c| c.prompt.contains("fix HRLV stalls"))
+        })
+        .await,
+        "Triage server must receive classification request for open-ended goal"
+    );
+
+    // Verify coordinator launched via pulse-agents
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let launches = pulse_agents_server.state.launches.lock().unwrap();
+            launches.iter().any(|l| l.preset_id == "coordinator-v1")
+        })
+        .await,
+        "pulse-agents must receive launch for coordinator-v1"
+    );
+
+    // Verify coordinator's first task contains specialist roles
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let tasks = pulse_agents_server.state.first_tasks.lock().unwrap();
+            tasks.iter().any(|t| {
+                t.task.contains("fix HRLV stalls")
+                    && t.task
+                        .contains("Available specialist roles you can coordinate with:")
+                    && t.task.contains("infra: Infrastructure automation")
+            })
+        })
+        .await,
+        "Coordinator first task must include goal and list of specialist roles"
+    );
+
+    // Verify confirmation posted under Pulse Coordinator persona
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let msgs = http_server.state.posted_messages.lock().unwrap();
+            msgs.iter().any(|m| {
+                m.channel == "C_GENERAL"
+                    && m.thread_ts.as_deref() == Some("2000.000100")
+                    && m.username.as_deref() == Some("Pulse Coordinator")
+                    && m.icon_emoji.as_deref() == Some(":brain:")
+                    && m.text.contains("Launched *coordinator*")
+            })
+        })
+        .await,
+        "Confirmation posted with Pulse Coordinator persona"
+    );
+
+    // ─── Scenario 3: Open-ended goal triage -> Single role ────────────────────
+    let triage_single_env = SocketEnvelope {
+        envelope_id: "env-triage-single".into(),
+        envelope_type: "events_api".into(),
+        payload: serde_json::json!({
+            "event": {
+                "type": "app_mention",
+                "channel": "C_GENERAL",
+                "channel_type": "channel",
+                "user": "U_OPERATOR",
+                "text": "<@UBOT> single role goal",
+                "ts": "3000.000100",
+                "thread_ts": null
+            }
+        }),
+        accepts_response_payload: None,
+    };
+    ws_server.event_tx.send(triage_single_env).await.unwrap();
+
+    // Verify single role infra launched
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let msgs = http_server.state.posted_messages.lock().unwrap();
+            msgs.iter().any(|m| {
+                m.channel == "C_GENERAL"
+                    && m.thread_ts.as_deref() == Some("3000.000100")
+                    && m.username.as_deref() == Some("Pulse · Infra")
+                    && m.icon_emoji.as_deref() == Some(":wrench:")
+                    && m.text.contains("Launched *infra*")
+            })
+        })
+        .await,
+        "Confirmation posted with Pulse · Infra persona for triage single_role"
+    );
+
+    // ─── Scenario 4: Clarify triage (replies in thread without launch) ──────────
+    let launches_before = pulse_agents_server.state.launches.lock().unwrap().len();
+
+    let triage_clarify_env = SocketEnvelope {
+        envelope_id: "env-triage-clarify".into(),
+        envelope_type: "events_api".into(),
+        payload: serde_json::json!({
+            "event": {
+                "type": "app_mention",
+                "channel": "C_GENERAL",
+                "channel_type": "channel",
+                "user": "U_OPERATOR",
+                "text": "<@UBOT> clarify goal",
+                "ts": "4000.000100",
+                "thread_ts": null
+            }
+        }),
+        accepts_response_payload: None,
+    };
+    ws_server.event_tx.send(triage_clarify_env).await.unwrap();
+
+    // Verify clarification question posted in Slack thread
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let msgs = http_server.state.posted_messages.lock().unwrap();
+            msgs.iter().any(|m| {
+                m.channel == "C_GENERAL"
+                    && m.thread_ts.as_deref() == Some("4000.000100")
+                    && m.text.contains("Which cluster are you seeing stalls on?")
+            })
+        })
+        .await,
+        "Clarifying question posted in thread"
+    );
+
+    // Verify NO new worker was launched
+    let launches_after = pulse_agents_server.state.launches.lock().unwrap().len();
+    assert_eq!(
+        launches_before, launches_after,
+        "Clarify triage must not launch any worker"
     );
 
     // Cleanup

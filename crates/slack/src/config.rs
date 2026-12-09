@@ -14,6 +14,14 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub room_prefix: String,
     pub session_id: String,
+    pub roles_file: Option<PathBuf>,
+    pub pulse_agents_url: Option<String>,
+    pub pulse_agents_auth_token: Option<String>,
+    pub pulse_console_base_url: Option<String>,
+    pub triage_url: Option<String>,
+    pub triage_api_key: Option<String>,
+    pub triage_model: String,
+    pub launch_timeout_secs: u64,
 }
 
 impl Config {
@@ -85,6 +93,36 @@ impl Config {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "marshal-slack".to_string());
 
+        let roles_file = lookup("MARSHAL_SLACK_ROLES_FILE")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        let pulse_agents_url = lookup("PULSE_AGENTS_URL")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+
+        let pulse_agents_auth_token =
+            lookup("PULSE_AGENTS_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
+
+        let pulse_console_base_url = lookup("PULSE_CONSOLE_BASE_URL")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+
+        let triage_url = lookup("MARSHAL_SLACK_TRIAGE_URL")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+
+        let triage_api_key =
+            lookup("MARSHAL_SLACK_TRIAGE_API_KEY").filter(|s| !s.trim().is_empty());
+
+        let triage_model = lookup("MARSHAL_SLACK_TRIAGE_MODEL")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini".to_string());
+
+        let launch_timeout_secs = lookup("MARSHAL_SLACK_LAUNCH_TIMEOUT_SECS")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(90);
+
         Ok(Self {
             slack_app_token,
             slack_bot_token,
@@ -94,12 +132,23 @@ impl Config {
             state_dir,
             room_prefix,
             session_id,
+            roles_file,
+            pulse_agents_url,
+            pulse_agents_auth_token,
+            pulse_console_base_url,
+            triage_url,
+            triage_api_key,
+            triage_model,
+            launch_timeout_secs,
         })
     }
 }
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pulse_agents_auth = self.pulse_agents_auth_token.as_ref().map(|_| "[REDACTED]");
+        let triage_key = self.triage_api_key.as_ref().map(|_| "[REDACTED]");
+
         f.debug_struct("Config")
             .field("slack_app_token", &"[REDACTED]")
             .field("slack_bot_token", &"[REDACTED]")
@@ -109,6 +158,14 @@ impl fmt::Debug for Config {
             .field("state_dir", &self.state_dir)
             .field("room_prefix", &self.room_prefix)
             .field("session_id", &self.session_id)
+            .field("roles_file", &self.roles_file)
+            .field("pulse_agents_url", &self.pulse_agents_url)
+            .field("pulse_agents_auth_token", &pulse_agents_auth)
+            .field("pulse_console_base_url", &self.pulse_console_base_url)
+            .field("triage_url", &self.triage_url)
+            .field("triage_api_key", &triage_key)
+            .field("triage_model", &self.triage_model)
+            .field("launch_timeout_secs", &self.launch_timeout_secs)
             .finish()
     }
 }
@@ -170,5 +227,65 @@ mod tests {
         assert!(!debug_str.contains("secret-app"));
         assert!(!debug_str.contains("secret-bot"));
         assert!(debug_str.contains("[REDACTED]"));
+
+        env.insert(
+            "PULSE_AGENTS_AUTH_TOKEN".into(),
+            "agents-secret-token".into(),
+        );
+        env.insert(
+            "MARSHAL_SLACK_TRIAGE_API_KEY".into(),
+            "triage-secret-key".into(),
+        );
+        let cfg2 = Config::from_env_lookup(&mut |key| env.get(key).cloned()).unwrap();
+        let debug_str2 = format!("{cfg2:?}");
+        assert!(!debug_str2.contains("agents-secret-token"));
+        assert!(!debug_str2.contains("triage-secret-key"));
+        assert!(debug_str2.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_role_and_triage_config_parsing() {
+        let mut env: HashMap<String, String> = HashMap::new();
+        env.insert("SLACK_APP_TOKEN".into(), "xapp-123".into());
+        env.insert("SLACK_BOT_TOKEN".into(), "xoxb-456".into());
+        env.insert(
+            "MARSHAL_SLACK_ROLES_FILE".into(),
+            "/etc/pulse/roles.json".into(),
+        );
+        env.insert(
+            "PULSE_AGENTS_URL".into(),
+            "https://agents.pulse.lucid.rocks/".into(),
+        );
+        env.insert("PULSE_AGENTS_AUTH_TOKEN".into(), "token-123".into());
+        env.insert(
+            "PULSE_CONSOLE_BASE_URL".into(),
+            "https://console.pulse.lucid.rocks/".into(),
+        );
+        env.insert(
+            "MARSHAL_SLACK_TRIAGE_URL".into(),
+            "https://api.openai.com/v1/chat/completions".into(),
+        );
+        env.insert("MARSHAL_SLACK_TRIAGE_API_KEY".into(), "sk-123".into());
+        env.insert("MARSHAL_SLACK_TRIAGE_MODEL".into(), "gpt-4o".into());
+        env.insert("MARSHAL_SLACK_LAUNCH_TIMEOUT_SECS".into(), "120".into());
+
+        let cfg = Config::from_env_lookup(&mut |key| env.get(key).cloned()).unwrap();
+        assert_eq!(cfg.roles_file, Some(PathBuf::from("/etc/pulse/roles.json")));
+        assert_eq!(
+            cfg.pulse_agents_url,
+            Some("https://agents.pulse.lucid.rocks".into())
+        );
+        assert_eq!(cfg.pulse_agents_auth_token, Some("token-123".into()));
+        assert_eq!(
+            cfg.pulse_console_base_url,
+            Some("https://console.pulse.lucid.rocks".into())
+        );
+        assert_eq!(
+            cfg.triage_url,
+            Some("https://api.openai.com/v1/chat/completions".into())
+        );
+        assert_eq!(cfg.triage_api_key, Some("sk-123".into()));
+        assert_eq!(cfg.triage_model, "gpt-4o");
+        assert_eq!(cfg.launch_timeout_secs, 120);
     }
 }

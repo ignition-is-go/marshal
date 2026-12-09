@@ -8,3 +8,11 @@ data:
   MARSHAL_SLACK_STATE_DIR: "/var/lib/marshal-slack"
   MARSHAL_SLACK_ROOM_PREFIX: "slack-"
   MARSHAL_SLACK_SESSION_ID: "marshal-slack"
+  # Optional role catalog and managed agent launch:
+  # MARSHAL_SLACK_ROLES_FILE: "/etc/marshal-slack/roles.json"
+  # PULSE_AGENTS_URL: "http://pulse-agents-control-plane:8080"
+  # PULSE_CONSOLE_BASE_URL: "https://console.pulse.lucid.rocks"
+  # MARSHAL_SLACK_LAUNCH_TIMEOUT_SECS: "90"
+  # Optional stateless triage LLM:
+  # MARSHAL_SLACK_TRIAGE_URL: "https://api.openai.com/v1/chat/completions"
+  # MARSHAL_SLACK_TRIAGE_MODEL: "gpt-4o-mini"
