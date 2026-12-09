@@ -463,6 +463,7 @@ Codex uses client hooks and a live-delivery bridge.
 - **`marshal-pi`** is the in-process Pi extension that registers sessions, exposes native tools, and injects direct messages as steering input.
 - **`marshal-prime-agent`** is the in-process Prime Agent extension that registers conversations, exposes tools, and injects live direct messages.
 - **`marshal-opencode`** provides the equivalent in-process opencode integration.
+- **[`marshal-hermes`](plugins/marshal-hermes/)** registers Hermes sessions, exposes Marshal tools, and delivers inbox messages at turn start.
 - **`marshal-tui`** (optional) is a live ratatui dashboard of the roster + recent messages.
 
 ## Configuring the daemon address
@@ -494,6 +495,7 @@ The daemon listens on `127.0.0.1:6155` by default. Set `MARSHAL_BIND` to the tru
 | [`@agent-marshal/marshal-pi`](plugins/marshal-pi/) | Pi native session extension. |
 | [`@agent-marshal/marshal-prime-agent`](plugins/marshal-prime-agent/) | Prime Agent live-conversation extension. |
 | [`marshal-opencode`](plugins/marshal-opencode/) | opencode native plugin. |
+| [`marshal-hermes`](plugins/marshal-hermes/) | Hermes Agent coordination plugin. |
 
 Releases are driven by [`cargo-flux`](https://github.com/ignition-is-go/cargo-flux): conventional-commit `feat:` / `fix:` / breaking changes on `main` cut a stable release; the same on `dev` cuts a prerelease. See `flux.toml` and `.github/workflows/release.yml`.
 
