@@ -19,16 +19,20 @@ import type { MEvent } from "@myko/core";
 import {
   ackMessages,
   broadcastMessage,
+  defaultIntake,
   getAllSessions,
   getAllSessionNicknames,
   joinRoom,
   leaveRoom,
   NOTIFY_CHANNEL_COMMAND_ID,
+  parseSessionIntake,
   readMessages,
   sendMessage,
   setLastActivityAt,
+  setSessionIntake,
   setSessionStatus,
   type BroadcastMessageResult,
+  type DeliveryMode,
   type JoinRoomResult,
   type LeaveRoomResult,
   type MarshalCommand,
@@ -37,6 +41,7 @@ import {
   type NotifyChannelMeta,
   type ReadMessagesResult,
   type SendMessageResult,
+  type SessionIntake,
   type SessionItem,
   type SessionNicknameItem,
 } from "./entities.ts";
@@ -72,6 +77,7 @@ export class MarshalDaemon {
   private readonly client = new MykoClient();
   private readonly cfg: DaemonConfig;
   private readonly log: (msg: string) => void;
+  private readonly initialIntake: SessionIntake;
 
   private readonly sessions = new Map<string, SessionItem>();
   private readonly communicated = new Map<string, Set<string>>();
@@ -95,6 +101,8 @@ export class MarshalDaemon {
   constructor(cfg: DaemonConfig) {
     this.cfg = cfg;
     this.log = cfg.log ?? (() => {});
+    this.initialIntake =
+      parseSessionIntake(process.env.MARSHAL_INTAKE) ?? defaultIntake(cfg.identity.agentId);
   }
 
   // ── Public API ─────────────────────────────────────────────────────────
@@ -166,6 +174,7 @@ export class MarshalDaemon {
       // its extension API, so advertise live-channel capability explicitly.
       channelsEnabled: true,
       kind: "prime-agent",
+      intake: this.initialIntake,
     } as SessionItem;
     (item as any).lastActivityAt = now;
     this.sessions.set(sessionId, item);
@@ -186,9 +195,15 @@ export class MarshalDaemon {
 
   // ── Write tools ────────────────────────────────────────────────────────
 
-  sendMessage(asSession: string, to: string, body: string, responseRequired = false): Promise<SendMessageResult> {
+  sendMessage(
+    asSession: string,
+    to: string,
+    body: string,
+    responseRequired = false,
+    delivery?: DeliveryMode,
+  ): Promise<SendMessageResult> {
     this.recordCommunication(asSession, to);
-    return this.send(sendMessage(asSession, to, body, responseRequired));
+    return this.send(sendMessage(asSession, to, body, responseRequired, delivery));
   }
 
   recordCommunication(sessionId: string, peerSessionId: string | undefined): void {
@@ -198,8 +213,14 @@ export class MarshalDaemon {
     this.communicated.set(sessionId, peers);
   }
 
-  broadcast(asSession: string, room: string, body: string, responseRequired = false): Promise<BroadcastMessageResult> {
-    return this.send(broadcastMessage(asSession, room, body, responseRequired));
+  broadcast(
+    asSession: string,
+    room: string,
+    body: string,
+    responseRequired = false,
+    delivery?: DeliveryMode,
+  ): Promise<BroadcastMessageResult> {
+    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery));
   }
 
   joinRoom(asSession: string, name: string, description?: string): Promise<JoinRoomResult> {
@@ -214,6 +235,23 @@ export class MarshalDaemon {
     const item = this.sessions.get(sessionId);
     if (item) (item as any).currentTask = text;
     await this.send(setSessionStatus(sessionId, text));
+  }
+
+  async setIntake(sessionId: string, intake: SessionIntake): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) this.sessions.set(sessionId, { ...item, intake });
+    await this.send(setSessionIntake(sessionId, intake));
+  }
+
+  currentIntake(sessionId?: string): SessionIntake {
+    const sid = sessionId ?? this.lastSessionId ?? (this.sessions.keys().next().value as string | undefined);
+    if (sid) {
+      const local = this.sessions.get(sid)?.intake;
+      if (local) return local;
+      const remote = this.roster.find((item) => item.id === sid)?.intake;
+      if (remote) return remote;
+    }
+    return this.initialIntake;
   }
 
   // ── Reads ──────────────────────────────────────────────────────────────
@@ -263,7 +301,7 @@ export class MarshalDaemon {
    * never marked read without having been shown.
    */
   pullInbox(sessionId: string): Promise<InboxPull<MessageView> | null> {
-    if (!this.connected) return Promise.resolve(null);
+    if (!this.connected || this.currentIntake(sessionId) === "inbox_only") return Promise.resolve(null);
     return this.inbox.pull(sessionId).catch(() => null);
   }
 

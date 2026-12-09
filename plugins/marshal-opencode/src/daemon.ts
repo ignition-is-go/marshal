@@ -23,16 +23,20 @@ import type { MEvent } from "@myko/core";
 import {
   ackMessages,
   broadcastMessage,
+  defaultIntake,
   getAllSessions,
   getAllSessionNicknames,
   joinRoom,
   leaveRoom,
   NOTIFY_CHANNEL_COMMAND_ID,
+  parseSessionIntake,
   readMessages,
   sendMessage,
   setLastActivityAt,
+  setSessionIntake,
   setSessionStatus,
   type BroadcastMessageResult,
+  type DeliveryMode,
   type JoinRoomResult,
   type LeaveRoomResult,
   type MarshalCommand,
@@ -41,6 +45,7 @@ import {
   type NotifyChannelMeta,
   type ReadMessagesResult,
   type SendMessageResult,
+  type SessionIntake,
   type SessionItem,
   type SessionNicknameItem,
 } from "./entities.js";
@@ -82,6 +87,7 @@ export class MarshalDaemon {
   private readonly client = new MykoClient();
   private readonly cfg: DaemonConfig;
   private readonly log: (msg: string) => void;
+  private readonly initialIntake: SessionIntake;
 
   /** One roster row per live opencode session id. A single opencode process
    *  can host several sessions; they share this one WS (and thus one server
@@ -114,6 +120,8 @@ export class MarshalDaemon {
   constructor(cfg: DaemonConfig) {
     this.cfg = cfg;
     this.log = cfg.log ?? (() => {});
+    this.initialIntake =
+      parseSessionIntake(process.env.MARSHAL_INTAKE) ?? defaultIntake(this.cfg.identity.agentId);
   }
 
   /** Open the connection and wire reconnect + push handling. Idempotent. */
@@ -161,6 +169,7 @@ export class MarshalDaemon {
           host: item.host?.name,
           branch: item.gitBranch,
           task: item.currentTask,
+          intake: item.intake,
         })),
       );
       if (fingerprint === this.rosterFingerprint) return;
@@ -223,6 +232,7 @@ export class MarshalDaemon {
       cwd: this.cfg.cwd,
       connectedAt: now,
       agentId: this.cfg.identity.agentId,
+      intake: this.initialIntake,
       operator: this.cfg.identity.operator,
       host: this.cfg.identity.host,
       gitBranch: this.cfg.identity.gitBranch,
@@ -256,9 +266,15 @@ export class MarshalDaemon {
 
   // ── Write tools (each carries asSession = the acting session) ────────────
 
-  sendMessage(asSession: string, to: string, body: string, responseRequired = false): Promise<SendMessageResult> {
+  sendMessage(
+    asSession: string,
+    to: string,
+    body: string,
+    responseRequired = false,
+    delivery?: DeliveryMode,
+  ): Promise<SendMessageResult> {
     this.recordCommunication(asSession, to);
-    return this.send(sendMessage(asSession, to, body, responseRequired));
+    return this.send(sendMessage(asSession, to, body, responseRequired, delivery));
   }
 
   recordCommunication(sessionId: string, peerSessionId: string | undefined): void {
@@ -268,8 +284,14 @@ export class MarshalDaemon {
     this.communicated.set(sessionId, peers);
   }
 
-  broadcast(asSession: string, room: string, body: string, responseRequired = false): Promise<BroadcastMessageResult> {
-    return this.send(broadcastMessage(asSession, room, body, responseRequired));
+  broadcast(
+    asSession: string,
+    room: string,
+    body: string,
+    responseRequired = false,
+    delivery?: DeliveryMode,
+  ): Promise<BroadcastMessageResult> {
+    return this.send(broadcastMessage(asSession, room, body, responseRequired, delivery));
   }
 
   joinRoom(asSession: string, name: string, description?: string): Promise<JoinRoomResult> {
@@ -284,6 +306,23 @@ export class MarshalDaemon {
     const item = this.sessions.get(sessionId);
     if (item) item.currentTask = text;
     return this.send(setSessionStatus(sessionId, text));
+  }
+
+  setIntake(sessionId: string, intake: SessionIntake): Promise<void> {
+    const item = this.sessions.get(sessionId);
+    if (item) item.intake = intake;
+    return this.send(setSessionIntake(sessionId, intake));
+  }
+
+  currentIntake(sessionId?: string): SessionIntake {
+    const sid = sessionId ?? this.lastSessionId ?? (this.sessions.keys().next().value as string | undefined);
+    if (sid) {
+      const local = this.sessions.get(sid)?.intake;
+      if (local) return local;
+      const remote = this.roster.find((item) => item.id === sid)?.intake;
+      if (remote) return remote;
+    }
+    return this.initialIntake;
   }
 
   // ── Reads ────────────────────────────────────────────────────────────────

@@ -15,6 +15,7 @@ export interface LivePushTarget {
 }
 
 export async function deliverLivePush(meta: NotifyChannelMeta, who: string, target: LivePushTarget): Promise<void> {
+  if (meta.delivery === "queue") return;
   const text = livePushText(meta, who);
   if (text) {
     // Don't drain here: that acks any other unread message without showing

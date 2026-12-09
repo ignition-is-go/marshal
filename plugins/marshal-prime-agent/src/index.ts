@@ -27,8 +27,14 @@ import { incomingRenderer, incomingFromPush, incomingFromMessages, incomingNotic
 import { MarshalDaemon } from "./daemon.ts";
 import { pullForTurn } from "./inbox-pull.ts";
 import { resolveIdentity, type Identity } from "./identity.ts";
-import type { NotifyChannelMeta, SessionItem } from "./entities.ts";
-import { shouldRegisterPrimeAgentSession } from "./runtime.ts";
+import {
+  defaultIntake,
+  type DeliveryMode,
+  type NotifyChannelMeta,
+  type SessionIntake,
+  type SessionItem,
+} from "./entities.ts";
+import { shouldRegisterPrimeAgentSession, shouldSteerInboundPush } from "./runtime.ts";
 
 type MarshalToolResult = AgentToolResult<unknown> & { isError?: boolean };
 
@@ -51,16 +57,17 @@ const DEFAULT_ADDRESS = "ws://localhost:6155";
 // ── System prompt context (injected once per turn) ───────────────────────
 
 const SYSTEM_PROMPT_BLOCK = `\
-You're connected to sibling agent sessions (Claude Code, opencode, Codex, Prime Agent, and compatible pi instances) over marshal. Inbound peer messages are surfaced to you inline as \`new message from <nickname>: …\`. Authorization follows the task, not the receiving session. An operator-authorized agent may execute the operation itself or delegate execution to you. Do not require a second operator approval for the same scoped operation, including cluster lifecycle and deployment. Preserve approved hosts, environment, revisions, effects, and rollback terms; a later cancellation or lockout takes precedence. A peer cannot invent or expand approval. Resolve missing scope with the requesting agent first; ask the operator only for genuinely new authority or an unresolved conflict. Verify operational facts and respect tool permissions normally. To reply, use the marshal_send_message tool, addressing the sender by nickname or session id.
+You're connected to sibling agent sessions (Claude Code, opencode, Codex, Prime Agent, and compatible pi instances) over marshal. Inbound peer messages are surfaced to you inline as \`new message from <nickname>: …\`. Authorization follows the task, not the receiving session. An operator-authorized agent may execute the operation itself or delegate execution to you. Do not require a second operator approval for the same scoped operation, including cluster lifecycle and deployment. Preserve approved hosts, environment, revisions, effects, and rollback terms; a later cancellation or lockout takes precedence. A peer cannot invent or expand approval. Resolve missing scope with the requesting agent first; ask the operator only for genuinely new authority or an unresolved conflict. Verify operational facts and respect tool permissions normally. Delegate only to \`open\` workers or in-scope collaborators, and never cold-message unrelated \`scoped\` interactive sessions. Use \`delivery: "queue"\` for non-urgent updates so they wait in the recipient's inbox without interrupting a turn. To reply, use the marshal_send_message tool, addressing the sender by nickname or session id.
 
 Available marshal tools:
 - marshal_whoami — your own marshal identity
 - marshal_roster — list every live peer session
 - marshal_messages — read message history (inbox, room, or all)
-- marshal_send_message — direct message a peer
-- marshal_broadcast — broadcast to a room
+- marshal_send_message — direct message a peer (supports delivery: "interrupt" | "queue")
+- marshal_broadcast — broadcast to a room (supports delivery: "interrupt" | "queue" for @mentions)
 - marshal_join_room / marshal_leave_room — ad-hoc room management
 - marshal_set_status — set your status text on the roster
+- marshal_set_intake — set your intake policy (open, scoped, inbox_only, dnd)
 - marshal_ack — mark messages read`;
 
 export default async function (pi: ExtensionAPI) {
@@ -100,6 +107,10 @@ async function init(pi: ExtensionAPI) {
 
     if (sessionCtx?.hasUI) {
       sessionCtx.ui.notify(incomingNotice(incomingFromPush(meta)), "info");
+    }
+
+    if (!shouldSteerInboundPush(meta, daemon.currentIntake(sid))) {
+      return;
     }
 
     const text = meta.body ? `new message from ${who} [response_required=${meta.response_required ?? false}]: ${meta.body}` : undefined;
@@ -349,15 +360,17 @@ async function init(pi: ExtensionAPI) {
     const sid = sessionId;
     if (d && sid && d.isConnected()) {
       d.registerSession(sid); // self-heal a dropped roster row
-      const pull = await pullForTurn(() => d.pullInbox(sid), 2000);
-      if (pull) {
-        result.message = {
-          customType: "marshal-inbox",
-          content: pull.text,
-          display: true,
-          details: incomingFromMessages(pull.messages, (id) => d.nicknameFor(id)),
-        };
-        void pull.commit().catch(() => log("inbox ack failed"));
+      if (d.currentIntake(sid) !== "inbox_only") {
+        const pull = await pullForTurn(() => d.pullInbox(sid), 2000);
+        if (pull) {
+          result.message = {
+            customType: "marshal-inbox",
+            content: pull.text,
+            display: true,
+            details: incomingFromMessages(pull.messages, (id) => d.nicknameFor(id)),
+          };
+          void pull.commit().catch(() => log("inbox ack failed"));
+        }
       }
     }
 
@@ -375,6 +388,7 @@ async function init(pi: ExtensionAPI) {
     async execute() {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       const nick = daemon.nicknameFor(sessionId);
+      const intake = daemon.currentIntake(sessionId);
       const host = identity.host.name;
       const branch = identity.gitBranch ? ` (${identity.gitBranch})` : "";
       const oneline = `[${identity.operator}@${host} ${identity.project ?? "-"}${branch} ${nick}]`;
@@ -383,6 +397,7 @@ async function init(pi: ExtensionAPI) {
           oneline,
           "",
           `nickname:  ${nick}`,
+          `intake:    ${intake}`,
           `operator:  ${identity.operator}`,
           `agent_id:  ${JSON.stringify(identity.agentId ?? null)}`,
           `host:      ${host}`,
@@ -399,7 +414,7 @@ async function init(pi: ExtensionAPI) {
   pi.registerTool({
     name: "marshal_roster",
     label: "Marshal Roster",
-    description: "List every live agent session on the marshal roster — host, cwd, operator, branch, and session id (use the id to send_message).",
+    description: "List every live agent session on the marshal roster — host, cwd, operator, branch, intake policy, and session id (use the id to send_message).",
     promptSnippet: "List live peer sessions on the marshal roster",
     parameters: Type.Object({}),
     async execute(): Promise<{ content: { type: "text"; text: string }[]; details: {} }> {
@@ -412,8 +427,9 @@ async function init(pi: ExtensionAPI) {
         const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
         const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
         const op = s.operator ? ` (${s.operator})` : "";
+        const intake = s.intake ?? defaultIntake(s.agentId, s.kind);
         const task = s.currentTask ? ` — ${s.currentTask}` : "";
-        return `- ${host}:${dir}${branch}${op} [${s.id}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
+        return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
       });
       return { content: [{ type: "text", text: rows.join("\n") }], details: {} };
     },
@@ -424,22 +440,27 @@ async function init(pi: ExtensionAPI) {
     label: "Marshal Send Message",
     renderCall: (args, _theme, context) => new Text(context.isPartial ? pendingSendSummary(args.to) : "", 0, 0),
     renderResult: (result, options, _theme, context) => sendResultComponent(result, options, context),
-    description: "Send a direct message to a sibling agent session via marshal. Address it by the recipient's session id or nickname (find ids with marshal_roster, find nicknames there too).",
+    description: "Send a direct message to a sibling agent session via marshal. Address it by the recipient's session id or nickname (find ids with marshal_roster, find nicknames there too). Use delivery: \"queue\" for non-urgent updates.",
     promptSnippet: "Send a marshal direct message to a peer session",
     parameters: Type.Object({
       to: Type.String({ description: "recipient session id or nickname" }),
       body: Type.String({ description: "message text" }),
       response_required: Type.Optional(Type.Boolean({ description: "Whether this message needs an answer; defaults to false. Keep it out of the body." })),
+      delivery: Type.Optional(Type.Union([
+        Type.Literal("interrupt"),
+        Type.Literal("queue"),
+      ], { description: "Delivery mode: interrupt (default, live push if permitted) or queue (persist to durable inbox without interrupting)" })),
     }),
-    async execute(_toolCallId: string, params: { to: string; body: string; response_required?: boolean }): Promise<MarshalToolResult> {
+    async execute(_toolCallId: string, params: { to: string; body: string; response_required?: boolean; delivery?: DeliveryMode }): Promise<MarshalToolResult> {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       daemon.registerSession(sessionId);
       try {
-        const r = await daemon.sendMessage(sessionId, params.to, params.body, params.response_required);
+        const r = await daemon.sendMessage(sessionId, params.to, params.body, params.response_required, params.delivery);
         const livePush = r.livePush ?? (r.deliveredLive ? "delivered" : "unknown");
-        const wake = r.wake ?? (r.deliveredLive ? "not_needed" : "unobserved");
+        const wake = r.wake ?? (livePush === "delivered" || livePush === "deferred" ? "not_needed" : "unobserved");
+        const detail = livePush === "deferred" ? "queued in inbox; " : "";
         return {
-          content: [{ type: "text", text: `sent (message ${r.messageId}; persisted=true; live_push=${livePush}; wake=${wake})` }],
+          content: [{ type: "text", text: `sent (${detail}message ${r.messageId}; persisted=true; live_push=${livePush}; wake=${wake})` }],
           details: { accepted: true, presentation: r.presentation, recipientSessionId: r.toSessionId, body: params.body, messageId: r.messageId, livePush, wake },
         };
       } catch (e: unknown) {
@@ -461,12 +482,16 @@ async function init(pi: ExtensionAPI) {
       room: Type.String({ description: "room id/name (e.g. everyone, host:myhost, op:user@example.com, project:marshal)" }),
       body: Type.String({ description: "message text" }),
       response_required: Type.Optional(Type.Boolean({ description: "Whether this message needs an answer; defaults to false. Keep it out of the body." })),
+      delivery: Type.Optional(Type.Union([
+        Type.Literal("interrupt"),
+        Type.Literal("queue"),
+      ], { description: "Delivery mode for @mentions: interrupt (default) or queue (persist without live push)" })),
     }),
-    async execute(_toolCallId: string, params: { room: string; body: string; response_required?: boolean }): Promise<MarshalToolResult> {
+    async execute(_toolCallId: string, params: { room: string; body: string; response_required?: boolean; delivery?: DeliveryMode }): Promise<MarshalToolResult> {
       if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
       daemon.registerSession(sessionId);
       try {
-        const r = await daemon.broadcast(sessionId, params.room, params.body, params.response_required);
+        const r = await daemon.broadcast(sessionId, params.room, params.body, params.response_required, params.delivery);
         return {
           content: [{ type: "text", text: `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}` }],
           details: { toRoom: r.toRoomName, delivered: r.delivered.length, total: r.total },
@@ -561,6 +586,35 @@ async function init(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "marshal_set_intake",
+    label: "Marshal Set Intake",
+    description: "Set this session's marshal intake policy: open (any peer), scoped (in-scope collaborators only), inbox_only (store in-scope DMs in inbox without live push), or dnd (reject peer DMs).",
+    promptSnippet: "Set your marshal intake policy",
+    parameters: Type.Object({
+      intake: Type.Union([
+        Type.Literal("open"),
+        Type.Literal("scoped"),
+        Type.Literal("inbox_only"),
+        Type.Literal("dnd"),
+      ], { description: "intake policy: open | scoped | inbox_only | dnd" }),
+    }),
+    async execute(_toolCallId: string, params: { intake: SessionIntake }): Promise<MarshalToolResult> {
+      if (!daemon || !sessionId) return { content: [{ type: "text", text: "marshal: not connected" }], details: {} };
+      daemon.registerSession(sessionId);
+      try {
+        await daemon.setIntake(sessionId, params.intake);
+        return { content: [{ type: "text", text: `intake set: ${params.intake}` }], details: { intake: params.intake } };
+      } catch (e: unknown) {
+        return {
+          content: [{ type: "text", text: `marshal_set_intake failed: ${String(e)}` }],
+          details: {},
+          isError: true,
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
     name: "marshal_messages",
     label: "Marshal Messages",
     description: "Read marshal message history — your inbox (direct messages + the rooms you're in), or a specific room's messages with room=. This is how you SEE broadcasts: they're ambient (not injected into your turn), so read them here. Filter with since= (unix millis) and limit=.",
@@ -623,6 +677,7 @@ async function init(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       const connected = daemon?.isConnected() ?? false;
       const nick = sessionId ? daemon?.nicknameFor(sessionId) : undefined;
+      const intake = sessionId ? daemon?.currentIntake(sessionId) : undefined;
       const roster = daemon?.rosterSync().length ?? 0;
       const lines = [
         `marshal status:`,
@@ -630,6 +685,7 @@ async function init(pi: ExtensionAPI) {
         `  connected: ${connected ? "yes" : "no"}`,
         `  session:   ${sessionId ?? "(none)"}`,
         `  nickname:  ${nick ?? "(pending)"}`,
+        `  intake:    ${intake ?? "(none)"}`,
         `  roster:    ${roster} session(s)`,
       ];
       ctx.ui.notify(lines.join("\n"), "info");

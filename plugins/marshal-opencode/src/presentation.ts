@@ -39,7 +39,9 @@ export function incomingSummary(meta: NotifyChannelMeta): string {
 
 export function sendResultText(result: SendMessageResult): string {
   const livePush = result.livePush ?? (result.deliveredLive ? "delivered" : "unknown");
-  const wake = result.wake ?? (result.deliveredLive ? "not_needed" : "unobserved");
+  const wake =
+    result.wake ??
+    (livePush === "delivered" || livePush === "deferred" ? "not_needed" : "unobserved");
   const receipt = result.presentation?.to.sessionId === result.toSessionId ? result.presentation : undefined;
   const recipient = receipt?.to ?? {};
   const lines = [
@@ -47,6 +49,7 @@ export function sendResultText(result: SendMessageResult): string {
     sessionLabel(result.toSessionId),
   ];
   if (receipt) lines.push(`From: ${sessionDescription(receipt.from)}`);
-  lines.push(`sent (message ${oneLine(result.messageId)}; persisted=true; live_push=${livePush}; wake=${wake})`);
+  const detail = livePush === "deferred" ? "queued in inbox; " : "";
+  lines.push(`sent (${detail}message ${oneLine(result.messageId)}; persisted=true; live_push=${livePush}; wake=${wake})`);
   return lines.join("\n");
 }

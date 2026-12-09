@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import extension from "../src/index.ts";
-import { isPrimeAgentSubagent, shouldRegisterPrimeAgentSession } from "../src/runtime.ts";
+import { isPrimeAgentSubagent, shouldRegisterPrimeAgentSession, shouldSteerInboundPush } from "../src/runtime.ts";
 
 test("only positive integer RLM depths identify sub-agents", () => {
   for (const depth of [1, 2, 99]) assert.equal(isPrimeAgentSubagent(depth), true);
@@ -52,4 +52,13 @@ test("a child session_start cannot initialize a Marshal session", async () => {
   assert.ok(roster);
   const result = await roster.execute("call", {});
   assert.equal((result as { content: Array<{ text: string }> }).content[0].text, "marshal: not connected");
+});
+
+test("queued delivery and inbox_only intake skip live steer injection", () => {
+  assert.equal(shouldSteerInboundPush({ body: "fyi", delivery: "queue" }, "open"), false);
+  assert.equal(shouldSteerInboundPush({ body: "fyi", delivery: "queue" }, "scoped"), false);
+  assert.equal(shouldSteerInboundPush({ body: "fyi", delivery: "interrupt" }, "inbox_only"), false);
+  assert.equal(shouldSteerInboundPush({ body: "fyi" }, "inbox_only"), false);
+  assert.equal(shouldSteerInboundPush({ body: "ping", delivery: "interrupt" }, "scoped"), true);
+  assert.equal(shouldSteerInboundPush({ body: "ping" }, "open"), true);
 });

@@ -79,6 +79,18 @@ describe("deliverLivePush", () => {
     await deliverLivePush({}, "alice", session.target);
     expect(session.injected).toEqual([]);
   });
+
+  test("skips steer injection and ack when delivery is queue", async () => {
+    const session = fakeSession(["unread"]);
+    await deliverLivePush(
+      { body: "fyi", message_id: "msg_q", delivery: "queue" },
+      "alice",
+      session.target,
+    );
+    expect(session.injected).toEqual([]);
+    expect(session.acked).toEqual([]);
+    expect(session.unread).toEqual(["unread"]);
+  });
 });
 
 test("failed live body injection never acknowledges the push", async () => {

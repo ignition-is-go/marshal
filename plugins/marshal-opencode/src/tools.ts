@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { MarshalDaemon } from "./daemon.js";
+import { defaultIntake } from "./entities.js";
 import type { Identity } from "./identity.js";
 import { sendResultText } from "./presentation.js";
 
@@ -17,20 +18,36 @@ function tool<Shape extends z.ZodRawShape>(definition: {
   };
 }
 
-export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: string) {
+export function marshalTools(
+  daemon: MarshalDaemon,
+  identity: Identity,
+  cwd: string,
+  onIntakeChange?: () => void,
+) {
   return {
     marshal_send_message: tool({
       description:
         "Send a direct message to a sibling agent session via marshal. Address it by the " +
-        "recipient's session id (find ids with marshal_roster).",
+        "recipient's session id or nickname (find ids with marshal_roster). Use delivery: \"queue\" " +
+        "for non-urgent updates that should wait in the inbox without interrupting.",
       args: {
-        to: z.string().describe("recipient session id"),
+        to: z.string().describe("recipient session id or nickname"),
         body: z.string().describe("message text"),
         response_required: z.boolean().optional().describe("Whether this message needs an answer; defaults to false. Keep it out of the body."),
+        delivery: z
+          .enum(["interrupt", "queue"])
+          .optional()
+          .describe("Delivery mode: interrupt (default, live push if permitted) or queue (persist to durable inbox without interrupting)"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);
-        const r = await daemon.sendMessage(ctx.sessionID, args.to, args.body, args.response_required);
+        const r = await daemon.sendMessage(
+          ctx.sessionID,
+          args.to,
+          args.body,
+          args.response_required,
+          args.delivery,
+        );
         return sendResultText(r);
       },
     }),
@@ -43,10 +60,20 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
         room: z.string().describe("room id/name"),
         body: z.string().describe("message text"),
         response_required: z.boolean().optional().describe("Whether this message needs an answer; defaults to false. Keep it out of the body."),
+        delivery: z
+          .enum(["interrupt", "queue"])
+          .optional()
+          .describe("Delivery mode for @mentions: interrupt (default) or queue (persist without live push)"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);
-        const r = await daemon.broadcast(ctx.sessionID, args.room, args.body, args.response_required);
+        const r = await daemon.broadcast(
+          ctx.sessionID,
+          args.room,
+          args.body,
+          args.response_required,
+          args.delivery,
+        );
         return `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}`;
       },
     }),
@@ -84,13 +111,31 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
       },
     }),
 
+    marshal_set_intake: tool({
+      description:
+        "Set this session's marshal intake policy: open (any peer), scoped (in-scope collaborators only), " +
+        "inbox_only (store in-scope DMs in inbox without live push), or dnd (reject peer DMs).",
+      args: {
+        intake: z
+          .enum(["open", "scoped", "inbox_only", "dnd"])
+          .describe("intake policy: open | scoped | inbox_only | dnd"),
+      },
+      async execute(args, ctx) {
+        daemon.registerSession(ctx.sessionID);
+        await daemon.setIntake(ctx.sessionID, args.intake);
+        onIntakeChange?.();
+        return `intake set: ${args.intake}`;
+      },
+    }),
+
     marshal_whoami: tool({
       description:
         "Show THIS opencode session's marshal coordination identity — its nickname, host, " +
-        "operator, project, git branch, and session id (how peers see and address you).",
+        "operator, project, git branch, intake policy, and session id (how peers see and address you).",
       args: {},
       async execute(_args, ctx) {
         const nick = daemon.nicknameFor(ctx.sessionID);
+        const intake = daemon.currentIntake(ctx.sessionID);
         const host = identity.host.name;
         const branch = identity.gitBranch ? ` (${identity.gitBranch})` : "";
         const oneline = `[${identity.operator}@${host} ${identity.project ?? "-"}${branch} ${nick}]`;
@@ -98,6 +143,7 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
           oneline,
           "",
           `nickname:  ${nick}`,
+          `intake:    ${intake}`,
           `operator:  ${identity.operator}`,
           `agent_id:  ${JSON.stringify(identity.agentId ?? null)}`,
           `host:      ${host}`,
@@ -112,7 +158,7 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
     marshal_roster: tool({
       description:
         "List every live agent session on the marshal roster — host, cwd, operator, branch, " +
-        "and session id (use the id to send_message).",
+        "intake policy, and session id (use the id to send_message).",
       args: {},
       async execute(_args, ctx) {
         daemon.registerSession(ctx.sessionID);
@@ -123,8 +169,9 @@ export function marshalTools(daemon: MarshalDaemon, identity: Identity, cwd: str
           const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
           const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
           const op = s.operator ? ` (${s.operator})` : "";
+          const intake = s.intake ?? defaultIntake(s.agentId, s.kind);
           const task = s.currentTask ? ` — ${s.currentTask}` : "";
-          return `- ${host}:${dir}${branch}${op} [${s.id}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
+          return `- ${host}:${dir}${branch}${op} [${s.id}] [${intake}]${s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : ""}${task}`;
         });
         return rows.join("\n");
       },

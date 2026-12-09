@@ -64,6 +64,9 @@ class Marshal:
             fields["cwd"] = str(resolve_agent_cwd())
             if agent_id := os.getenv("MARSHAL_AGENT_ID"):
                 fields["agent_id"] = agent_id
+        if event == "session-register":
+            if intake := (os.getenv("MARSHAL_INTAKE") or "").strip():
+                query["intake"] = intake
         if client_ack:
             query["ack"] = "client"
         suffix = "?" + urlencode(query) if query else ""
@@ -88,12 +91,13 @@ class Marshal:
         try:
             context, headers = self.hook("prompt-submit", session_id, identity=True, client_ack=True)
             ids = json.loads(headers.get("X-Marshal-Ack-V1", "[]"))
-            if context and isinstance(ids, list) and ids and all(isinstance(value, str) for value in ids):
-                key = (session_id, turn_id)
-                with self.lock:
-                    self.pending[key] = ids
-                    if len(self.pending) > MAX_PENDING:
-                        self.pending.popitem(last=False)
+            if context and isinstance(ids, list) and all(isinstance(value, str) for value in ids):
+                if ids:
+                    key = (session_id, turn_id)
+                    with self.lock:
+                        self.pending[key] = ids
+                        if len(self.pending) > MAX_PENDING:
+                            self.pending.popitem(last=False)
                 return {"context": context}
         except ERRORS as error:
             log.debug("Marshal inbox unavailable: %s", type(error).__name__)
@@ -138,7 +142,7 @@ class Marshal:
         if method == "command":
             if not output.get("success"):
                 raise RuntimeError("Marshal command failed")
-            return output["result"]
+            return output.get("result")
         return output
 
 
@@ -174,14 +178,30 @@ def register(ctx):
              lambda _, _session_id: marshal.execute("query", "GetAllSessions", {}))
 
     def send(args, session_id):
-        return marshal.execute("command", "SendMessage", {
+        payload = {
             "toSessionId": args["to"], "body": args["body"],
             "responseRequired": args.get("response_required", False), "asSession": session_id,
-        })
+        }
+        if "delivery" in args:
+            payload["delivery"] = args["delivery"]
+        return marshal.execute("command", "SendMessage", payload)
 
-    add_tool(ctx, "marshal_send_message", "Send a direct message to a Marshal session.",
+    add_tool(ctx, "marshal_send_message",
+             "Send a direct message to a Marshal session. Pass delivery='queue' to persist to the inbox without interrupting.",
              {"to": {"type": "string"}, "body": {"type": "string"},
-              "response_required": {"type": "boolean"}}, ["to", "body"], send)
+              "response_required": {"type": "boolean"},
+              "delivery": {"type": "string", "enum": ["interrupt", "queue"]}}, ["to", "body"], send)
+
+    def set_intake(args, session_id):
+        marshal.execute("command", "SetSessionIntake", {
+            "id": session_id, "intake": args["intake"],
+        })
+        return {"id": session_id, "intake": args["intake"]}
+
+    add_tool(ctx, "marshal_set_intake",
+             "Set this session's server-enforced intake policy (open, scoped, inbox_only, or dnd).",
+             {"intake": {"type": "string", "enum": ["open", "scoped", "inbox_only", "dnd"]}},
+             ["intake"], set_intake)
 
     add_tool(ctx, "marshal_messages", "Read this session's Marshal inbox.",
              {"limit": {"type": "integer", "minimum": 1, "maximum": 50},

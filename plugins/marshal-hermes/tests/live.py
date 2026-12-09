@@ -140,6 +140,14 @@ def exercise():
     assert uncompleted in json.dumps(pending), pending
     invoke("post_llm_call", recipient, turn_id="unrelated-turn")
     assert uncompleted in json.dumps(tool("marshal_messages", recipient, unread=True))
+    intake = tool("marshal_set_intake", recipient, intake="inbox_only")
+    assert intake == {"id": recipient, "intake": "inbox_only"}, intake
+    queued = tool("marshal_send_message", sender, to=recipient, body="MARSHAL_HERMES_QUEUED", delivery="queue")
+    assert queued.get("livePush") == "deferred", queued
+    notice = invoke("pre_llm_call", recipient, turn_id="inbox-only-turn")
+    assert notice and 'mode="inbox_only"' in notice.get("context", ""), notice
+    invoke("post_llm_call", recipient, turn_id="inbox-only-turn")
+    assert "MARSHAL_HERMES_QUEUED" in json.dumps(tool("marshal_messages", recipient, unread=True))
     invoke("on_session_finalize", recipient)
     assert recipient not in json.dumps(tool("marshal_roster", sender))
     print("Hermes loaded the plugin, sent and displayed the inbox message, acked it, and cleaned up.")

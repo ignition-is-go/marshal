@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
 import { MarshalDaemon } from "../src/daemon.ts";
+import {
+  broadcastMessage,
+  defaultIntake,
+  parseSessionIntake,
+  sendMessage,
+  setSessionIntake,
+} from "../src/entities.ts";
 
 // Regression: while the marshal daemon is unreachable, daemon operations must
 // FAIL OPEN (resolve/return) rather than hang. A disconnected @myko/core client
@@ -33,5 +40,36 @@ describe("marshal-pi daemon fails open while disconnected", () => {
     ]);
 
     expect(outcome).toBeNull();
+  });
+
+  test("wire builders encode SetSessionIntake and delivery queue", () => {
+    expect(setSessionIntake("ses_1", "inbox_only")).toEqual({
+      commandId: "SetSessionIntake",
+      command: { id: "ses_1", intake: "inbox_only" },
+    });
+    expect(sendMessage("ses_1", "ses_2", "fyi", false, "queue")).toEqual({
+      commandId: "SendMessage",
+      command: { toSessionId: "ses_2", body: "fyi", responseRequired: false, delivery: "queue", asSession: "ses_1" },
+    });
+    expect(broadcastMessage("ses_1", "everyone", "@peer fyi", false, "queue")).toEqual({
+      commandId: "BroadcastMessage",
+      command: { toRoomId: "everyone", body: "@peer fyi", responseRequired: false, delivery: "queue", asSession: "ses_1" },
+    });
+    expect(parseSessionIntake("inbox-only")).toBe("inbox_only");
+    expect(defaultIntake("launch-worker")).toBe("open");
+    expect(defaultIntake(undefined)).toBe("scoped");
+  });
+
+  test("initial intake honors MARSHAL_INTAKE and inbox_only skips pullInbox", async () => {
+    const previous = process.env.MARSHAL_INTAKE;
+    process.env.MARSHAL_INTAKE = "inbox_only";
+    try {
+      const daemon = makeDaemon();
+      expect(daemon.currentIntake("ses_1")).toBe("inbox_only");
+      expect(await daemon.pullInbox("ses_1")).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.MARSHAL_INTAKE;
+      else process.env.MARSHAL_INTAKE = previous;
+    }
   });
 });

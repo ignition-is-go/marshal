@@ -15,8 +15,10 @@
 import type {
   AckMessagesResult,
   BroadcastMessageResult,
+  DeliveryMode,
   JoinRoomResult,
   LeaveRoomResult,
+  LivePushStatus,
   MessageParticipant,
   MessageView,
   ReadMessagesArgs,
@@ -25,6 +27,7 @@ import type {
   RoomMember,
   SendMessageResult,
   Session,
+  SessionIntake,
   SessionNickname,
 } from "./generated/index.ts";
 
@@ -33,20 +36,47 @@ import type {
 export type {
   AckMessagesResult,
   BroadcastMessageResult,
+  DeliveryMode,
   HostInfo,
   JoinRoomResult,
   LeaveRoomResult,
+  LivePushStatus,
   MessageView,
   ReadMessagesResult,
   Room,
   RoomMember,
   SendMessageResult,
   Session,
+  SessionIntake,
   SessionNickname,
   SessionId,
+  SetSessionIntake,
   RoomId,
   MessageId,
 } from "./generated/index.ts";
+
+export function parseSessionIntake(value?: string): SessionIntake | undefined {
+  switch (value?.trim().toLowerCase()) {
+    case "open":
+      return "open";
+    case "scoped":
+      return "scoped";
+    case "inbox_only":
+    case "inbox-only":
+      return "inbox_only";
+    case "dnd":
+      return "dnd";
+    default:
+      return undefined;
+  }
+}
+
+export function defaultIntake(agentId?: string | null, kind?: string | null): SessionIntake {
+  if (kind === "bg" || kind === "worker" || kind === "launcher" || agentId?.startsWith("launch-")) {
+    return "open";
+  }
+  return "scoped";
+}
 
 /** The roster-row payload this extension SETs. The generated `Session` type
  *  brands timestamps as `bigint` (ts-rs maps Rust `i64` that way); at runtime
@@ -77,6 +107,7 @@ export interface NotifyChannelMeta {
   from_participant?: MessageParticipant;
   to_session?: string;
   response_required?: boolean;
+  delivery?: DeliveryMode;
   /** A preview capped at `CONTEXT_BODY_MAX_CHARS`; see `body_truncated`. */
   body?: string;
   /** Set when `body` was clipped. The durable message keeps the full body. */
@@ -108,8 +139,12 @@ export function sendMessage(
   toSessionId: string,
   body: string,
   responseRequired = false,
+  delivery?: DeliveryMode,
 ): MarshalCommand<SendMessageResult> {
-  return { commandId: "SendMessage", command: { toSessionId, body, responseRequired, asSession } };
+  return {
+    commandId: "SendMessage",
+    command: stripUndefined({ toSessionId, body, responseRequired, delivery, asSession }),
+  };
 }
 
 export function broadcastMessage(
@@ -117,8 +152,12 @@ export function broadcastMessage(
   toRoomId: string,
   body: string,
   responseRequired = false,
+  delivery?: DeliveryMode,
 ): MarshalCommand<BroadcastMessageResult> {
-  return { commandId: "BroadcastMessage", command: { toRoomId, body, responseRequired, asSession } };
+  return {
+    commandId: "BroadcastMessage",
+    command: stripUndefined({ toRoomId, body, responseRequired, delivery, asSession }),
+  };
 }
 
 export function joinRoom(
@@ -150,6 +189,13 @@ export function setSessionStatus(
   currentTask: string | null,
 ): MarshalCommand<void> {
   return { commandId: "SetSessionCurrentTask", command: { id: sessionId, currentTask } };
+}
+
+export function setSessionIntake(
+  sessionId: string,
+  intake: SessionIntake,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionIntake", command: { id: sessionId, intake } };
 }
 
 /** Liveness bump — the generated setter for `Session.last_activity_at`. Mirrors

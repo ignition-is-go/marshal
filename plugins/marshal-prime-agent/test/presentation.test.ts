@@ -105,4 +105,10 @@ describe("native send tool renderer", () => {
     expect(legacy).toContain(recipient.sessionId);
     expect(legacy).not.toContain("requested-alias");
   });
+
+  test("deferred live push explains that the message is queued in the inbox", () => {
+    const deferred = outgoing(true, { livePush: "deferred", wake: "not_needed" });
+    expect(deferred).toContain("Live push: deferred (queued in inbox)");
+    expect(deferred).toContain("Wake: not_needed");
+  });
 });

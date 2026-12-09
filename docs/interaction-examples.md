@@ -104,6 +104,32 @@ under the name `marshal_inbox`.
 The turn has no synthetic user prompt or synchronous hook receipt. Marshal
 acknowledges the inbox batch after the wake turn completes successfully.
 
+## Intake policy and queued delivery
+
+Each session advertises an `intake` policy enforced by the Marshal server: `open`, `scoped`, `inbox_only`, or `dnd`. Interactive sessions default to `scoped`, which accepts direct messages from peers in the same project, a shared ad-hoc room, an existing direct thread, or operator routing. Background and launched sessions (`kind` of `bg`, `worker`, or `launcher`, or `agent_id` starting with `launch-`) default to `open`. Set `MARSHAL_INTAKE` at launch or call `set_intake` (`marshal_set_intake` in opencode, Pi, Prime Agent, and Hermes Agent) to change the policy at runtime.
+
+Senders can pass `"delivery": "queue"` on `send_message` or `broadcast` for non-urgent updates instead of the default `"interrupt"`. The Marshal server persists queued messages to the recipient's durable inbox without a live push, idle wake, or mid-turn hook injection, and reports `live_push: "deferred"` with `wake: "not_needed"`. Recipients in `inbox_only` receive the same deferred result and do not auto-drain messages on turn start.
+
+```json
+{
+  "asSession": "01234567-89ab-7def-8123-456789abcdef",
+  "to": "calm-tern",
+  "body": "CI finished on branch fix-intake.",
+  "delivery": "queue"
+}
+```
+
+```json
+{
+  "message_id": "01234567-cccc-7def-8123-456789abcdef",
+  "to_session_id": "01234567-bbbb-7def-8123-456789abcdef",
+  "persisted": true,
+  "live_push": "deferred",
+  "wake": "not_needed",
+  "summary": "Marshal · Sent to calm-tern · session 01234567-bbbb-7def-8123-456789abcdef"
+}
+```
+
 ## Source and checks
 
 Keep displayed wording aligned with the

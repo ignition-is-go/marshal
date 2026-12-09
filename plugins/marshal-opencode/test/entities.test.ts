@@ -10,14 +10,17 @@ import { describe, expect, test } from "bun:test";
 import {
   ackMessages,
   broadcastMessage,
+  defaultIntake,
   getAllRoomMembers,
   getAllRooms,
   getAllSessions,
   joinRoom,
   leaveRoom,
+  parseSessionIntake,
   readMessages,
   sendMessage,
   setLastActivityAt,
+  setSessionIntake,
   setSessionStatus,
 } from "../src/entities.js";
 
@@ -32,6 +35,7 @@ describe("command ids match the Rust struct names verbatim", () => {
     expect(ackMessages(SID, ["m1"]).commandId).toBe("AckMessages");
     expect(readMessages({ asSession: SID }).commandId).toBe("ReadMessages");
     expect(setSessionStatus(SID, "busy").commandId).toBe("SetSessionCurrentTask");
+    expect(setSessionIntake(SID, "open").commandId).toBe("SetSessionIntake");
     expect(setLastActivityAt(SID, 1).commandId).toBe("SetSessionLastActivityAt");
   });
 });
@@ -85,6 +89,39 @@ describe("command payloads are camelCase and carry asSession", () => {
 
   test("SetSessionCurrentTask is the Session.current_task setter payload", () => {
     expect(setSessionStatus(SID, "busy").command).toEqual({ id: SID, currentTask: "busy" });
+  });
+
+  test("SetSessionIntake is the Session.intake setter payload", () => {
+    expect(setSessionIntake(SID, "inbox_only").command).toEqual({ id: SID, intake: "inbox_only" });
+  });
+
+  test("delivery mode is carried on SendMessage and BroadcastMessage when set", () => {
+    expect(sendMessage(SID, "ses_to", "fyi", false, "queue").command).toEqual({
+      toSessionId: "ses_to",
+      body: "fyi",
+      responseRequired: false,
+      delivery: "queue",
+      asSession: SID,
+    });
+    expect(broadcastMessage(SID, "everyone", "@peer fyi", false, "queue").command).toEqual({
+      toRoomId: "everyone",
+      body: "@peer fyi",
+      responseRequired: false,
+      delivery: "queue",
+      asSession: SID,
+    });
+  });
+
+  test("parseSessionIntake and defaultIntake match server defaults", () => {
+    expect(parseSessionIntake("OPEN")).toBe("open");
+    expect(parseSessionIntake("inbox-only")).toBe("inbox_only");
+    expect(parseSessionIntake("inbox_only")).toBe("inbox_only");
+    expect(parseSessionIntake("dnd")).toBe("dnd");
+    expect(parseSessionIntake("bogus")).toBeUndefined();
+    expect(defaultIntake("launch-1234")).toBe("open");
+    expect(defaultIntake(undefined, "bg")).toBe("open");
+    expect(defaultIntake(undefined, "worker")).toBe("open");
+    expect(defaultIntake(undefined)).toBe("scoped");
   });
 
   test("ReadMessages always sends the non-Option bool filters", () => {

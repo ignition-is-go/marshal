@@ -24,7 +24,7 @@ import type { Event } from "@opencode-ai/sdk";
 
 import { MarshalDaemon } from "./daemon.js";
 import { resolveIdentity } from "./identity.js";
-import { pushText } from "./push.js";
+import { PushDeliveryController } from "./push.js";
 import { incomingSummary } from "./presentation.js";
 
 import { marshalInstructions } from "./instructions.js";
@@ -79,37 +79,27 @@ export const MarshalPlugin: Plugin = async (input) => {
     void client.app.log({ body: { service: "marshal", level: "info", message } }).catch(() => {});
 
   const daemon = new MarshalDaemon({ address, cwd, identity, log });
+  const pushController = new PushDeliveryController();
 
-  // Inbound peer message (real-time push) → AUTO-ADVANCE the conversation the
-  // way Claude Code's channel push does: surface the message and run a turn
-  // immediately, rather than waiting for the next user prompt. A toast gives an
-  // out-of-band cue; `session.prompt` injects the clean `new message from …`
-  // notification as a turn so the agent processes it now.
-  daemon.onNotify(async (meta) => {
-    const who = meta.from_nickname ?? meta.from_session ?? "a sibling session";
-    daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
-    void client.tui
-      .showToast({ body: { message: incomingSummary(meta), variant: "info" } })
-      .catch(() => {});
-    const sid = meta.to_session;
-    if (!sid) return;
-    log(`marshal: inbound push for session ${sid}`);
-    // NotifyChannel already carries the body. The daemon marks a delivered
-    // direct push read; anything else unread (an @mention push, a message whose
-    // push failed) is surfaced by chat.message, which also runs for this
-    // prompt. Don't drain after the prompt: by then the drain can only find
-    // messages that turned unread during the turn, and it would ack them
-    // without showing them.
-    const text = meta.body ? pushText(who, meta) : await daemon.drainInbox(sid);
-    if (!text) {
-      log(`marshal: inbound push for ${sid} had no body and inbox was empty`);
-      return;
-    }
-    log(`marshal: auto-advancing ${sid} (${text.length} chars)`);
+  const promptSession = async (sid: string, text: string) => {
     await client.session
       .prompt({ path: { id: sid }, body: { parts: [{ type: "text", text }] } })
       .then(() => log(`marshal: auto-advanced session ${sid}`))
       .catch((e: unknown) => log(`marshal: auto-advance prompt failed: ${String(e)}`));
+  };
+
+  daemon.onNotify(async (meta) => {
+    daemon.recordCommunication(meta.to_session ?? "", meta.from_session);
+    await pushController.handleNotify(meta, {
+      showToast: (m) =>
+        void client.tui
+          .showToast({ body: { message: incomingSummary(m), variant: "info" } })
+          .catch(() => {}),
+      currentIntake: (sid) => daemon.currentIntake(sid),
+      drainInbox: (sid) => daemon.drainInbox(sid),
+      prompt: promptSession,
+      log,
+    });
   });
   const titles = new SessionTitles(
     (id) => daemon.assignedNickname(id),
@@ -142,9 +132,7 @@ export const MarshalPlugin: Plugin = async (input) => {
     // injections stay clean (`new message from <nickname>: …`) instead of
     // repeating a warning block inline every time.
     "experimental.chat.system.transform": async (_input, output) => {
-      output.system.push(
-        marshalInstructions,
-      );
+      output.system.push(marshalInstructions);
     },
 
     // Roster lifecycle off the opencode event bus.
@@ -155,6 +143,10 @@ export const MarshalPlugin: Plugin = async (input) => {
       if (event.type === "session.deleted") {
         if (sid) {
           titles.remove(sid);
+          await pushController.handleSessionEvent(event.type, sid, undefined, {
+            prompt: promptSession,
+            log,
+          });
           daemon.deregisterSession(sid);
         }
         return;
@@ -166,18 +158,21 @@ export const MarshalPlugin: Plugin = async (input) => {
       // registerSession is idempotent and self-heals a dropped row, so it's
       // safe to call on session.created and on any later activity alike.
       daemon.registerSession(sid);
+      const statusType = (event.properties as { status?: { type?: string } } | undefined)?.status?.type;
+      await pushController.handleSessionEvent(event.type, sid, statusType, {
+        prompt: promptSession,
+        log,
+      });
     },
 
-    // Offline fallback: messages that arrived while this session had no live
-    // connection (delivered_live=false) aren't auto-advanced by the push above,
-    // so we drain them on the next user turn and append the clean notification
-    // as a VISIBLE text part. The daemon marks a delivered direct push read,
-    // so this only picks up messages that weren't pushed, and @mentions.
     "chat.message": async (input, output) => {
       const sid = input.sessionID ?? output.message.sessionID ?? lastActiveSession;
       if (!sid) return;
       daemon.registerSession(sid); // ensure we're on the roster before reading
-      const inbox = await daemon.drainInbox(sid);
+      const inbox = await pushController.drainForChatMessage(sid, {
+        currentIntake: (id) => daemon.currentIntake(id),
+        drainInbox: (id) => daemon.drainInbox(id),
+      });
       if (!inbox) return;
       output.parts.push({
         id: `prt_marshal_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
@@ -189,7 +184,7 @@ export const MarshalPlugin: Plugin = async (input) => {
       log(`marshal: delivered ${inbox.length}-char inbox to session ${sid}`);
     },
 
-    tool: marshalTools(daemon, identity, cwd),
+    tool: marshalTools(daemon, identity, cwd, () => ui?.invalidate({ surface: "sidebar" })),
   };
 
   // sidebar + statusline hooks — served by the ignition-is-go/opencode fork via
@@ -201,12 +196,14 @@ export const MarshalPlugin: Plugin = async (input) => {
   const sidebar = () => {
     const connected = daemon.isConnected();
     const current = daemon.currentNickname() ?? "(starting)";
+    const intake = daemon.currentIntake();
     const recent = daemon
       .recentCollaborators()
       .slice(0, 3);
     const blocks = [
       { type: "row" as const, label: "nickname", value: current, status: "success" as Status },
       { type: "row" as const, label: "status", value: connected ? "online" : "offline", status: connected ? "success" as Status : "error" as Status },
+      { type: "row" as const, label: "intake", value: intake, status: "info" as Status },
       { type: "separator" as const },
       {
         type: "section" as const,
