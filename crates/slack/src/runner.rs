@@ -102,7 +102,8 @@ impl BridgeRunner {
             config.slack_api_base.clone(),
             config.slack_bot_token.clone(),
             config.slack_app_token.clone(),
-        );
+        )
+        .with_default_icon_url(config.icon_url.clone());
 
         let myko_client = Arc::new(MykoClient::new());
         myko_client.set_protocol(MykoProtocol::JSON);
@@ -396,10 +397,21 @@ impl BridgeRunner {
                                 }
                             };
 
-                            let ack = make_ack_payload(&envelope.envelope_id);
-                            if let Err(e) = write.send(WsMessage::Text(ack.into())).await {
-                                warn!("failed to send envelope ack: {e}");
+                            if envelope.envelope_type == "hello" {
+                                info!("Slack Socket Mode hello received");
+                                continue;
+                            }
+                            if envelope.envelope_type == "disconnect" {
+                                info!("Slack Socket Mode requested disconnect; reconnecting");
                                 break;
+                            }
+
+                            if let Some(ref envelope_id) = envelope.envelope_id {
+                                let ack = make_ack_payload(envelope_id);
+                                if let Err(e) = write.send(WsMessage::Text(ack.into())).await {
+                                    warn!("failed to send envelope ack: {e}");
+                                    break;
+                                }
                             }
 
                             self.process_envelope(envelope, bot_user_id).await;
@@ -1003,6 +1015,7 @@ impl BridgeRunner {
                                 .clone()
                                 .unwrap_or_else(|| spec.name.clone()),
                             icon_emoji: spec.icon_emoji.clone(),
+                            icon_url: None,
                         };
 
                         let session_url_mrkdwn = pulse_agents
@@ -1142,6 +1155,7 @@ impl BridgeRunner {
                                             .clone()
                                             .unwrap_or_else(|| spec.name.clone()),
                                         icon_emoji: spec.icon_emoji.clone(),
+                                        icon_url: None,
                                     })
                             } else {
                                 None
@@ -1235,6 +1249,7 @@ impl BridgeRunner {
                                     .clone()
                                     .unwrap_or_else(|| spec.name.clone()),
                                 icon_emoji: spec.icon_emoji.clone(),
+                                icon_url: None,
                             })
                     };
 

@@ -21,7 +21,8 @@ pub struct AuthTest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SocketEnvelope {
-    pub envelope_id: String,
+    #[serde(default)]
+    pub envelope_id: Option<String>,
     #[serde(rename = "type")]
     pub envelope_type: String,
     #[serde(default)]
@@ -35,6 +36,8 @@ pub struct SlackPersona {
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -43,6 +46,7 @@ pub struct SlackClient {
     api_base: String,
     bot_token: String,
     app_token: String,
+    default_icon_url: Option<String>,
     user_emails: Arc<RwLock<HashMap<String, String>>>,
     email_to_users: Arc<RwLock<HashMap<String, String>>>,
     channel_names: Arc<RwLock<HashMap<String, String>>>,
@@ -55,10 +59,16 @@ impl SlackClient {
             api_base: api_base.trim_end_matches('/').to_string(),
             bot_token,
             app_token,
+            default_icon_url: None,
             user_emails: Arc::new(RwLock::new(HashMap::new())),
             email_to_users: Arc::new(RwLock::new(HashMap::new())),
             channel_names: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn with_default_icon_url(mut self, icon_url: Option<String>) -> Self {
+        self.default_icon_url = icon_url;
+        self
     }
 
     pub async fn auth_test(&self) -> Result<AuthTest> {
@@ -313,7 +323,11 @@ impl SlackClient {
             payload["username"] = serde_json::Value::String(p.username.clone());
             if let Some(ref emoji) = p.icon_emoji {
                 payload["icon_emoji"] = serde_json::Value::String(emoji.clone());
+            } else if let Some(icon_url) = p.icon_url.as_ref().or(self.default_icon_url.as_ref()) {
+                payload["icon_url"] = serde_json::Value::String(icon_url.clone());
             }
+        } else if let Some(ref icon_url) = self.default_icon_url {
+            payload["icon_url"] = serde_json::Value::String(icon_url.clone());
         }
 
         let resp = self
@@ -464,6 +478,7 @@ mod tests {
         let persona = SlackPersona {
             username: "Pulse · Infra".into(),
             icon_emoji: Some(":wrench:".into()),
+            icon_url: None,
         };
 
         let ts = client

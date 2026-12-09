@@ -22,6 +22,7 @@ pub struct Config {
     pub triage_api_key: Option<String>,
     pub triage_model: String,
     pub launch_timeout_secs: u64,
+    pub icon_url: Option<String>,
 }
 
 impl Config {
@@ -123,6 +124,18 @@ impl Config {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(90);
 
+        let icon_url = match lookup("MARSHAL_SLACK_ICON_URL") {
+            Some(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => Some("https://pulse.lucid.rocks/favicon.png".to_string()),
+        };
+
         Ok(Self {
             slack_app_token,
             slack_bot_token,
@@ -140,6 +153,7 @@ impl Config {
             triage_api_key,
             triage_model,
             launch_timeout_secs,
+            icon_url,
         })
     }
 }
@@ -166,6 +180,7 @@ impl fmt::Debug for Config {
             .field("triage_api_key", &triage_key)
             .field("triage_model", &self.triage_model)
             .field("launch_timeout_secs", &self.launch_timeout_secs)
+            .field("icon_url", &self.icon_url)
             .finish()
     }
 }

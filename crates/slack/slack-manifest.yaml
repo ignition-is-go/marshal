@@ -2,6 +2,10 @@ display_information:
   name: Pulse
   description: Bridge Slack channels and operator DMs to Pulse agent sessions via Marshal.
 features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
   bot_user:
     display_name: Pulse
     always_online: true

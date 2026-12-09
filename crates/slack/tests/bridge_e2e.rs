@@ -672,6 +672,7 @@ async fn test_bridge_e2e_full_lifecycle() {
         triage_api_key: None,
         triage_model: "gpt-4o-mini".into(),
         launch_timeout_secs: 90,
+        icon_url: None,
     };
 
     let runner = BridgeRunner::start(config)
@@ -736,7 +737,7 @@ async fn test_bridge_e2e_full_lifecycle() {
 
     // Human operator replies in that DM thread over Slack Socket Mode
     let dm_reply_envelope = SocketEnvelope {
-        envelope_id: "env-dm-reply".into(),
+        envelope_id: Some("env-dm-reply".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -781,7 +782,7 @@ async fn test_bridge_e2e_full_lifecycle() {
 
     // ─── Scenario B: Slack mention in allowlisted channel ──────────────────────
     let mention_envelope = SocketEnvelope {
-        envelope_id: "env-mention-1".into(),
+        envelope_id: Some("env-mention-1".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -858,7 +859,7 @@ async fn test_bridge_e2e_full_lifecycle() {
 
     // Event in non-allowlisted channel
     let forbidden_envelope = SocketEnvelope {
-        envelope_id: "env-forbidden".into(),
+        envelope_id: Some("env-forbidden".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -876,7 +877,7 @@ async fn test_bridge_e2e_full_lifecycle() {
 
     // Event sent by bot user itself (loop breaker)
     let bot_envelope = SocketEnvelope {
-        envelope_id: "env-bot-self".into(),
+        envelope_id: Some("env-bot-self".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -976,6 +977,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
         triage_api_key: Some("mock-triage-key".into()),
         triage_model: "gpt-4o-mini".into(),
         launch_timeout_secs: 5,
+        icon_url: None,
     };
 
     let runner = BridgeRunner::start(config)
@@ -1000,7 +1002,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
 
     // ─── Scenario 1: Direct role call (@Pulse infra restart staging) ───────────
     let direct_role_env = SocketEnvelope {
-        envelope_id: "env-direct-role".into(),
+        envelope_id: Some("env-direct-role".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -1123,7 +1125,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
 
     // Human operator replies in the thread without mention
     let followup_env = SocketEnvelope {
-        envelope_id: "env-followup-1".into(),
+        envelope_id: Some("env-followup-1".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -1187,7 +1189,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
 
     // ─── Scenario 2: Open-ended goal triage -> Coordinator ────────────────────
     let triage_coordinator_env = SocketEnvelope {
-        envelope_id: "env-triage-coord".into(),
+        envelope_id: Some("env-triage-coord".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -1261,7 +1263,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
 
     // ─── Scenario 3: Open-ended goal triage -> Single role ────────────────────
     let triage_single_env = SocketEnvelope {
-        envelope_id: "env-triage-single".into(),
+        envelope_id: Some("env-triage-single".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
@@ -1298,7 +1300,7 @@ async fn test_bridge_e2e_roles_triage_managed_launch_and_personas() {
     let launches_before = pulse_agents_server.state.launches.lock().unwrap().len();
 
     let triage_clarify_env = SocketEnvelope {
-        envelope_id: "env-triage-clarify".into(),
+        envelope_id: Some("env-triage-clarify".into()),
         envelope_type: "events_api".into(),
         payload: serde_json::json!({
             "event": {
