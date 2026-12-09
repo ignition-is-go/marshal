@@ -4,14 +4,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
 
-  // Published-package form (see README Option A):
-  "plugin": ["marshal-opencode"],
-
-  // — or — local-checkout form (Option B): reference this directory by path.
-  // "plugin": ["/abs/path/to/marshal/plugins/marshal-opencode"],
+  // Install the checkout dependencies and OpenCode SDK as described in README.
+  "plugin": ["file:///absolute/path/to/marshal/plugins/marshal-opencode/src/index.ts"],
 
   // The plugin reads its daemon address + operator from the environment, not
   // from this file, so env-propagation works the same on every shell:
-  //   export MARSHAL_DAEMON_ADDRESS=ws://marshal-01.lucid.host:6155
-  //   export MARSHAL_OPERATOR=max
+  //   export MARSHAL_DAEMON_ADDRESS=ws://127.0.0.1:6155
+  //   export MARSHAL_OPERATOR=gallery@example.invalid
 }

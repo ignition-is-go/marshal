@@ -34,9 +34,11 @@ test("extension registers native receipts and does not claim an offline send suc
     details: { accepted: true, recipientSessionId: "recipient-canonical", body: "secret body", livePush: "delivered", wake: "not_needed" },
   });
   const completed = row.render(200).join("\n");
-  expect(completed).toContain("Marshal · Sent to agent · session recipien…");
+  expect(completed).toContain("Marshal · Sent to agent");
   expect(completed).not.toContain("Sending");
   expect(completed).not.toContain("secret body");
   row.setExpanded(true);
-  expect(row.render(200).join("\n")).toContain("secret body");
+  const expanded = row.render(200).join("\n");
+  expect(expanded).toContain("recipient-canonical");
+  expect(expanded).toContain("secret body");
 });

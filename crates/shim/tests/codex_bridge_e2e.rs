@@ -1252,19 +1252,29 @@ async fn connected_bridge_repairs_manually_deleted_roster_row_without_reconnect(
         None,
     );
     bridge.wait_ready().await;
-    wait_for_sessions(&cell.ctx, &["deleted-managed-thread"]).await;
-    assert!(bridge.child.as_mut().unwrap().try_wait().unwrap().is_none());
-    cell.ctx
-        .del_by_id("Session", "deleted-managed-thread")
-        .unwrap();
-    assert!(
-        !internal_context(&cell.ctx)
+    let managed_present = || {
+        internal_context(&cell.ctx)
             .exec_query(GetAllSessions {})
             .unwrap()
             .iter()
-            .any(|row| row.id.0.as_ref() == "deleted-managed-thread")
-    );
-    wait_for_sessions(&cell.ctx, &["deleted-managed-thread"]).await;
+            .any(|row| row.id.0.as_ref() == "deleted-managed-thread" && row.managed_presence)
+    };
+    wait_until("initial managed presence", WAIT, managed_present).await;
+    assert!(bridge.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    {
+        let _guard = marshal_entities::session_lifecycle_guard();
+        cell.ctx
+            .del_by_id("Session", "deleted-managed-thread")
+            .unwrap();
+        assert!(
+            !internal_context(&cell.ctx)
+                .exec_query(GetAllSessions {})
+                .unwrap()
+                .iter()
+                .any(|row| row.id.0.as_ref() == "deleted-managed-thread")
+        );
+    }
+    wait_until("repaired managed presence", WAIT, managed_present).await;
     assert!(
         bridge.child.as_mut().unwrap().try_wait().unwrap().is_none(),
         "bridge must remain alive during repair"

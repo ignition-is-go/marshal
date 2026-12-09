@@ -1,0 +1,15 @@
+name: marshal-hermes
+version: "0.1.0"
+description: Coordinate Hermes sessions with sibling agents through Marshal.
+requires_hermes: ">=1.0.0"
+provides_tools:
+  - marshal_messages
+  - marshal_roster
+  - marshal_send_message
+  - marshal_whoami
+provides_hooks:
+  - on_session_finalize
+  - on_session_open
+  - on_session_start
+  - post_llm_call
+  - pre_llm_call

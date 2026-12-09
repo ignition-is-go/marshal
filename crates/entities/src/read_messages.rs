@@ -10,7 +10,10 @@
 //! `MessageRead` rows for the fetched set in the same transaction;
 //! idempotent if the row already exists.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use myko::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -20,6 +23,7 @@ use myko::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    GetSessionNicknamesByIds, MessageParticipant, SessionNickname, SessionNicknameId,
     message::{GetAllMessages, Message, MessageId},
     message_read::{GetAllMessageReads, MessageRead},
     room::{GetAllRooms, Room, RoomId, RoomLookupError, resolve_room},
@@ -88,6 +92,8 @@ pub struct ReadMessagesResult {
 pub struct MessageView {
     pub message_id: MessageId,
     pub from_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_participant: Option<MessageParticipant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_session_id: Option<SessionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,11 +216,40 @@ impl CommandHandler for ReadMessages {
         sorted.sort_by_key(|m| std::cmp::Reverse(m.sent_at));
         sorted.truncate(limit as usize);
 
+        let mut sender_ids = HashSet::new();
+        let nickname_ids = sorted
+            .iter()
+            .filter(|message| sender_ids.insert(message.from_session_id.0.as_ref()))
+            .map(|message| SessionNicknameId(message.from_session_id.0.clone()))
+            .collect::<Vec<_>>();
+        let session_reports: HashMap<_, _> = sessions
+            .iter()
+            .filter(|session| sender_ids.contains(session.id.0.as_ref()))
+            .map(|session| (session.id.0.as_ref(), session.as_ref()))
+            .collect();
+        let nicknames: Vec<Arc<SessionNickname>> = if nickname_ids.is_empty() {
+            Vec::new()
+        } else {
+            ctx.exec_query(GetSessionNicknamesByIds { ids: nickname_ids })
+                .unwrap_or_default()
+        };
+        let nicknames: HashMap<_, _> = nicknames
+            .iter()
+            .map(|nickname| (nickname.id.0.as_ref(), nickname.nickname.as_str()))
+            .collect();
         let views: Vec<MessageView> = sorted
             .iter()
             .map(|m| MessageView {
                 message_id: m.id.clone(),
                 from_session_id: m.from_session_id.clone(),
+                from_participant: Some(MessageParticipant::from_report(
+                    &m.from_session_id,
+                    nicknames
+                        .get(m.from_session_id.0.as_ref())
+                        .map(|nickname| (*nickname).to_owned())
+                        .unwrap_or_else(|| crate::nickname(m.from_session_id.0.as_ref())),
+                    session_reports.get(m.from_session_id.0.as_ref()).copied(),
+                )),
                 to_session_id: m.to_session_id.clone(),
                 to_room_id: m.to_room_id.clone(),
                 to_operator: m.to_operator.clone(),
