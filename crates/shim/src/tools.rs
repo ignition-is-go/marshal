@@ -4,7 +4,7 @@
 //! `marshal://rooms`, `marshal://messages?...`); they're idempotent
 //! fetches with no side effects. Write paths are MCP tools
 //! (`send_message`, `broadcast`, `join_room`, `leave_room`,
-//! `set_status`, `ack_messages`); they mutate.
+//! `set_status`, `set_intake`, `ack_messages`); they mutate.
 //!
 //! All write tools route through server-side commands so validation +
 //! persistence happen in one place. Read resources also call server
@@ -17,10 +17,12 @@ use crate::mcp::{
 };
 use hyphae::{Cell, CellImmutable, Gettable, Signal, Watchable};
 use marshal_entities::{
-    AckMessages, AckMessagesResult, BroadcastMessage, BroadcastMessageResult, JoinRoom,
-    JoinRoomResult, LeaveRoom, LeaveRoomResult, MessageId, ReadMessages, ReadMessagesResult, Room,
-    RoomId, RoomMember, SendMessage, SendMessageResult, Session, SessionId, SetSessionCurrentTask,
-    render_room_description, render_room_name,
+    AckMessages, AckMessagesResult, BroadcastMessage, BroadcastMessageResult, DeliveryMode,
+    IntakeContext, IntakeDecision, JoinRoom, JoinRoomResult, LeaveRoom, LeaveRoomResult,
+    LivePushStatus, MessageId, MessageView, ReadMessages, ReadMessagesResult, Room, RoomId,
+    RoomMember, SendMessage, SendMessageResult, Session, SessionId, SessionIntake,
+    SetSessionCurrentTask, SetSessionIntake, evaluate_intake, render_room_description,
+    render_room_name,
 };
 use myko::client::MykoClient;
 use serde_json::{Value, json};
@@ -115,6 +117,7 @@ impl Handler for CoordHandler {
         Box::pin(async move {
             match name.as_str() {
                 "set_status" => set_status(&host, &args).await,
+                "set_intake" => set_intake(&host, &args).await,
                 "send_message" => send_message(&host, &args).await,
                 "broadcast" => broadcast(&host, &args).await,
                 "join_room" => join_room(&host, &args).await,
@@ -159,7 +162,7 @@ impl Handler for CoordHandler {
             }
             match parsed.path.as_str() {
                 "whoami" => Ok(read_whoami(&host, &uri, &parsed.query)),
-                "roster" => Ok(read_roster(&host, &uri).await),
+                "roster" => Ok(read_roster(&host, &uri, &parsed.query).await),
                 "rooms" => Ok(read_rooms(&host, &uri)),
                 "messages" => read_messages(&host, &uri, &parsed.query).await,
                 other => Err(ResourceError {
@@ -204,6 +207,7 @@ fn read_whoami(
                             "session_name": s.session_name,
                             "activity": s.activity,
                             "kind": s.kind,
+                            "intake": s.effective_intake().as_str(),
                             "pid": s.pid,
                             "cwd": s.cwd,
                             "operator": s.operator,
@@ -239,6 +243,7 @@ fn read_whoami(
         };
     }
     let snapshot = host.session.lock().unwrap().clone();
+    let intake = snapshot.effective_intake();
     let agent_id = host
         .sessions_cell
         .get()
@@ -254,6 +259,7 @@ fn read_whoami(
             "session_name": snapshot.session_name,
             "activity": snapshot.activity,
             "kind": snapshot.kind,
+            "intake": intake.as_str(),
             "pid": host.pid,
             "cwd": host.cwd,
             "operator": snapshot.operator,
@@ -263,25 +269,126 @@ fn read_whoami(
     )
 }
 
-async fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
-    let presence = await_command(host.client.send_command::<marshal_entities::ReadManagedPresence, marshal_entities::ManagedPresenceSnapshot>(&marshal_entities::ReadManagedPresence {}), Duration::from_secs(3)).await.ok();
+async fn read_roster(
+    host: &ToolHost,
+    uri: &str,
+    query: &std::collections::HashMap<String, String>,
+) -> ResourceContent {
+    let caller_id = if host.is_codex {
+        query
+            .get("asSession")
+            .or_else(|| query.get("as_session"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| SessionId(Arc::from(s)))
+    } else {
+        Some(host.session.lock().unwrap().id.clone())
+    };
+    let presence_fut = await_command(
+        host.client.send_command::<
+            marshal_entities::ReadManagedPresence,
+            marshal_entities::ManagedPresenceSnapshot,
+        >(&marshal_entities::ReadManagedPresence {}),
+        Duration::from_secs(3),
+    );
+    let direct_msgs_fut = async {
+        let sid = caller_id?;
+        let cmd = ReadMessages {
+            room: None,
+            from: None,
+            to_session: Some(sid.clone()),
+            inbox: false,
+            sent: false,
+            unread: false,
+            since: None,
+            limit: Some(500),
+            as_session: host.is_codex.then_some(sid),
+        };
+        await_command(
+            host.client
+                .send_command::<ReadMessages, ReadMessagesResult>(&cmd),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .map(|result| result.messages)
+    };
+    let (presence, direct_messages) = tokio::join!(presence_fut, direct_msgs_fut);
+    let views = direct_messages.unwrap_or_default();
+    json_resource(
+        uri,
+        build_roster_value(host, query, presence.as_ref().ok(), &views),
+    )
+}
+
+fn build_roster_value(
+    host: &ToolHost,
+    query: &std::collections::HashMap<String, String>,
+    presence: Option<&marshal_entities::ManagedPresenceSnapshot>,
+    direct_messages: &[MessageView],
+) -> Value {
     let sessions: Vec<Arc<Session>> = host.sessions_cell.get();
+    let rooms: Vec<Arc<Room>> = host.rooms_cell.get();
     let members: Vec<Arc<RoomMember>> = host.members_cell.get();
+    let nicknames = host.nicknames_cell.get();
     let watchers = host.wake_watchers_cell.get();
-    let me = host.session.lock().unwrap().id.0.to_string();
+    let (me, caller_session) = if host.is_codex {
+        let as_session = query
+            .get("asSession")
+            .or_else(|| query.get("as_session"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let found = as_session.and_then(|sid| {
+            sessions
+                .iter()
+                .find(|s| s.id.0.as_ref() == sid)
+                .map(|s| (**s).clone())
+        });
+        (as_session.map(str::to_string), found)
+    } else {
+        let local = host.session.lock().unwrap().clone();
+        (Some(local.id.0.to_string()), Some(local))
+    };
+    let intake_ctx = caller_session.as_ref().map(|caller| {
+        IntakeContext::from_views(&sessions, &rooms, &members, &caller.id, direct_messages)
+    });
+    let only_reachable = query
+        .get("reachable")
+        .map(|v| parse_bool(v))
+        .unwrap_or(false);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let view: Vec<Value> = sessions
         .iter()
-        .map(|s| {
-            let rooms: Vec<&str> = members
+        .filter_map(|s| {
+            let is_self = me.as_deref() == Some(s.id.0.as_ref());
+            let reachable = caller_session
+                .as_ref()
+                .zip(intake_ctx.as_ref())
+                .map(|(caller, ctx)| {
+                    !matches!(
+                        evaluate_intake(
+                            caller,
+                            s,
+                            DeliveryMode::Interrupt,
+                            None,
+                            ctx,
+                            |id| handle_from(&nicknames, id.0.as_ref()),
+                        ),
+                        IntakeDecision::Reject { .. }
+                    )
+                });
+            if only_reachable && !is_self && reachable == Some(false) {
+                return None;
+            }
+            let session_rooms: Vec<&str> = members
                 .iter()
                 .filter(|m| m.session_id == s.id)
                 .map(|m| m.room_id.0.as_ref())
                 .collect();
-            json!({
+            let mut row = json!({
                 "session_id": s.id.0.as_ref(),
-                "nickname": handle_for(host, s.id.0.as_ref()),
-                "is_self": s.id.0.as_ref() == me.as_str(),
+                "nickname": handle_from(&nicknames, s.id.0.as_ref()),
+                "is_self": is_self,
                 "pid": s.pid,
                 "cwd": s.cwd,
                 "git_branch": s.git_branch,
@@ -289,10 +396,11 @@ async fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 "session_name": s.session_name,
                 "activity": s.activity,
                 "kind": s.kind,
+                "intake": s.effective_intake().as_str(),
                 "operator": s.operator,
                 "agent_id": s.agent_id,
                 "managed_presence": s.managed_presence,
-                "runtime_present": presence.as_ref().and_then(|snapshot| if snapshot.sessions.contains(&s.id) { Some(true) } else { s.managed_presence.then_some(false) }),
+                "runtime_present": presence.and_then(|snapshot| if snapshot.sessions.contains(&s.id) { Some(true) } else { s.managed_presence.then_some(false) }),
                 "host": s.host,
                 "project": s.project,
                 "connected_at": s.connected_at,
@@ -308,11 +416,15 @@ async fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 // Would a message wake it? `waiting` is observed by the daemon; `channel`
                 // and `busy` are declared by the session, which can claim anything.
                 "wake": marshal_entities::wake_state(s, &watchers, now_ms).as_str(),
-                "rooms": rooms,
-            })
+                "rooms": session_rooms,
+            });
+            if let Some(is_reachable) = reachable {
+                row["reachable"] = json!(is_reachable);
+            }
+            Some(row)
         })
         .collect();
-    json_resource(uri, json!({ "sessions": view }))
+    json!({ "sessions": view })
 }
 
 fn read_rooms(host: &ToolHost, uri: &str) -> ResourceContent {
@@ -485,12 +597,60 @@ async fn set_status(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolEr
     Ok(ToolOutcome::Json(json!({ "ok": true })))
 }
 
+fn parse_intake(args: &Value) -> Result<SessionIntake, ToolError> {
+    let raw = arg_str(
+        args,
+        "intake",
+        "set_intake: missing `intake` (expected open, scoped, inbox_only, or dnd)",
+    )?;
+    SessionIntake::parse(&raw).ok_or_else(|| {
+        ToolError::invalid_params(format!(
+            "set_intake: invalid `intake` '{raw}' (expected open, scoped, inbox_only, or dnd)"
+        ))
+    })
+}
+
+async fn set_intake(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolError> {
+    let parsed = parse_intake(args)?;
+    let id = caller(host, args)?.unwrap_or_else(|| host.session.lock().unwrap().id.clone());
+    let cell = host
+        .client
+        .send_command::<SetSessionIntake, ()>(&SetSessionIntake {
+            id,
+            intake: Some(parsed),
+        });
+    await_command(cell, REQUEST_TIMEOUT)
+        .await
+        .map_err(ToolError::invalid_params)?;
+    if !host.is_codex {
+        host.session.lock().unwrap().intake = Some(parsed);
+    }
+    Ok(ToolOutcome::Json(json!({
+        "ok": true,
+        "intake": parsed.as_str(),
+    })))
+}
+
 fn response_required(args: &Value) -> Result<bool, ToolError> {
     match args.get("response_required") {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(ToolError::invalid_params(
             "response_required must be a boolean",
+        )),
+    }
+}
+
+fn delivery_mode(args: &Value) -> Result<DeliveryMode, ToolError> {
+    match args.get("delivery") {
+        None => Ok(DeliveryMode::Interrupt),
+        Some(Value::String(raw)) => DeliveryMode::parse(raw).ok_or_else(|| {
+            ToolError::invalid_params(format!(
+                "delivery must be 'interrupt' or 'queue', got '{raw}'"
+            ))
+        }),
+        Some(_) => Err(ToolError::invalid_params(
+            "delivery must be a string ('interrupt' or 'queue')",
         )),
     }
 }
@@ -512,7 +672,7 @@ async fn send_message(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
         .unwrap_or_else(|| SessionId(std::sync::Arc::from(to.as_str())));
     let cmd = SendMessage {
         response_required: response_required(args)?,
-        delivery: marshal_entities::DeliveryMode::Interrupt,
+        delivery: delivery_mode(args)?,
         to_session_id,
         body,
         as_session: caller(host, args)?,
@@ -534,6 +694,13 @@ fn send_message_output(result: &SendMessageResult) -> Value {
     // returns, so `wake=unobserved` is an observation boundary, not a failure.
     let live_push = result.effective_live_push();
     let wake = result.effective_wake();
+    let delivery = if result.delivered_live {
+        "live"
+    } else if live_push == LivePushStatus::Deferred {
+        "deferred"
+    } else {
+        "inbox"
+    };
     let mut output = json!({
         "message_id": result.message_id.0.as_ref(),
         "to_session_id": result.to_session_id.0.as_ref(),
@@ -541,10 +708,8 @@ fn send_message_output(result: &SendMessageResult) -> Value {
         "persisted": true,
         "live_push": live_push,
         "wake": wake,
-        // Compatibility fields. `delivery=live` and `delivered_live=true`
-        // mean only that the live-channel push landed.
         "delivered": true,
-        "delivery": if result.delivered_live { "live" } else { "inbox" },
+        "delivery": delivery,
         "delivered_live": result.delivered_live,
     });
     if let Some(presentation) = &result.presentation {
@@ -559,7 +724,7 @@ async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolErr
     let body = arg_str(args, "body", "broadcast: missing `body`")?;
     let cmd = BroadcastMessage {
         response_required: response_required(args)?,
-        delivery: marshal_entities::DeliveryMode::Interrupt,
+        delivery: delivery_mode(args)?,
         to_room_id: RoomId(Arc::<str>::from(to_room.as_str())),
         body,
         as_session: caller(host, args)?,
@@ -717,25 +882,51 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "set_intake".into(),
+            description: "Set this session's server-enforced intake policy controlling which peer direct messages and @mentions are accepted and whether they may live-push or wake this session.".into(),
+            input_schema: write_schema(is_codex,
+                json!({
+                    "intake": {
+                        "type": "string",
+                        "enum": ["open", "scoped", "inbox_only", "dnd"],
+                        "description": "Intake policy: `open` accepts peer DMs/@mentions from any session with live push/wake; `scoped` accepts only in-scope collaborators (same project, shared ad-hoc room, prior DM from you, or operator-addressed mail); `inbox_only` uses scoped rules and persists to durable inbox without live push, idle wake, or mid-turn interrupts; `dnd` rejects all peer DMs/@mentions (self-send and verified operator consoles still pass)."
+                    }
+                }),
+                &["intake"],
+            ),
+        },
+        ToolDef {
             name: "send_message".into(),
-            description: "Direct messages interrupt one recipient and consume transcript context. Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage; `live_push` covers synchronous delivery; `wake` may remain `unobserved` because wake happens asynchronously.".into(),
+            description: "Direct messages consume transcript context and, with delivery='interrupt' (default), interrupt one recipient via live push, idle wake, or mid-turn tool hook. Use delivery='interrupt' for blockers or time-sensitive coordination; use delivery='queue' to persist to the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook interrupt. Scoped interactive sessions reject cold unrelated DMs (same project, shared ad-hoc room, prior DM from the recipient, or operator email required). Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage; `live_push` covers synchronous delivery; `wake` may remain `unobserved` because wake happens asynchronously.".into(),
             input_schema: write_schema(is_codex,
                 json!({
                     "to":   { "type": "string", "description": "Nickname, session id/prefix, or operator email from the roster." },
                     "body": { "type": "string", "description": "Message body." },
-                    "response_required": { "type": "boolean", "default": false, "description": "Whether this message needs an answer. Normally false for answers, results, and release notices." }
+                    "response_required": { "type": "boolean", "default": false, "description": "Whether this message needs an answer. Normally false for answers, results, and release notices." },
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["interrupt", "queue"],
+                        "default": "interrupt",
+                        "description": "Delivery mode: `interrupt` (default) attempts live push, idle wake, and mid-turn tool-hook delivery for blockers or time-sensitive coordination; `queue` persists to the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook interrupt."
+                    }
                 }),
                 &["to", "body"],
             ),
         },
         ToolDef {
             name: "broadcast".into(),
-            description: "Coordinate a shared resource or dependency with affected room members. Set response_required=true only when an answer is needed, and name the agents expected to answer. Keep that requirement out of the body. Request responses only for unresolved questions or agreements; completed notices normally require no response. Send updates only when recipients are waiting on the fact or must change their next action. An @mention also creates a direct interrupt, so use one only when that peer needs to act or reply. Returns counts plus bounded failure and mention details.".into(),
+            description: "Coordinate a shared resource or dependency with affected room members. Set response_required=true only when an answer is needed, and name the agents expected to answer. Keep that requirement out of the body. Request responses only for unresolved questions or agreements; completed notices normally require no response. Send updates only when recipients are waiting on the fact or must change their next action. An @mention also creates a direct ping (use delivery='queue' to leave @mention pings in the recipient's inbox without interrupting, or delivery='interrupt' only when that peer needs to act or reply now). Returns counts plus bounded failure and mention details.".into(),
             input_schema: write_schema(is_codex,
                 json!({
                     "to_room": { "type": "string", "description": "Room id from marshal://rooms — `everyone`, `op:*`, `project:*`, or any ad-hoc room id." },
                     "body":    { "type": "string", "description": "Message body." },
-                    "response_required": { "type": "boolean", "default": false, "description": "Whether the named recipients need to answer. Defaults to false." }
+                    "response_required": { "type": "boolean", "default": false, "description": "Whether the named recipients need to answer. Defaults to false." },
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["interrupt", "queue"],
+                        "default": "interrupt",
+                        "description": "Delivery mode for @mention pings: `interrupt` (default) attempts live push, idle wake, and mid-turn tool-hook delivery; `queue` persists @mention pings to the recipient's durable inbox without interrupting."
+                    }
                 }),
                 &["to_room", "body"],
             ),
@@ -796,17 +987,26 @@ pub fn resources_def(is_codex: bool) -> Vec<ResourceDef> {
     } else {
         ""
     };
+    let roster_codex_as = if is_codex {
+        " Under Codex, add `?asSession=<id>` to compute `reachable`."
+    } else {
+        ""
+    };
     vec![
         ResourceDef {
             uri: "marshal://whoami".into(),
             name: "whoami".into(),
-            description: format!("This session's id, pid, cwd, operator, and host info.{codex_as}"),
+            description: format!(
+                "This session's id, pid, cwd, operator, host info, and intake policy.{codex_as}"
+            ),
             mime_type: "application/json".into(),
         },
         ResourceDef {
             uri: "marshal://roster".into(),
             name: "roster".into(),
-            description: "Every live session with its id, cwd, git branch, status, operator, host, project, and room memberships.".into(),
+            description: format!(
+                "Every live session with its id, cwd, git branch, status, operator, host, project, intake policy (`intake`), reachability (`reachable`), and room memberships. Pass `?reachable=true` to filter to reachable peers (plus self).{roster_codex_as}"
+            ),
             mime_type: "application/json".into(),
         },
         ResourceDef {
@@ -818,7 +1018,9 @@ pub fn resources_def(is_codex: bool) -> Vec<ResourceDef> {
         ResourceDef {
             uri: "marshal://messages".into(),
             name: "messages".into(),
-            description: format!("Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership).{codex_as}"),
+            description: format!(
+                "Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership).{codex_as}"
+            ),
             mime_type: "application/json".into(),
         },
     ]
@@ -1106,8 +1308,8 @@ mod tests {
     }
 
     use marshal_entities::{
-        DeliveredRecipient, FailedRecipient, LivePushStatus, SessionNickname, SessionNicknameId,
-        WakeStatus,
+        DeliveredRecipient, FailedRecipient, RoomKind, RoomMemberId, SessionNickname,
+        SessionNicknameId, WakeStatus,
     };
 
     fn session(id: &str) -> Arc<Session> {
@@ -1259,5 +1461,343 @@ mod tests {
         assert_eq!(output["mentioned"].as_array().unwrap().len(), 10);
         assert_eq!(output["mentioned_omitted"], 5);
         assert!(output.get("delivered").is_none());
+    }
+
+    #[test]
+    fn delivery_mode_defaults_parses_and_rejects_invalid_values() {
+        assert_eq!(delivery_mode(&json!({})).unwrap(), DeliveryMode::Interrupt);
+        assert_eq!(
+            delivery_mode(&json!({"delivery": "interrupt"})).unwrap(),
+            DeliveryMode::Interrupt
+        );
+        assert_eq!(
+            delivery_mode(&json!({"delivery": "queue"})).unwrap(),
+            DeliveryMode::Queue
+        );
+        assert_eq!(
+            delivery_mode(&json!({"delivery": "QUEUE"})).unwrap(),
+            DeliveryMode::Queue
+        );
+        for bad in [
+            json!({"delivery": "urgent"}),
+            json!({"delivery": ""}),
+            json!({"delivery": true}),
+            json!({"delivery": 42}),
+            json!({"delivery": null}),
+        ] {
+            let err = delivery_mode(&bad).unwrap_err();
+            assert_eq!(err.code, crate::mcp::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    #[test]
+    fn set_intake_schema_and_validation_match_server_modes() {
+        let claude_tools = tools_def(false);
+        let set_intake_def = claude_tools
+            .iter()
+            .find(|t| t.name == "set_intake")
+            .expect("set_intake tool present");
+        assert_eq!(
+            set_intake_def.input_schema["properties"]["intake"]["enum"],
+            json!(["open", "scoped", "inbox_only", "dnd"])
+        );
+        assert_eq!(set_intake_def.input_schema["required"], json!(["intake"]));
+
+        let codex_tools = tools_def(true);
+        let codex_set_intake = codex_tools
+            .iter()
+            .find(|t| t.name == "set_intake")
+            .expect("set_intake tool present for codex");
+        assert_eq!(
+            codex_set_intake.input_schema["required"],
+            json!(["intake", "asSession"])
+        );
+
+        for tool_name in ["send_message", "broadcast"] {
+            let def = claude_tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} tool present"));
+            assert_eq!(
+                def.input_schema["properties"]["delivery"]["enum"],
+                json!(["interrupt", "queue"])
+            );
+            assert_eq!(
+                def.input_schema["properties"]["delivery"]["default"],
+                json!("interrupt")
+            );
+        }
+
+        let resources = resources_def(true);
+        let roster_def = resources
+            .iter()
+            .find(|r| r.name == "roster")
+            .expect("roster resource present");
+        assert!(roster_def.description.contains("intake"));
+        assert!(roster_def.description.contains("reachable"));
+        assert!(roster_def.description.contains("?reachable=true"));
+
+        for (raw, expected) in [
+            ("open", SessionIntake::Open),
+            ("scoped", SessionIntake::Scoped),
+            ("inbox_only", SessionIntake::InboxOnly),
+            ("inbox-only", SessionIntake::InboxOnly),
+            ("dnd", SessionIntake::Dnd),
+            ("OPEN", SessionIntake::Open),
+        ] {
+            assert_eq!(parse_intake(&json!({"intake": raw})).unwrap(), expected);
+        }
+        for bad in [
+            json!({}),
+            json!({"intake": "muted"}),
+            json!({"intake": ""}),
+            json!({"intake": 123}),
+            json!({"intake": null}),
+        ] {
+            let err = parse_intake(&bad).unwrap_err();
+            assert_eq!(err.code, crate::mcp::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    #[test]
+    fn deferred_send_reports_deferred_live_push_and_not_needed_wake() {
+        let output = send_message_output(&result(
+            LivePushStatus::Deferred,
+            WakeStatus::NotNeeded,
+            false,
+        ));
+
+        assert_eq!(output["persisted"], true);
+        assert_eq!(output["live_push"], "deferred");
+        assert_eq!(output["wake"], "not_needed");
+        assert_eq!(output["delivered_live"], false);
+        assert_eq!(output["delivery"], "deferred");
+    }
+
+    #[test]
+    fn whoami_outputs_effective_intake_for_codex_and_non_codex() {
+        let mut codex_row = (*session("codex-1")).clone();
+        codex_row.intake = Some(SessionIntake::InboxOnly);
+        let codex_host = ToolHost {
+            client: Arc::new(MykoClient::new()),
+            pid: 1,
+            cwd: "/repo".into(),
+            is_codex: true,
+            harness: "codex",
+            session: Arc::new(Mutex::new((*session("placeholder")).clone())),
+            sessions_cell: Cell::new(vec![Arc::new(codex_row)]).lock(),
+            rooms_cell: Cell::new(vec![]).lock(),
+            members_cell: Cell::new(vec![]).lock(),
+            nicknames_cell: Cell::new(vec![]).lock(),
+            wake_watchers_cell: Cell::new(vec![]).lock(),
+        };
+        let parsed = ParsedUri::parse("marshal://whoami?asSession=codex-1").unwrap();
+        let codex_res = read_whoami(&codex_host, "marshal://whoami", &parsed.query);
+        let codex_json: Value = serde_json::from_str(&codex_res.text).unwrap();
+        assert_eq!(codex_json["intake"], "inbox_only");
+
+        let mut local = (*session("claude-1")).clone();
+        local.kind = Some("worker".into());
+        let claude_host = ToolHost {
+            client: Arc::new(MykoClient::new()),
+            pid: 2,
+            cwd: "/repo".into(),
+            is_codex: false,
+            harness: "claude",
+            session: Arc::new(Mutex::new(local)),
+            sessions_cell: Cell::new(vec![]).lock(),
+            rooms_cell: Cell::new(vec![]).lock(),
+            members_cell: Cell::new(vec![]).lock(),
+            nicknames_cell: Cell::new(vec![]).lock(),
+            wake_watchers_cell: Cell::new(vec![]).lock(),
+        };
+        let empty = std::collections::HashMap::new();
+        let claude_res = read_whoami(&claude_host, "marshal://whoami", &empty);
+        let claude_json: Value = serde_json::from_str(&claude_res.text).unwrap();
+        assert_eq!(claude_json["intake"], "open");
+
+        claude_host.session.lock().unwrap().intake = Some(SessionIntake::Dnd);
+        let dnd_res = read_whoami(&claude_host, "marshal://whoami", &empty);
+        let dnd_json: Value = serde_json::from_str(&dnd_res.text).unwrap();
+        assert_eq!(dnd_json["intake"], "dnd");
+    }
+
+    #[test]
+    fn roster_reports_intake_and_reachability_and_filters_when_requested() {
+        let make = |id: &str, cwd: &str, kind: Option<&str>, intake: Option<SessionIntake>| {
+            let mut s = (*session(id)).clone();
+            s.cwd = cwd.into();
+            s.kind = kind.map(str::to_owned);
+            s.intake = intake;
+            Arc::new(s)
+        };
+
+        let me = make("self", "/work/alpha", Some("interactive"), None);
+        let same_proj = make("same-proj", "/work/alpha", Some("interactive"), None);
+        let same_proj_inbox = make(
+            "same-proj-inbox",
+            "/work/alpha",
+            Some("interactive"),
+            Some(SessionIntake::InboxOnly),
+        );
+        let other_proj_scoped = make("other-proj", "/work/beta", Some("interactive"), None);
+        let shared_room_peer = make("shared-room", "/work/gamma", Some("interactive"), None);
+        let open_worker = make("open-worker", "/work/delta", Some("worker"), None);
+        let dnd_peer = make("dnd-peer", "/work/alpha", None, Some(SessionIntake::Dnd));
+
+        let adhoc_room = Arc::new(Room {
+            id: RoomId(Arc::from("sync")),
+            name: "Sync".into(),
+            description: None,
+            kind: RoomKind::Adhoc,
+            created_at: 0,
+        });
+        let members = vec![
+            Arc::new(RoomMember {
+                id: RoomMemberId(Arc::from(RoomMember::make_id("sync", "self"))),
+                room_id: RoomId(Arc::from("sync")),
+                session_id: SessionId(Arc::from("self")),
+                joined_at: 0,
+            }),
+            Arc::new(RoomMember {
+                id: RoomMemberId(Arc::from(RoomMember::make_id("sync", "shared-room"))),
+                room_id: RoomId(Arc::from("sync")),
+                session_id: SessionId(Arc::from("shared-room")),
+                joined_at: 0,
+            }),
+        ];
+        let sessions = vec![
+            Arc::clone(&me),
+            same_proj,
+            same_proj_inbox,
+            other_proj_scoped,
+            shared_room_peer,
+            open_worker,
+            dnd_peer,
+        ];
+
+        let host = ToolHost {
+            client: Arc::new(MykoClient::new()),
+            pid: 1,
+            cwd: "/work/alpha".into(),
+            is_codex: false,
+            harness: "claude",
+            session: Arc::new(Mutex::new((*me).clone())),
+            sessions_cell: Cell::new(sessions.clone()).lock(),
+            rooms_cell: Cell::new(vec![Arc::clone(&adhoc_room)]).lock(),
+            members_cell: Cell::new(members.clone()).lock(),
+            nicknames_cell: Cell::new(vec![]).lock(),
+            wake_watchers_cell: Cell::new(vec![]).lock(),
+        };
+
+        let all = build_roster_value(&host, &std::collections::HashMap::new(), None, &[]);
+        let rows = all["sessions"].as_array().unwrap();
+        let row_for = |id: &str| {
+            rows.iter()
+                .find(|r| r["session_id"] == id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        };
+        assert_eq!(row_for("self")["intake"], "scoped");
+        assert_eq!(row_for("self")["reachable"], true);
+        assert_eq!(row_for("self")["is_self"], true);
+        assert_eq!(row_for("same-proj")["intake"], "scoped");
+        assert_eq!(row_for("same-proj")["reachable"], true);
+        assert_eq!(row_for("same-proj-inbox")["intake"], "inbox_only");
+        assert_eq!(row_for("same-proj-inbox")["reachable"], true);
+        assert_eq!(row_for("other-proj")["intake"], "scoped");
+        assert_eq!(row_for("other-proj")["reachable"], false);
+        assert_eq!(row_for("shared-room")["intake"], "scoped");
+        assert_eq!(row_for("shared-room")["reachable"], true);
+        assert_eq!(row_for("open-worker")["intake"], "open");
+        assert_eq!(row_for("open-worker")["reachable"], true);
+        assert_eq!(row_for("dnd-peer")["intake"], "dnd");
+        assert_eq!(row_for("dnd-peer")["reachable"], false);
+
+        let prior_dm = vec![MessageView {
+            message_id: MessageId(Arc::from("m-1")),
+            from_session_id: SessionId(Arc::from("other-proj")),
+            from_participant: None,
+            to_session_id: Some(SessionId(Arc::from("self"))),
+            to_room_id: None,
+            to_operator: None,
+            response_required: false,
+            delivery: DeliveryMode::Interrupt,
+            body: "hi".into(),
+            sent_at: 1,
+            read_by_me: true,
+        }];
+        let with_prior_dm =
+            build_roster_value(&host, &std::collections::HashMap::new(), None, &prior_dm);
+        let prior_rows = with_prior_dm["sessions"].as_array().unwrap();
+        let prior_other = prior_rows
+            .iter()
+            .find(|r| r["session_id"] == "other-proj")
+            .unwrap();
+        assert_eq!(prior_other["reachable"], true);
+
+        let filtered_query = ParsedUri::parse("marshal://roster?reachable=true")
+            .unwrap()
+            .query;
+        let filtered = build_roster_value(&host, &filtered_query, None, &[]);
+        let filtered_ids: Vec<&str> = filtered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            filtered_ids,
+            vec![
+                "self",
+                "same-proj",
+                "same-proj-inbox",
+                "shared-room",
+                "open-worker",
+            ]
+        );
+
+        let codex_host = ToolHost {
+            client: Arc::new(MykoClient::new()),
+            pid: 1,
+            cwd: "/work/alpha".into(),
+            is_codex: true,
+            harness: "codex",
+            session: Arc::new(Mutex::new((*session("placeholder")).clone())),
+            sessions_cell: Cell::new(sessions).lock(),
+            rooms_cell: Cell::new(vec![adhoc_room]).lock(),
+            members_cell: Cell::new(members).lock(),
+            nicknames_cell: Cell::new(vec![]).lock(),
+            wake_watchers_cell: Cell::new(vec![]).lock(),
+        };
+        let codex_anon =
+            build_roster_value(&codex_host, &std::collections::HashMap::new(), None, &[]);
+        for row in codex_anon["sessions"].as_array().unwrap() {
+            assert!(row.get("intake").is_some());
+            assert!(row.get("reachable").is_none());
+            assert_eq!(row["is_self"], false);
+        }
+
+        let codex_query = ParsedUri::parse("marshal://roster?asSession=self&reachable=true")
+            .unwrap()
+            .query;
+        let codex_filtered = build_roster_value(&codex_host, &codex_query, None, &[]);
+        let codex_ids: Vec<&str> = codex_filtered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            codex_ids,
+            vec![
+                "self",
+                "same-proj",
+                "same-proj-inbox",
+                "shared-room",
+                "open-worker",
+            ]
+        );
+        assert_eq!(codex_filtered["sessions"][0]["is_self"], true);
+        assert_eq!(codex_filtered["sessions"][0]["reachable"], true);
     }
 }

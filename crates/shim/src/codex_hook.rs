@@ -116,34 +116,8 @@ pub fn run_for(harness: Harness, ep: &str, base_override: Option<&str>) {
     let base = resolve_base(base_override);
     let host = short_host();
     let op = operator();
-    // Map the hook entry point to (daemon endpoint, Codex hook-event name). The
-    // tool-use entry points reuse the prompt-submit INBOX endpoint so an
-    // actively-working agent surfaces peer messages at tool boundaries — not only
-    // on a user prompt (Codex has no server→model push; hooks are the only inbound).
-    // Grok's SessionStart hook cannot deliver context, and acknowledging mail
-    // there would drop it. Register the roster row without surfacing the inbox.
-    // `stop` reuses the inbox endpoint but prints only when mail is present:
-    // an identity-only body would keep Grok's turn alive with nothing to do.
-    let (endpoint, event) = match (harness, ep) {
-        (Harness::Grok, "session-start") => ("session-register", "SessionStart"),
-        (_, "session-start") => ("session-start", "SessionStart"),
-        (_, "session-end") => ("session-end", "SessionEnd"),
-        (_, "prompt-submit") => ("prompt-submit", "UserPromptSubmit"),
-        (_, "pre-tool-use") => ("prompt-submit", "PreToolUse"),
-        (_, "post-tool-use") => ("prompt-submit", "PostToolUse"),
-        (Harness::Grok, "stop") => ("prompt-submit", "Stop"),
-        _ => ("prompt-submit", "UserPromptSubmit"),
-    };
+    let (event, path) = hook_endpoint_and_path(harness, ep, &host, &op, intake_from_env());
     let body = registration_body(sid, cwd, agent_id_from_env().as_deref());
-    // `ack=client`: the daemon marks the mail read only when this hook says it
-    // has printed it, so a reply lost on the way (a hook killed at its timeout,
-    // a dropped proxy hop) leaves the mail unread.
-    let path = format!(
-        "/hook/{endpoint}?host={}&operator={}&harness={}&ack=client&format=json-v1",
-        url_q(&host),
-        url_q(&op),
-        harness.name()
-    );
 
     let outgoing = outgoing_receipt(&v, ep, sid).map(|receipt| receipt.sent_summary());
     let deadline = Instant::now() + harness.timeout();
@@ -730,11 +704,7 @@ pub(crate) fn register_session(
     agent_id: Option<&str>,
 ) -> Option<String> {
     let body = registration_body(session_id, cwd, agent_id);
-    let path = format!(
-        "/hook/session-register?host={}&operator={}&harness=codex",
-        url_q(&short_host()),
-        url_q(&operator())
-    );
+    let path = register_session_path(&short_host(), &operator(), intake_from_env());
     let response = http_post(base, &path, &body, TIMEOUT)?;
     if let Ok(identity) = serde_json::from_str::<serde_json::Value>(&response)
         && identity.get("session_id").and_then(|v| v.as_str()) == Some(session_id)
@@ -949,6 +919,64 @@ pub(crate) fn agent_id_from_env() -> Option<String> {
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     })
+}
+
+pub(crate) fn intake_from_env() -> Option<marshal_entities::SessionIntake> {
+    std::env::var("MARSHAL_INTAKE")
+        .ok()
+        .and_then(|value| marshal_entities::SessionIntake::parse(&value))
+}
+
+fn hook_endpoint_and_path(
+    harness: Harness,
+    ep: &str,
+    host: &str,
+    op: &str,
+    intake: Option<marshal_entities::SessionIntake>,
+) -> (&'static str, String) {
+    let (endpoint, event, is_tool_boundary) = match (harness, ep) {
+        (Harness::Grok, "session-start") => ("session-register", "SessionStart", false),
+        (_, "session-start") => ("session-start", "SessionStart", false),
+        (_, "session-end") => ("session-end", "SessionEnd", false),
+        (_, "prompt-submit") => ("prompt-submit", "UserPromptSubmit", false),
+        (_, "pre-tool-use") => ("prompt-submit", "PreToolUse", true),
+        (_, "post-tool-use") => ("prompt-submit", "PostToolUse", true),
+        (Harness::Grok, "stop") => ("prompt-submit", "Stop", false),
+        _ => ("prompt-submit", "UserPromptSubmit", false),
+    };
+    let mut path = format!(
+        "/hook/{endpoint}?host={}&operator={}&harness={}&ack=client&format=json-v1",
+        url_q(host),
+        url_q(op),
+        harness.name()
+    );
+    if is_tool_boundary {
+        path.push_str("&boundary=tool");
+    }
+    if matches!(endpoint, "session-start" | "session-register")
+        && let Some(mode) = intake
+    {
+        path.push_str("&intake=");
+        path.push_str(mode.as_str());
+    }
+    (event, path)
+}
+
+fn register_session_path(
+    host: &str,
+    op: &str,
+    intake: Option<marshal_entities::SessionIntake>,
+) -> String {
+    let mut path = format!(
+        "/hook/session-register?host={}&operator={}&harness=codex",
+        url_q(host),
+        url_q(op)
+    );
+    if let Some(mode) = intake {
+        path.push_str("&intake=");
+        path.push_str(mode.as_str());
+    }
+    path
 }
 
 fn registration_body(session_id: &str, cwd: &str, agent_id: Option<&str>) -> String {
@@ -1171,5 +1199,122 @@ mod tests {
         );
         assert_eq!(base_from_daemon("ws://[::1]:6155"), "http://[::1]:6156");
         assert_eq!(base_from_daemon(""), "http://localhost:6156");
+    }
+
+    #[test]
+    fn tool_hooks_tag_tool_boundary_without_tagging_prompt_or_session_start() {
+        for harness in [Harness::Codex, Harness::Claude, Harness::Grok] {
+            for (ep, expected_event) in [
+                ("pre-tool-use", "PreToolUse"),
+                ("post-tool-use", "PostToolUse"),
+            ] {
+                let (event, path) = hook_endpoint_and_path(harness, ep, "node", "alice", None);
+                assert_eq!(event, expected_event);
+                assert!(path.starts_with("/hook/prompt-submit?"), "{path}");
+                assert!(
+                    path.contains("&boundary=tool"),
+                    "{ep} must include boundary=tool: {path}"
+                );
+            }
+        }
+        let (stop_event, stop_path) =
+            hook_endpoint_and_path(Harness::Grok, "stop", "node", "alice", None);
+        assert_eq!(stop_event, "Stop");
+        assert!(stop_path.starts_with("/hook/prompt-submit?"), "{stop_path}");
+        assert!(!stop_path.contains("boundary="), "{stop_path}");
+
+        let (grok_start_event, grok_start_path) =
+            hook_endpoint_and_path(Harness::Grok, "session-start", "node", "alice", None);
+        assert_eq!(grok_start_event, "SessionStart");
+        assert!(
+            grok_start_path.starts_with("/hook/session-register?"),
+            "{grok_start_path}"
+        );
+        assert!(!grok_start_path.contains("boundary="), "{grok_start_path}");
+
+        for harness in [Harness::Codex, Harness::Claude] {
+            for (ep, expected_prefix, expected_event) in [
+                ("prompt-submit", "/hook/prompt-submit?", "UserPromptSubmit"),
+                ("session-start", "/hook/session-start?", "SessionStart"),
+                ("session-end", "/hook/session-end?", "SessionEnd"),
+            ] {
+                let (event, path) = hook_endpoint_and_path(harness, ep, "node", "alice", None);
+                assert_eq!(event, expected_event);
+                assert!(path.starts_with(expected_prefix), "{path}");
+                assert!(
+                    !path.contains("boundary="),
+                    "{ep} must not include boundary=tool: {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intake_override_applies_only_to_session_start_and_session_register() {
+        use marshal_entities::SessionIntake;
+
+        let (_, start_open) = hook_endpoint_and_path(
+            Harness::Codex,
+            "session-start",
+            "node",
+            "alice",
+            Some(SessionIntake::Open),
+        );
+        assert!(start_open.contains("&intake=open"), "{start_open}");
+        assert!(!start_open.contains("boundary="), "{start_open}");
+
+        let (_, grok_start_open) = hook_endpoint_and_path(
+            Harness::Grok,
+            "session-start",
+            "node",
+            "alice",
+            Some(SessionIntake::Open),
+        );
+        assert!(
+            grok_start_open.starts_with("/hook/session-register?"),
+            "{grok_start_open}"
+        );
+        assert!(
+            grok_start_open.contains("&intake=open"),
+            "{grok_start_open}"
+        );
+        assert!(!grok_start_open.contains("boundary="), "{grok_start_open}");
+
+        let (_, start_none) =
+            hook_endpoint_and_path(Harness::Claude, "session-start", "node", "alice", None);
+        assert!(!start_none.contains("intake="), "{start_none}");
+
+        for ep in [
+            "prompt-submit",
+            "pre-tool-use",
+            "post-tool-use",
+            "session-end",
+        ] {
+            let (_, path) = hook_endpoint_and_path(
+                Harness::Codex,
+                ep,
+                "node",
+                "alice",
+                Some(SessionIntake::Dnd),
+            );
+            assert!(
+                !path.contains("intake="),
+                "{ep} must not clobber runtime intake: {path}"
+            );
+        }
+
+        let reg_with = register_session_path("node", "alice", Some(SessionIntake::InboxOnly));
+        assert!(
+            reg_with.starts_with("/hook/session-register?"),
+            "{reg_with}"
+        );
+        assert!(reg_with.contains("&intake=inbox_only"), "{reg_with}");
+
+        let reg_without = register_session_path("node", "alice", None);
+        assert!(
+            reg_without.starts_with("/hook/session-register?"),
+            "{reg_without}"
+        );
+        assert!(!reg_without.contains("intake="), "{reg_without}");
     }
 }

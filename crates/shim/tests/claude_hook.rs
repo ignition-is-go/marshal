@@ -733,3 +733,80 @@ fn both_harness_hooks_transport_normalized_metadata_only_in_json_body() {
         }
     }
 }
+
+#[test]
+fn hooks_tag_tool_boundary_and_forward_marshal_intake_only_on_session_start() {
+    let run_with_intake = |args: &[&str], base: &str, intake: Option<&str>| {
+        let mut command = Command::new(SHIM);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        command.env_remove("MARSHAL_INTAKE");
+        if let Some(intake) = intake {
+            command.env("MARSHAL_INTAKE", intake);
+        }
+        let mut child = command
+            .args(args)
+            .env("MARSHAL_BASE_URL", base)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn marshal-shim hook");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(HOOK_INPUT.as_bytes())
+            .unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+
+    for harness in ["codex-hook", "claude-hook"] {
+        let (base, seen) = fake_hook_listener("");
+        run_with_intake(&[harness, "session-start"], &base, Some("inbox_only"));
+        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            seen.request_line.contains("&intake=inbox_only"),
+            "{}",
+            seen.request_line
+        );
+        assert!(
+            !seen.request_line.contains("boundary="),
+            "{}",
+            seen.request_line
+        );
+
+        let (base, seen) = fake_hook_listener("");
+        run_with_intake(&[harness, "prompt-submit"], &base, Some("open"));
+        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !seen.request_line.contains("intake="),
+            "{}",
+            seen.request_line
+        );
+        assert!(
+            !seen.request_line.contains("boundary="),
+            "{}",
+            seen.request_line
+        );
+
+        for ep in ["pre-tool-use", "post-tool-use"] {
+            let (base, seen) = fake_hook_listener("");
+            run_with_intake(&[harness, ep], &base, Some("open"));
+            let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                seen.request_line.contains("&boundary=tool"),
+                "{ep}: {}",
+                seen.request_line
+            );
+            assert!(
+                !seen.request_line.contains("intake="),
+                "{ep}: {}",
+                seen.request_line
+            );
+        }
+    }
+}
