@@ -29,7 +29,7 @@ export interface SendDetails {
 
 function oneLine(value: unknown): string {
   return typeof value === "string"
-    ? value.replace(/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, "")
+    ? value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
     : "";
 }
 
@@ -138,16 +138,18 @@ export const incomingRenderer: MessageRenderer<IncomingDetails> = (message, opti
 
 /** One `marshal_roster` line. `nickname` is the daemon's nickname lookup, which answers with the
  *  session id until the daemon assigns one. The line always opens with it: every later field is set
- *  by the peer (a host named "x on box" must not pass for a nickname), and the whole line goes
- *  through `oneLine`, so one session is one line with no control or bidi characters. */
+ *  by the peer (a host named "x on box" must not pass for a nickname). Each field goes through
+ *  `oneLine` and is capped, so one session is one bounded line with no control, bidi or other
+ *  invisible format characters. */
 export function rosterRow(s: SessionItem, nickname: string): string {
-  const dir = s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?";
-  const branch = s.gitBranch ? ` @${s.gitBranch}` : "";
-  const project = s.project && s.project !== dir ? ` project=${s.project}` : "";
-  const op = s.operator ? ` (${s.operator})` : "";
-  const agent = s.agentId ? ` agent_id=${JSON.stringify(s.agentId)}` : "";
-  const task = s.currentTask ? ` — ${s.currentTask}` : "";
-  return oneLine(`- ${nickname || s.id} on ${s.host?.name ?? "?"}:${dir}${branch}${project}${op} [${s.id}]${agent}${task}`);
+  const peer = (value: unknown) => [...oneLine(value)].slice(0, 200).join("");
+  const dir = peer(s.cwd.split(/[/\\]/).filter(Boolean).pop() ?? "?");
+  const branch = s.gitBranch ? ` @${peer(s.gitBranch)}` : "";
+  const project = s.project && peer(s.project) !== dir ? ` project=${peer(s.project)}` : "";
+  const op = s.operator ? ` (${peer(s.operator)})` : "";
+  const agent = s.agentId ? ` agent_id=${JSON.stringify(peer(s.agentId))}` : "";
+  const task = s.currentTask ? ` — ${peer(s.currentTask)}` : "";
+  return `- ${peer(nickname || s.id)} on ${peer(s.host?.name ?? "?")}:${dir}${branch}${project}${op} [${peer(s.id)}]${agent}${task}`;
 }
 
 export function pendingSendSummary(address?: string): string {

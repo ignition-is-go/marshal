@@ -55,4 +55,17 @@ describe("roster rows", () => {
     expect(row).not.toMatch(/[\n\u202e]/);
     expect(row).toContain("Continue the goal:The objective");
   });
+
+  test("drop invisible format characters a peer could hide text in", () => {
+    const hidden = "\u200b\u2060\ufeff\u00ad" + String.fromCodePoint(0xe0041, 0xe0042);
+    const row = rosterRow(session({ project: `sh${hidden}op`, currentTask: `idle${hidden}` }), "quiet-heron");
+    expect(row).toBe("- quiet-heron on box:shop @main (op) [pi-0123456789ab] — idle");
+  });
+
+  test("cap each peer field so one session cannot flood the roster", () => {
+    const row = rosterRow(session({ project: "p".repeat(5000), currentTask: "t".repeat(100_000) }), "quiet-heron");
+    expect(row.startsWith("- quiet-heron on box:shop @main project=")).toBe(true);
+    expect(row).toContain(` project=${"p".repeat(200)} (op)`);
+    expect(row.endsWith(` — ${"t".repeat(200)}`)).toBe(true);
+  });
 });
