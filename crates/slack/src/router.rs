@@ -410,11 +410,11 @@ pub fn format_roster(
 }
 
 pub fn format_help() -> String {
-    "*Marshal Slack Bridge*\n\
-    • `@Marshal roster` or `/marshal roster` — List live active sessions\n\
-    • `@Marshal help` or `/marshal help` — Show this help message\n\
-    • `@Marshal @<target> <message>` — Send directed message to an agent by nickname or session ID\n\
-    • In an active agent thread, simply reply to continue the conversation."
+    "*Pulse (Marshal Slack Bridge)*\n\
+    • `@Pulse roster` or `/pulse roster`: List live active sessions\n\
+    • `@Pulse help` or `/pulse help`: Show this help message\n\
+    • `@Pulse @<target> <message>`: Send a direct message to a session by nickname or ID\n\
+    • Reply in an active agent thread to continue the conversation."
         .to_string()
 }
 

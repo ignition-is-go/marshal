@@ -1,14 +1,14 @@
 display_information:
-  name: Marshal
-  description: Slack Socket Mode bridge for marshal-server coordination mesh
+  name: Pulse
+  description: Bridge Slack channels and operator DMs to Pulse agent sessions via Marshal.
 features:
   bot_user:
-    display_name: Marshal
+    display_name: Pulse
     always_online: true
   slash_commands:
-    - command: /marshal
-      description: Marshal mesh interaction
-      usage_hint: roster | status | @<nickname> <message>
+    - command: /pulse
+      description: Inspect the active session roster or coordinate with Pulse agents
+      usage_hint: roster | help | @<nickname> <message>
       should_escape: false
 oauth_config:
   scopes:

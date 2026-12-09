@@ -11,7 +11,7 @@ Because it uses Socket Mode, `marshal-slack` establishes outbound WebSocket conn
 3. Choose your workspace and paste the manifest from [`crates/slack/slack-manifest.yaml`](../crates/slack/slack-manifest.yaml).
 4. In **Settings -> Socket Mode**, verify Socket Mode is enabled. Generate an app-level token with the `connections:write` scope and name it (for example `marshal-socket`). Copy this token; it starts with `xapp-`.
 5. In **Settings -> Install App**, install the application to your workspace. Copy the **Bot User OAuth Token**; it starts with `xoxb-`.
-6. Invite the bot user `@Marshal` to any channels where you want agent notifications or commands enabled. Note their channel IDs (for example `C0123456789`).
+6. Invite the bot user `@Pulse` to any channels where you want agent notifications or commands enabled. Note their channel IDs (for example `C0123456789`).
 
 ## 2. Run locally for testing
 
@@ -27,9 +27,9 @@ cargo run --bin marshal-slack
 ```
 
 Once running:
-- Mention `@Marshal roster` or run `/marshal roster` in an allowlisted channel to view active sessions.
-- Mention `@Marshal @<nickname> <message>` to route a direct message to a session.
-- Reply in any thread where Marshal posted to continue the conversation with that agent.
+- Mention `@Pulse roster` or run `/pulse roster` in an allowlisted channel to view active sessions.
+- Mention `@Pulse @<nickname> <message>` to route a direct message to a session.
+- Reply in any thread where Pulse posted to continue the conversation with that agent.
 
 ## 3. Deploy to Kubernetes
 
