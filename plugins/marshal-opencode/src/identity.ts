@@ -1,7 +1,6 @@
 // Resolve the session-identity metadata the roster shows for this opencode
 // session: operator, host, git branch, and project basename. Mirrors the Rust
-// shim's startup probes (main.rs::detect_*), but runs in-process via opencode's
-// Bun `$` shell instead of std::process.
+// shim's startup probes (main.rs::detect_*).
 
 import type { PluginInput } from "@opencode-ai/plugin";
 
@@ -31,22 +30,27 @@ function normalizeOs(platform: string): string {
   }
 }
 
-async function tryText($: Shell, run: () => ReturnType<Shell>): Promise<string | undefined> {
-  try {
-    const out = (await run().text()).trim();
-    return out.length > 0 ? out : undefined;
-  } catch {
-    return undefined;
-  }
+export function resolveIdentity($: Shell, cwd: string): Promise<Identity> {
+  return resolveIdentityWith(cwd, (command, args) => $`${command} ${args}`.text());
 }
 
-export async function resolveIdentity($: Shell, cwd: string): Promise<Identity> {
+export async function resolveIdentityWith(
+  cwd: string,
+  run: (command: string, args: string[]) => Promise<string>,
+): Promise<Identity> {
+  const tryText = async (command: string, args: string[] = []) => {
+    try {
+      return (await run(command, args)).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
   // Operator: explicit override → unix `$USER` → windows `%USERNAME%` →
   // "anonymous" (same precedence as the Rust shim's detect_operator).
   const operator =
     process.env.MARSHAL_OPERATOR || process.env.USER || process.env.USERNAME || "anonymous";
 
-  const hostnameRaw = await tryText($, () => $`hostname`);
+  const hostnameRaw = await tryText("hostname");
   // `hostname` can return an FQDN; the daemon's host:* auto-room keys on the
   // short name, so drop the domain (matches the daemon's own trimming).
   const name = (hostnameRaw ?? "unknown").split(".")[0] || "unknown";
@@ -57,10 +61,10 @@ export async function resolveIdentity($: Shell, cwd: string): Promise<Identity> 
     arch: process.arch,
   };
 
-  let gitBranch = await tryText($, () => $`git -C ${cwd} rev-parse --abbrev-ref HEAD`);
+  let gitBranch = await tryText("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
   if (gitBranch === "HEAD") gitBranch = undefined; // detached head → no branch
 
-  const toplevel = await tryText($, () => $`git -C ${cwd} rev-parse --show-toplevel`);
+  const toplevel = await tryText("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
   const project = toplevel ? toplevel.split(/[/\\]/).pop() || undefined : undefined;
 
   return { operator, host, gitBranch, project, agentId: process.env.MARSHAL_AGENT_ID?.trim() || undefined };

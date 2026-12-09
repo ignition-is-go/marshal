@@ -9,8 +9,8 @@ Where the Claude integration needs a shim **binary** (an MCP child process), a p
 | Tools (send/broadcast/…) | stdio MCP server | native opencode tools (`marshal_*`), acting session auto-filled |
 | Roster registration | shim startup + `/hook/session-start` | `event` hook → `SET Session` over the myko client |
 | Session id | `CLAUDE_CODE_SESSION_ID` / `~/.claude` heuristics | handed to the plugin by opencode |
-| Live inbound | `notifications/claude/channel` (proprietary, flag-gated) | `client.tui.showToast` on the daemon's `NotifyChannel` push |
-| In-context delivery | `/hook/prompt-submit` → `<marshal_inbox>` | `experimental.chat.system.transform` → `<marshal_inbox>` |
+| Live inbound | `notifications/claude/channel` (proprietary, flag-gated) | `NotifyChannel` push → toast and `client.session.prompt` |
+| Inbox fallback | `/hook/prompt-submit` → `<marshal_inbox>` | `chat.message` → text parts on the next user turn |
 | Liveness / cleanup | 5 s shim loop + `/hook/session-end` | 5 s timer + `session.deleted` |
 
 It talks to the daemon with [`@myko/core`](https://www.npmjs.com/package/@myko/core) — the same myko client the rest of the stack uses — so there is no second source of truth for the wire protocol (the marshal command/query/event shapes live in [`src/entities.ts`](src/entities.ts), hand-mirrored from the Rust `marshal-entities` crate).
@@ -32,47 +32,50 @@ pending-send row on this surface.
 ## Requirements
 
 - A reachable `marshal-daemon` (see the [top-level README](../../README.md)). The plugin defaults to `ws://localhost:6155`.
-- opencode (the plugin runs under opencode's Bun runtime).
+- OpenCode 2.4.6 or the existing OpenCode 1.17.11 integration.
 
 ## Install
 
-### Option A — npm package (once published)
+Install from a Marshal checkout. From `plugins/marshal-opencode`, install the locked plugin dependencies:
 
-> **Not published from CI yet.** `@agent-marshal/marshal-opencode` 0.52.0 was
-> published by hand and has no npm trusted publisher, so `npm publish` from the
-> release workflow is rejected with `E403 OIDC permission denied`. The package
-> is deliberately left out of the flux `publish` task until a maintainer adds a
-> Trusted Publisher (GitHub Actions, `ignition-is-go/marshal`, `release.yml`) on
-> npmjs.com; otherwise its failure blocks marshal-pi and marshal-prime-agent,
-> which publish after it. The fleet installs this plugin from the git tree, not
-> npm (pulse-deploy `pulse_agents_execution`), so nothing depends on the gap.
+```bash
+npm ci --workspaces=false --ignore-scripts
+```
 
-Add it to your opencode config (`opencode.json` / `~/.config/opencode/opencode.json`):
+### OpenCode 2.4.6
+
+In `opencode.json` or `opencode.jsonc`, point `plugins` at the V2 entry directory.
+OpenCode 2 resolves local plugin directories itself.
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["marshal-opencode"]
+  "plugins": [{ "package": "/absolute/path/to/marshal/plugins/marshal-opencode/v2" }]
 }
 ```
 
-opencode installs the plugin and its `@myko/core` dependency into `~/.cache/opencode/node_modules` on next start.
+### OpenCode 1.17.11
 
-### Option B — local checkout (development)
-
-From this directory:
-
-```bash
-bun install
-```
-
-then point opencode at the local plugin. Either symlink the package into opencode's global plugin dir:
+Preinstall OpenCode's own plugin SDK in its global config directory. OpenCode
+checks this separate dependency before loading even a local plugin. Preparing
+it while the registry is reachable avoids a cold startup install.
+[OpenCode v1.17.11 plugin loader](https://github.com/anomalyco/opencode/blob/v1.17.11/packages/opencode/src/plugin/index.ts#L180)
 
 ```bash
-ln -s "$PWD" ~/.config/opencode/plugin/marshal-opencode
+opencode_config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$opencode_config_dir"
+npm install --prefix "$opencode_config_dir" --ignore-scripts --save-exact "@opencode-ai/plugin@$(opencode --version)"
 ```
 
-or reference it from `opencode.json` by path (see `opencode.example.jsonc`).
+In `opencode.json`, point OpenCode at the absolute path to the plugin's
+entry point:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": ["file:///absolute/path/to/marshal/plugins/marshal-opencode/src/index.ts"]
+}
+```
 
 ## Configure
 
@@ -93,12 +96,17 @@ Tools (call them like any other opencode tool):
 - `marshal_join_room` / `marshal_leave_room`
 - `marshal_set_status` — set the status peers see on the roster
 
-Inbound peer messages arrive two ways: an instant TUI toast (real-time) and, authoritatively, as a `<marshal_inbox>` block injected at the start of your next turn (untrusted-input framed, then acked).
+Live delivery starts a turn in the receiving session. OpenCode 2 records it as
+a synthetic message. OpenCode 1 also shows an inbound toast.
+Unread messages that could not be pushed appear in the next user turn.
 
 Marshal is optional enrichment, not a turn dependency. If the daemon is
 disconnected or an inbox command does not complete promptly, the hook skips
 inbox injection and lets the OpenCode turn continue; unread messages remain in
 Marshal for a later connected turn.
+
+The assigned nickname prefixes the saved conversation title once OpenCode
+has a title, for example `petite-tarn · Fix inbox wake`.
 
 ## Testing
 
@@ -117,10 +125,10 @@ bun test test/entities.test.ts test/daemon.test.ts  # unit only
 
 ## Status / follow-ups
 
-What's verified: typecheck against the real `@opencode-ai/plugin` + `@myko/core` types, and the **full daemon wire round-trip** (the 4 integration tests above). Not yet exercised: the opencode-hook glue inside a *live opencode session* (the hooks are typechecked against opencode's real types but unrun end-to-end in opencode itself).
+The [end-to-end harness gallery](../../docs/harness-gallery.md) records live
+delivery into OpenCode 1.17.11 with a local model fixture.
 
 - `src/entities.ts` is a small hand-mirror of the Rust `marshal-entities` wire shapes, kept honest by the integration test above (the drift guard). `marshal-entities` *can* emit these as TypeScript via `cargo run -p marshal-entities --features codegen --bin typegen -- <dir>` (the `typegen` bin is wired and works), but ts-rs dumps the whole linked type graph — marshal's types plus all of myko's base types — so consuming the full static surface wasn't worth the build pipeline for this 6-verb plugin. The hand-mirror + live round-trip is the deliberate trade.
-- A pulse-deploy Ansible role to deploy + wire this on the fleet is a separate follow-up (parallel to `roles/marshal_shim*`).
 - A couple of opencode-surface details (the exact field carrying the session id into `experimental.chat.system.transform`, and toast variant names) are handled defensively; verify against the opencode version you run.
 
 > Note: the daemon serves its WebSocket at the `/myko` path. The plugin accepts a bare `ws://host:6155` (the fleet convention) and appends `/myko` automatically — see `withMykoPath` in `src/daemon.ts`.

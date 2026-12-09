@@ -169,9 +169,20 @@ export class MarshalDaemon {
     // …and the daemon-assigned handles, read wherever we show a nickname.
     this.watch(getAllSessionNicknames()).subscribe((items) => {
       this.nicknames = items;
+      this.nicknamesChangedHandler?.();
     });
 
     this.client.setAddress(withMykoPath(this.cfg.address));
+  }
+
+  private nicknamesChangedHandler?: () => void;
+
+  onNicknamesChanged(handler: () => void): void {
+    this.nicknamesChangedHandler = handler;
+  }
+
+  assignedNickname(sessionId: string): string | undefined {
+    return this.nicknames.find((item) => item.id === sessionId)?.nickname;
   }
 
   onNotify(handler: NotifyHandler): void {
