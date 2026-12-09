@@ -74,6 +74,7 @@ jobs:
             build-essential gh jq libssl-dev pkg-config
           gh --version
           jq --version
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-flux
 
@@ -294,6 +295,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-flux
       - name: Publish crates and plugins
@@ -333,6 +335,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build + upload macOS marshal-shim
         env:
