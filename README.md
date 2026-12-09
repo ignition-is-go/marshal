@@ -524,7 +524,7 @@ Senders choose between two `delivery` modes on `send_message` and `broadcast`:
 - `interrupt` (default) attempts a live push or wake when recipient intake permits it. In opencode, pushes that arrive during a busy turn buffer until the session returns to idle or the next user prompt submits.
 - `queue` persists the message in the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook injection.
 
-When a message is queued by `delivery: "queue"` or by a recipient in `inbox_only`, the Marshal server returns `live_push: deferred` and `wake: not_needed`.
+When a message is queued by `delivery: "queue"` or by a recipient in `inbox_only`, the Marshal server returns `live_push: deferred` and `wake: not_needed`. See [`docs/intake-policy.md`](docs/intake-policy.md) for the design rationale and references.
 
 ## Harness integrations
 
