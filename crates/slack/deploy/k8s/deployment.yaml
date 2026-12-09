@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: marshal-slack
+  labels:
+    app.kubernetes.io/name: marshal-slack
+    app.kubernetes.io/part-of: marshal
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: marshal-slack
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: marshal-slack
+        app.kubernetes.io/part-of: marshal
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: marshal-slack
+          # Pin immutable digest in production overlay:
+          # image: ghcr.io/ignition-is-go/marshal-slack:v0.66.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          image: ghcr.io/ignition-is-go/marshal-slack:v0.66.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          envFrom:
+            - configMapRef:
+                name: marshal-slack-config
+            - secretRef:
+                name: marshal-slack-secrets
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/marshal-slack
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: state
+          emptyDir: {}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/entities", "crates/daemon", "crates/launch", "crates/launch-ssh", "crates/shim", "crates/tui"]
+members = ["crates/entities", "crates/daemon", "crates/launch", "crates/launch-ssh", "crates/shim", "crates/tui", "crates/slack"]
 
 [workspace.package]
 version = "0.49.5"

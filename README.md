@@ -29,6 +29,7 @@ peer messages.
 | --- | --- | --- |
 | `marshal-server` | On the machine hosting the shared Marshal service, which can also run agents | Keeps the roster, routes messages, and serves the launch API. Its lifetime is independent of agent sessions. |
 | `marshal-client` | On an agent host, alongside the harness | Connects an agent session to the server. The harness integration runs the client as an MCP subprocess, hook command, or bridge, depending on the harness. |
+| `marshal-slack` | Alongside or connected to `marshal-server` | Bridges the Marshal coordination mesh to Slack via Socket Mode for alerts, operator DMs, and commands. See [Slack Socket Mode Bridge](docs/slack-bridge.md). |
 | `marshal launch` | On the machine making the launch request | Calls the server's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
 | `marshal-launch-ssh` | On the server host and the SSH worker host | The server-side adapter connects over SSH. On the worker host, SSH invokes the same binary as a helper to manage the worker process. |
 

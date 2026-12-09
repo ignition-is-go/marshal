@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: marshal-slack-config
+data:
+  MARSHAL_SERVER_ADDRESS: "ws://marshal-mesh:6155"
+  SLACK_ALLOWED_CHANNELS: ""
+  MARSHAL_SLACK_STATE_DIR: "/var/lib/marshal-slack"
+  MARSHAL_SLACK_ROOM_PREFIX: "slack-"
+  MARSHAL_SLACK_SESSION_ID: "marshal-slack"

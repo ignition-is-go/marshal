@@ -1,0 +1,40 @@
+display_information:
+  name: Marshal
+  description: Slack Socket Mode bridge for marshal-server coordination mesh
+features:
+  bot_user:
+    display_name: Marshal
+    always_online: true
+  slash_commands:
+    - command: /marshal
+      description: Marshal mesh interaction
+      usage_hint: roster | status | @<nickname> <message>
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - channels:history
+      - channels:read
+      - groups:history
+      - groups:read
+      - im:history
+      - im:read
+      - im:write
+      - chat:write
+      - reactions:write
+      - users:read
+      - users:read.email
+      - commands
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

@@ -1,0 +1,37 @@
+[package]
+name = "marshal-slack"
+version = "0.66.0"
+edition.workspace = true
+license.workspace = true
+description = "Slack Socket Mode bridge for marshal-server"
+repository = "https://github.com/ignition-is-go/marshal"
+keywords = ["marshal", "slack", "agent", "bridge", "myko"]
+categories = ["network-programming", "command-line-utilities"]
+
+[[bin]]
+name = "marshal-slack"
+path = "src/main.rs"
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "publish"]
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+env_logger = { workspace = true }
+futures-util = { workspace = true }
+hyphae = { workspace = true }
+log = { workspace = true }
+marshal-entities = { workspace = true }
+myko = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = "1"
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+marshal-daemon = { path = "../daemon" }
+myko-server = { workspace = true }
+tempfile = "3"
