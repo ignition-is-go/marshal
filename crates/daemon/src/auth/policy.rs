@@ -70,6 +70,9 @@ mod tests {
             "JoinRoom",
             "LeaveRoom",
             "SetSessionLastActivityAt",
+            "SetSessionIntake",
+            "SetSessionSessionUrl",
+            "SetSessionLeviTask",
         ] {
             assert!(
                 MarshalPolicy
@@ -86,6 +89,8 @@ mod tests {
             "RegisterOperatorConsole",
             "CloseOperatorConsole",
             "ImportSandboxRun",
+            "AddRoomMember",
+            "RemoveRoomMember",
         ] {
             assert!(
                 MarshalPolicy
@@ -127,6 +132,10 @@ mod tests {
             ("SendMessage", json!({"asSession":"console-user:tab"})),
             ("DeleteSession", json!({"id":"console-user:tab"})),
             ("SetSessionLastActivityAt", json!({"id":"console-user:tab"})),
+            (
+                "SetSessionIntake",
+                json!({"id":"console-user:tab","intake":"open"}),
+            ),
         ] {
             assert!(
                 MarshalPolicy

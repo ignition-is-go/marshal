@@ -5,7 +5,7 @@ import type { Plugin } from "@opencode/plugin";
 import { MarshalDaemon } from "../src/daemon.js";
 import { resolveIdentityWith } from "../src/identity.js";
 import { marshalInstructions } from "../src/instructions.js";
-import { pushText } from "../src/push.js";
+import { PushDeliveryController } from "../src/push.js";
 import { SessionTitles } from "../src/titles.js";
 import { marshalTools } from "../src/tools.js";
 
@@ -26,25 +26,33 @@ export default {
       identity,
       log,
     });
+    const pushController = new PushDeliveryController();
     const sessions = new Map<string, Parameters<typeof ctx.session.get>[0]["sessionID"]>();
     const titles = new SessionTitles(
       (id) => daemon.assignedNickname(id),
       async (sessionID, title) => { await ctx.session.update({ sessionID, title }); },
       log,
     );
+    const promptSession = async (sid: string, text: string) => {
+      const sessionID = sessions.get(sid);
+      if (!sessionID) return;
+      await ctx.session.synthetic({ sessionID, text }).catch((error: unknown) =>
+        log(`marshal: OpenCode live delivery failed: ${String(error)}`),
+      );
+    };
 
     daemon.onNicknamesChanged(() => titles.refresh());
     daemon.onNotify(async (meta) => {
       const sessionID = sessions.get(meta.to_session ?? "");
       if (!sessionID) return;
       daemon.recordCommunication(sessionID, meta.from_session);
-      const who = meta.from_nickname ?? meta.from_session ?? "a sibling session";
-      const text = meta.body ? pushText(who, meta) : await daemon.drainInbox(sessionID);
-      if (text) {
-        await ctx.session.synthetic({ sessionID, text }).catch((error: unknown) =>
-          log(`marshal: OpenCode live delivery failed: ${String(error)}`),
-        );
-      }
+      await pushController.handleNotify(meta, {
+        showToast: () => {},
+        currentIntake: (sid) => daemon.currentIntake(sid),
+        drainInbox: (sid) => daemon.drainInbox(sid),
+        prompt: promptSession,
+        log,
+      });
     });
 
     await ctx.session.hook("prompt", async (event) => {
@@ -57,7 +65,10 @@ export default {
           if (session.title && sessions.has(sessionID)) titles.observe(sessionID, session.title);
         }).catch((error: unknown) => log(`marshal: cannot read OpenCode session title: ${String(error)}`));
       }
-      const inbox = await daemon.drainInbox(sessionID);
+      const inbox = await pushController.drainForChatMessage(sessionID, {
+        currentIntake: (sid) => daemon.currentIntake(sid),
+        drainInbox: (sid) => daemon.drainInbox(sid),
+      });
       if (inbox) event.prompt.text += `\n\n${inbox}`;
     });
     await ctx.session.hook("context", (event) => {
@@ -94,10 +105,34 @@ export default {
             if (sessions.has(sessionID)) titles.observe(sessionID, title);
             break;
           }
+          case "session.status": {
+            const { sessionID, status } = event.data;
+            if (sessions.has(sessionID)) {
+              await pushController.handleSessionEvent("session.status", sessionID, status.type, {
+                prompt: promptSession,
+                log,
+              });
+            }
+            break;
+          }
+          case "session.idle": {
+            const { sessionID } = event.data;
+            if (sessions.has(sessionID)) {
+              await pushController.handleSessionEvent("session.idle", sessionID, undefined, {
+                prompt: promptSession,
+                log,
+              });
+            }
+            break;
+          }
           case "session.deleted": {
             const sessionID = event.data.sessionID;
             sessions.delete(sessionID);
             titles.remove(sessionID);
+            await pushController.handleSessionEvent("session.deleted", sessionID, undefined, {
+              prompt: promptSession,
+              log,
+            });
             daemon.deregisterSession(sessionID);
             break;
           }

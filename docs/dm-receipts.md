@@ -21,6 +21,8 @@ Marshal · Sent to cedar-fox · host fixture-sender-15 · operator gallery@examp
 
 The completed recipient comes from the daemon result. `Sent` does not mean the recipient read, accepted, or acted on the message. `live_push` and `wake` retain their separate transport meanings.
 
+When a sender specifies `delivery: "queue"` or the recipient has `intake: "inbox_only"`, the Marshal server persists the message in the recipient's durable inbox without attempting a live push or wake. The receipt reports `live_push: deferred` and `wake: not_needed`. Native opencode, Pi, and Prime Agent send results label `deferred` as queued in the inbox.
+
 ## Presentation data
 
 `SendMessageResult.presentation` is optional for compatibility with older daemons. It contains a `MessageReceipt` with the message ID, both participants' full session IDs, nicknames, optional reported hosts and operators, and the send timestamp. The existing message body is not copied into this metadata.

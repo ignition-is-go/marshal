@@ -109,6 +109,7 @@ fn session_set_event(id: &str) -> MEvent {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: chrono::Utc::now().timestamp_millis(),
         last_activity_at: None,
         last_tool: None,
@@ -118,6 +119,8 @@ fn session_set_event(id: &str) -> MEvent {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     };
     MEvent::from_item(&session, MEventType::SET, &uuid::Uuid::new_v4().to_string())
 }

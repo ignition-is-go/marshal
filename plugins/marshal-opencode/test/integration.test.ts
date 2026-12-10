@@ -124,7 +124,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     if (!up) throw new Error(`marshal-daemon did not accept connections on ${wsPort} within 15s`);
 
     daemonA = new MarshalDaemon({ address, cwd: "/tmp/itest-a", identity: makeIdentity("alice") });
-    daemonB = new MarshalDaemon({ address, cwd: "/tmp/itest-b", identity: makeIdentity("bob") });
+    daemonB = new MarshalDaemon({ address, cwd: "/tmp/itest-b", identity: makeIdentity("alice") });
     daemonA.start();
     daemonB.start();
     // Let both MykoClients complete their WS handshake before SETs go out.
@@ -201,6 +201,29 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     expect(got).toBe(true);
   }, 20_000);
 
+  test("cross-operator message in same project is rejected under scoped", async () => {
+    const C = "ses_itest_c";
+    const daemonC = new MarshalDaemon({ address, cwd: "/tmp/itest-c", identity: makeIdentity("charlie") });
+    daemonC.start();
+    await sleep(200);
+    daemonC.registerSession(C);
+    await waitFor(async () => {
+      const ids = (await daemonA.roster_snapshot()).map((s) => s.id);
+      return ids.includes(C);
+    }, 5_000);
+
+    let rejected = false;
+    try {
+      await daemonC.sendMessage(C, A, "cross-operator attempt");
+    } catch (err: unknown) {
+      rejected = true;
+      expect((err as Error).message).toContain("scoped");
+    } finally {
+      daemonC.stop();
+    }
+    expect(rejected).toBe(true);
+  }, 20_000);
+
   test("join_room and broadcast round-trip over the wire", async () => {
     // JoinRoom: validate the command + JoinRoomResult shape. (Ad-hoc rooms get
     // a freshly-minted unique id per join, so this is a solo room.)
@@ -233,8 +256,10 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
   test("a live push leaves other unread messages for the next turn", async () => {
     const C = "ses_itest_oc";
     const previousAddress = process.env.MARSHAL_DAEMON_ADDRESS;
+    const previousIntake = process.env.MARSHAL_INTAKE;
     let crashed: ReturnType<typeof Bun.spawn> | undefined;
     process.env.MARSHAL_DAEMON_ADDRESS = address;
+    process.env.MARSHAL_INTAKE = "open";
     const prompts: string[] = [];
     // Only what the plugin calls on the opencode client.
     const client = {
@@ -260,7 +285,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
            d.registerSession(${JSON.stringify(C)});
            setInterval(() => {}, 1000);`,
         ],
-        { stdout: "ignore", stderr: "ignore" },
+        { env: { ...process.env, MARSHAL_INTAKE: "open" }, stdout: "ignore", stderr: "ignore" },
       );
       expect(await waitFor(async () => (await daemonB.roster_snapshot()).some((s) => s.id === C), 10_000)).toBe(true);
       crashed.kill("SIGKILL");
@@ -293,6 +318,8 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
       crashed?.kill("SIGKILL");
       if (previousAddress === undefined) delete process.env.MARSHAL_DAEMON_ADDRESS;
       else process.env.MARSHAL_DAEMON_ADDRESS = previousAddress;
+      if (previousIntake === undefined) delete process.env.MARSHAL_INTAKE;
+      else process.env.MARSHAL_INTAKE = previousIntake;
     }
   }, 40_000);
 
@@ -304,4 +331,63 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     }, 10_000);
     expect(ok).toBe(true);
   }, 20_000);
+
+  test("intake policy rejects cross-project DMs until open, and delivery queue defers live push", async () => {
+    const D = "ses_itest_other_project";
+    const daemonD = new MarshalDaemon({
+      address,
+      cwd: "/tmp/other-project",
+      identity: {
+        operator: "dana",
+        host: { name: "itest", os: "linux", arch: "x64" },
+        project: "other-project",
+      },
+    });
+    const pushed: NotifyChannelMeta[] = [];
+    daemonD.onNotify((meta) => pushed.push(meta));
+    daemonD.start();
+    try {
+      await waitFor(() => daemonD.isConnected(), 10_000);
+      daemonD.registerSession(D);
+      expect(
+        await waitFor(async () => (await daemonA.roster_snapshot()).some((s) => s.id === D), 10_000),
+      ).toBe(true);
+
+      let rejected = false;
+      try {
+        await daemonA.sendMessage(A, D, "cold cross-project ping");
+      } catch (e) {
+        rejected = true;
+        expect(String(e)).toContain("scoped");
+      }
+      expect(rejected).toBe(true);
+
+      await daemonD.setIntake(D, "open");
+      expect(
+        await waitFor(
+          async () => (await daemonA.roster_snapshot()).find((s) => s.id === D)?.intake === "open",
+          10_000,
+        ),
+      ).toBe(true);
+
+      const live = await daemonA.sendMessage(A, D, "hello open worker");
+      expect(live.livePush).toBe("delivered");
+      expect(live.wake).toBe("not_needed");
+      expect(
+        await waitFor(() => pushed.some((meta) => meta.body === "hello open worker"), 5_000),
+      ).toBe(true);
+
+      const queued = await daemonA.sendMessage(A, D, "queued update", false, "queue");
+      expect(queued.livePush).toBe("deferred");
+      expect(queued.wake).toBe("not_needed");
+      expect(queued.deliveredLive).toBe(false);
+      await sleep(300);
+      expect(pushed.some((meta) => meta.body === "queued update")).toBe(false);
+
+      const drained = await daemonD.drainInbox(D);
+      expect(drained).toContain("queued update");
+    } finally {
+      daemonD.stop();
+    }
+  }, 30_000);
 });

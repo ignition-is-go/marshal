@@ -123,6 +123,7 @@ fn make_session(id: &str) -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: chrono::Utc::now().timestamp_millis(),
         last_activity_at: None,
         last_tool: None,
@@ -132,6 +133,8 @@ fn make_session(id: &str) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -202,6 +205,9 @@ fn connect_pair(
 fn send_and_wait(client: &MykoClient, to: &str, body: &str) -> SendMessageResult {
     let cmd = SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from(to)),
         body: body.into(),
         as_session: None,
@@ -364,6 +370,9 @@ fn send_message_delivers_then_persists_when_recipient_is_live() {
     // A sends to B by session id.
     let cmd = SendMessage {
         response_required: true,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo")),
         body: "hello bravo".into(),
         as_session: None, // WS path: sender resolved from the connection
@@ -522,6 +531,9 @@ fn live_client_with_channels_off_is_not_delivered_live() {
 
     let cmd = SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("sess-bravo-off")),
         body: "to a flag-off live client".into(),
         as_session: None,
@@ -632,6 +644,9 @@ fn human_addressed_push_content_carries_the_relay_contract() {
 
     let cmd = SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("max@lucid.rocks")),
         body: "please approve PR #527".into(),
         as_session: None,
@@ -661,6 +676,10 @@ fn human_addressed_push_content_carries_the_relay_contract() {
         push.meta.get("to_operator"),
         Some(&serde_json::json!("max@lucid.rocks")),
     );
+    assert_eq!(
+        push.meta.get("delivery"),
+        Some(&serde_json::json!("interrupt")),
+    );
     assert!(
         push.content.contains("For operator (max@lucid.rocks)"),
         "human-addressed push content must open with the relay-to-operator contract, got: {}",
@@ -682,6 +701,124 @@ fn human_addressed_push_content_carries_the_relay_contract() {
         "content must NOT carry the body, got: {}",
         push.content,
     );
+
+    server.shutdown();
+}
+
+#[test]
+fn queue_delivery_and_inbox_only_skip_live_channel_push_over_ws() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    marshal_entities::link();
+    daemon::link();
+
+    let port = pick_free_port();
+    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let addr = format!("ws://{bind}");
+    let server = spawn_server(bind);
+
+    let client_a = MykoClient::new();
+    client_a.set_protocol(MykoProtocol::JSON);
+    let client_b = MykoClient::new();
+    client_b.set_protocol(MykoProtocol::JSON);
+
+    let received: Arc<Mutex<Vec<NotifyChannel>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_for_handler = Arc::clone(&received);
+    let notify_guard = client_b.on_command::<NotifyChannel, _>(move |cmd, _responder| {
+        received_for_handler.lock().expect("notify mutex").push(cmd);
+    });
+    Box::leak(Box::new(notify_guard));
+
+    let _a_sessions = client_a.watch_query::<GetAllSessions>(GetAllSessions {});
+    let _b_sessions = client_b.watch_query::<GetAllSessions>(GetAllSessions {});
+    client_a.set_address(Some(addr.clone()));
+    client_b.set_address(Some(addr));
+    {
+        let s = client_a.connection_status();
+        wait_for("A connected", move || {
+            matches!(s.get(), ConnectionStatus::Connected(_))
+        });
+    }
+    {
+        let s = client_b.connection_status();
+        wait_for("B connected", move || {
+            matches!(s.get(), ConnectionStatus::Connected(_))
+        });
+    }
+    thread::sleep(Duration::from_millis(200));
+
+    let mut bravo = make_session("sess-bravo-q");
+    bravo.channels_enabled = Some(true);
+    send_session_set(&client_a, &make_session("sess-alpha-q"));
+    send_session_set(&client_b, &bravo);
+    {
+        let cell = _a_sessions.clone();
+        wait_for("both sessions visible with client_ids", move || {
+            let sessions = cell.get();
+            let a = sessions.iter().find(|s| s.id.0.as_ref() == "sess-alpha-q");
+            let b = sessions.iter().find(|s| s.id.0.as_ref() == "sess-bravo-q");
+            matches!((a, b), (Some(a), Some(b)) if a.client_id.is_some() && b.client_id.is_some())
+        });
+    }
+
+    let queued = SendMessage {
+        response_required: false,
+        delivery: marshal_entities::DeliveryMode::Queue,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("sess-bravo-q")),
+        body: "queued update".into(),
+        as_session: None,
+    };
+    let res_cell = client_a.send_command::<SendMessage, SendMessageResult>(&queued);
+    {
+        let cell = res_cell.clone();
+        wait_for("queued send response", move || {
+            matches!(cell.get(), Some(Ok(_)))
+        });
+    }
+    let res = res_cell.get().unwrap().unwrap();
+    assert_eq!(res.live_push, LivePushStatus::Deferred);
+    assert_eq!(res.wake, WakeStatus::NotNeeded);
+    assert!(!res.delivered_live);
+
+    bravo.intake = Some(marshal_entities::SessionIntake::InboxOnly);
+    send_session_set(&client_b, &bravo);
+    {
+        let cell = _a_sessions.clone();
+        wait_for("bravo intake=inbox_only visible", move || {
+            cell.get().iter().any(|s| {
+                s.id.0.as_ref() == "sess-bravo-q"
+                    && s.intake == Some(marshal_entities::SessionIntake::InboxOnly)
+            })
+        });
+    }
+    let interrupt = SendMessage {
+        response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("sess-bravo-q")),
+        body: "downgraded by inbox_only".into(),
+        as_session: None,
+    };
+    let res_cell2 = client_a.send_command::<SendMessage, SendMessageResult>(&interrupt);
+    {
+        let cell = res_cell2.clone();
+        wait_for("inbox_only send response", move || {
+            matches!(cell.get(), Some(Ok(_)))
+        });
+    }
+    let res2 = res_cell2.get().unwrap().unwrap();
+    assert_eq!(res2.live_push, LivePushStatus::Deferred);
+    assert_eq!(res2.wake, WakeStatus::NotNeeded);
+    assert!(!res2.delivered_live);
+
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "neither Queue nor InboxOnly may trigger a live NotifyChannel push"
+    );
+    assert_eq!(message_count(&server.ctx), 2);
 
     server.shutdown();
 }

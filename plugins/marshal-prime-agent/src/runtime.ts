@@ -1,3 +1,5 @@
+import type { NotifyChannelMeta, SessionIntake } from "./entities.ts";
+
 /** The small part of Prime Agent's session header used for registration. */
 export interface PrimeAgentSessionHeader {
   rlmDepth?: unknown;
@@ -16,4 +18,8 @@ export function isPrimeAgentSubagent(rlmDepth: unknown): boolean {
 /** Public-API guard for the session_start registration boundary. */
 export function shouldRegisterPrimeAgentSession(header: PrimeAgentSessionHeader | null): boolean {
   return !isPrimeAgentSubagent(header?.rlmDepth);
+}
+
+export function shouldSteerInboundPush(meta: NotifyChannelMeta, intake: SessionIntake): boolean {
+  return meta.delivery !== "queue" && intake !== "inbox_only";
 }

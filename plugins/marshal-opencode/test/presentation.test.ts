@@ -29,4 +29,18 @@ describe("supported OpenCode receipt surfaces", () => {
     expect(legacy).toContain("Sent to agent\nsession recipient-987654321");
     expect(legacy).not.toContain("steady-fox");
   });
+
+  test("deferred live push explains that the message is queued in the inbox", () => {
+    const deferred: SendMessageResult = {
+      messageId: "message-two",
+      toSessionId: "recipient-987654321",
+      sentAt: 0,
+      deliveredLive: false,
+      livePush: "deferred",
+      wake: "not_needed",
+    };
+    const text = sendResultText(deferred);
+    expect(text).toContain("queued in inbox");
+    expect(text).toContain("live_push=deferred; wake=not_needed");
+  });
 });

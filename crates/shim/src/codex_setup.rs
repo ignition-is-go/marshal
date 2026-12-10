@@ -768,8 +768,8 @@ coding-agent sessions (Claude Code, Codex, Pi, Prime Agent, opencode). Its tools
 are exposed by\n\
 the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
 `marshal__join_room`, `marshal__leave_room`, `marshal__set_status`,\n\
-`marshal__ack_messages`; read the roster/history via `marshal://roster` /\n\
-`marshal://messages`.\n\
+`marshal__set_intake`, `marshal__ack_messages`; read the roster/history via\n\
+`marshal://roster` / `marshal://messages`.\n\
 \n\
 - Your own marshal **session id** is refreshed at prompt/tool boundaries in a\n\
   `<marshal_session>` block. On EVERY marshal write tool pass it as the\n\
@@ -778,8 +778,14 @@ the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
   metadata takes precedence over explicit identity arguments when available.)\n\
 - Reading your own identity or inbox needs that id too — append it as a query\n\
   param: `marshal://whoami?asSession=<id>` and `marshal://messages?asSession=<id>&inbox=true`.\n\
-  (`marshal://roster` and `marshal://rooms` need no id.) Without it, `whoami`\n\
-  can't tell you your nickname and `messages` is rejected.\n\
+  (`marshal://roster` and `marshal://rooms` need no id; add `?asSession=<id>` to\n\
+  `marshal://roster` to compute per-peer `reachable` status, and `?reachable=true`\n\
+  to filter.) Without it, `whoami` can't tell you your nickname and `messages`\n\
+  is rejected.\n\
+- Pass `delivery=\"queue\"` on `marshal__send_message` / `marshal__broadcast` for\n\
+  non-urgent updates that should wait in the peer's inbox without interrupting;\n\
+  use `marshal__set_intake` to change your intake mode (`open`, `scoped`,\n\
+  `inbox_only`, `dnd`).\n\
 - Inbound peer messages arrive automatically in a `<marshal_inbox>` block.\n\
 - To reach a HUMAN, address their operator identity (the email on their roster\n\
   row, e.g. `max@lucid.rocks`).\n";

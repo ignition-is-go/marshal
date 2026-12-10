@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use marshal_entities::{
-    GetAllMessageReads, GetAllMessages, GetAllSessions, Message, MessageRead, SendMessage, Session,
-    SessionId,
+    DeliveryMode, GetAllMessageReads, GetAllMessages, GetAllSessions, Message, MessageRead,
+    SendMessage, Session, SessionId, SessionIntake,
 };
 use myko::{
     command::{CommandContext, CommandHandler},
@@ -50,6 +50,7 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         session_name: None,
         activity: None,
         kind: None,
+        intake: None,
         connected_at: 100,
         last_activity_at: None,
         last_tool: None,
@@ -59,6 +60,8 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        session_url: None,
+        levi_task: None,
     }
 }
 
@@ -203,6 +206,9 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     // refresh cannot surface or acknowledge that unread message.
     SendMessage {
         response_required: true,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-PROBE-marker".into(),
         as_session: None,
@@ -269,6 +275,9 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
 
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-QUEUED-marker".into(),
         as_session: None,
@@ -330,6 +339,9 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
 
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: "HOOK-E2E-NEW-marker".into(),
         as_session: None,
@@ -400,6 +412,9 @@ fn stored_message_surfaces_via_prompt_submit_hook() {
     let long_body = format!("LONG-{}-TAIL", "é".repeat(3_000));
     SendMessage {
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         to_session_id: SessionId(Arc::from("recipient")),
         body: long_body.clone(),
         as_session: None,
@@ -520,4 +535,190 @@ fn registration_preserves_metadata_across_hook_and_shim_writers() {
     assert_eq!(row().agent_id, None);
     hook(Some("recreated"));
     assert_eq!(row().agent_id.as_deref(), Some("recreated"));
+}
+
+#[test]
+fn tool_boundary_skips_queued_mail_while_prompt_boundary_surfaces_it_and_inbox_only_emits_compact_notice()
+ {
+    marshal_entities::link();
+    daemon::link();
+
+    let blackhole: Arc<dyn Persister> = Arc::new(BlackholePersister);
+    let server = MykoServer::builder()
+        .with_default_persister(blackhole)
+        .build();
+    let ctx = server.ctx();
+    let server: &'static MykoServer = Box::leak(Box::new(server));
+    let _ = server;
+
+    set_session(&ctx, &session("sender", Some("c-sender")));
+
+    let port = pick_free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let listener_ctx = ctx.clone();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let _ = daemon::http_listener::run(addr, Arc::new(listener_ctx)).await;
+        });
+    });
+    wait_listening(addr);
+
+    http_post(
+        addr,
+        "/hook/session-register?host=test-host&operator=test-op",
+        r#"{"session_id":"scoped-peer","cwd":"/work/repo"}"#,
+    );
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Queue,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("scoped-peer")),
+        body: "QUEUED-ONLY-ON-PROMPT".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("send queued message");
+
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/prompt-submit?boundary=tool",
+            r#"{"session_id":"scoped-peer"}"#,
+        ),
+        ""
+    );
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/inbox?ack=client",
+            r#"{"session_id":"scoped-peer"}"#,
+        ),
+        ""
+    );
+
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("scoped-peer")),
+        body: "URGENT-INTERRUPT-NOTE".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("send interrupt message");
+
+    let tool_out = http_post(
+        addr,
+        "/hook/prompt-submit?boundary=tool",
+        r#"{"session_id":"scoped-peer"}"#,
+    );
+    assert!(tool_out.contains("URGENT-INTERRUPT-NOTE"), "{tool_out:?}");
+    assert!(!tool_out.contains("QUEUED-ONLY-ON-PROMPT"), "{tool_out:?}");
+
+    let prompt_out = http_post(
+        addr,
+        "/hook/prompt-submit?boundary=prompt",
+        r#"{"session_id":"scoped-peer"}"#,
+    );
+    assert!(
+        prompt_out.contains("QUEUED-ONLY-ON-PROMPT"),
+        "{prompt_out:?}"
+    );
+    assert!(
+        !prompt_out.contains("URGENT-INTERRUPT-NOTE"),
+        "{prompt_out:?}"
+    );
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/prompt-submit?boundary=prompt",
+            r#"{"session_id":"scoped-peer"}"#,
+        ),
+        ""
+    );
+
+    http_post(
+        addr,
+        "/hook/session-register?host=test-host&intake=inbox_only",
+        r#"{"session_id":"inbox-only-peer","cwd":"/work/repo"}"#,
+    );
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/prompt-submit?boundary=prompt",
+            r#"{"session_id":"inbox-only-peer"}"#,
+        ),
+        ""
+    );
+    let sessions: Vec<Arc<Session>> = cmd_ctx(&ctx, Some("c-sender"))
+        .exec_query(GetAllSessions {})
+        .expect("query sessions");
+    let row = sessions
+        .iter()
+        .find(|s| s.id.0.as_ref() == "inbox-only-peer")
+        .expect("inbox-only session");
+    assert_eq!(row.intake, Some(SessionIntake::InboxOnly));
+
+    for body in ["SECRET-BODY-ONE", "SECRET-BODY-TWO"] {
+        SendMessage {
+            response_required: false,
+            delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
+            to_session_id: SessionId(Arc::from("inbox-only-peer")),
+            body: body.into(),
+            as_session: None,
+        }
+        .execute(cmd_ctx(&ctx, Some("c-sender")))
+        .expect("send to inbox_only");
+    }
+
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/prompt-submit?boundary=tool",
+            r#"{"session_id":"inbox-only-peer"}"#,
+        ),
+        ""
+    );
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/inbox?ack=client",
+            r#"{"session_id":"inbox-only-peer"}"#,
+        ),
+        ""
+    );
+
+    let expected_notice = "<marshal_inbox unread=\"2\" mode=\"inbox_only\">Queued mail waiting; read with marshal://messages?inbox=true&amp;unread=true</marshal_inbox>\n";
+    let first_notice = http_post(
+        addr,
+        "/hook/prompt-submit?boundary=prompt",
+        r#"{"session_id":"inbox-only-peer"}"#,
+    );
+    assert_eq!(first_notice, expected_notice);
+    assert!(!first_notice.contains("SECRET-BODY-ONE"));
+
+    let second_notice = http_post(
+        addr,
+        "/hook/prompt-submit?boundary=prompt",
+        r#"{"session_id":"inbox-only-peer"}"#,
+    );
+    assert_eq!(second_notice, expected_notice);
+
+    let reads: Vec<Arc<MessageRead>> = cmd_ctx(&ctx, Some("c-sender"))
+        .exec_query(GetAllMessageReads {})
+        .expect("query reads");
+    assert!(
+        reads
+            .iter()
+            .all(|r| r.session_id.0.as_ref() != "inbox-only-peer"),
+        "inbox_only prompt notice must not ack messages"
+    );
 }

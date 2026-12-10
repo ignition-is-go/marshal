@@ -177,6 +177,8 @@ export function sendResultComponent(
   const time = timestamp(receipt?.sentAt);
   if (time) lines.push(`Time: ${time}`);
   if (!receipt && details.recipientSessionId) lines.push(`To session: ${oneLine(details.recipientSessionId)}`);
-  lines.push(`Live push: ${details.livePush ?? "unknown"}`, `Wake: ${details.wake ?? "unobserved"}`, "", details.body ?? "");
+  const livePushLabel =
+    details.livePush === "deferred" ? "deferred (queued in inbox)" : (details.livePush ?? "unknown");
+  lines.push(`Live push: ${livePushLabel}`, `Wake: ${details.wake ?? "unobserved"}`, "", details.body ?? "");
   return new Text(lines.join("\n"), 0, 0);
 }

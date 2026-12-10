@@ -385,12 +385,18 @@ async fn serve_session_mcp() -> Result<()> {
     let session_name = manifest.as_ref().and_then(|m| m.name.clone());
     let activity = manifest.as_ref().and_then(|m| m.activity.clone());
     let kind = manifest.and_then(|m| m.kind);
+    let agent_id = codex_hook::agent_id_from_env();
+    let intake = Some(codex_hook::intake_from_env().unwrap_or_else(|| {
+        marshal_entities::default_intake_for(kind.as_deref(), agent_id.as_deref())
+    }));
+    let session_url = codex_hook::session_url_from_env();
+    let levi_task = codex_hook::levi_task_from_env();
 
     let session = Session {
         id: session_id.clone(),
         managed_presence: false,
         client_id: None,
-        agent_id: codex_hook::agent_id_from_env(),
+        agent_id,
         pid,
         cwd: cwd.clone(),
         git_branch: git_branch.clone(),
@@ -398,6 +404,9 @@ async fn serve_session_mcp() -> Result<()> {
         session_name,
         activity,
         kind,
+        intake,
+        session_url,
+        levi_task,
         connected_at: Utc::now().timestamp_millis(),
         last_activity_at: None,
         last_tool: None,
@@ -1625,6 +1634,7 @@ mod tests {
                 session_name: None,
                 activity: None,
                 kind: None,
+                intake: None,
                 connected_at: 0,
                 last_activity_at: None,
                 last_tool: None,
@@ -1634,6 +1644,8 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                session_url: None,
+                levi_task: None,
             })
         };
         assert!(registered_on_roster(&[row("me", Some("c"))], &me));

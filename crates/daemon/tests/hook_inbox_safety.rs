@@ -143,6 +143,9 @@ impl Daemon {
             to_session_id: SessionId(Arc::from(to)),
             body: body.into(),
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             as_session: Some(SessionId(Arc::from(from))),
         }
         .execute(self.context())
@@ -231,6 +234,9 @@ fn a_stored_message_id_cannot_close_the_inbox_from_the_truncation_notice() {
         to_room_id: None,
         to_operator: None,
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         body: "a".repeat(20_000),
         sent_at: chrono::Utc::now().timestamp_millis(),
     });
@@ -496,6 +502,9 @@ fn check_mention_acknowledgment(acks_pushes: bool) {
         to_room_id: RoomId(Arc::from("everyone")),
         body: format!("@{nickname} MENTION-MARKER"),
         response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
         as_session: Some(SessionId(Arc::from("sender"))),
     }
     .execute(daemon.context())

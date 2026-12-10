@@ -41,6 +41,30 @@ export interface MarshalQuery<_Item = unknown> {
 
 // ── Session entity (roster row) ──────────────────────────────────────────
 
+export type SessionIntake = "open" | "scoped" | "inbox_only" | "dnd";
+export type DeliveryMode = "interrupt" | "queue";
+export type LivePushStatus = "unknown" | "delivered" | "deferred" | "unavailable" | "failed";
+
+export function parseSessionIntake(value?: string): SessionIntake | undefined {
+  switch (value?.trim().toLowerCase()) {
+    case "open":
+      return "open";
+    case "scoped":
+      return "scoped";
+    case "inbox_only":
+    case "inbox-only":
+      return "inbox_only";
+    case "dnd":
+      return "dnd";
+    default:
+      return undefined;
+  }
+}
+
+export function defaultIntake(_agentId?: string, _kind?: string): SessionIntake {
+  return "scoped";
+}
+
 export interface HostInfo {
   name: string;
   os: string;
@@ -57,6 +81,10 @@ export interface SessionItem {
   connectedAt: number;
   gitBranch?: string;
   currentTask?: string;
+  kind?: string;
+  intake?: SessionIntake;
+  sessionUrl?: string;
+  leviTask?: string;
   lastActivityAt?: number;
   operator?: string;
   host?: HostInfo;
@@ -65,12 +93,34 @@ export interface SessionItem {
 
 // ── Write commands ───────────────────────────────────────────────────────
 
-export function sendMessage(asSession: string, toSessionId: string, body: string, responseRequired = false): MarshalCommand<SendMessageResult> {
-  return { commandId: "SendMessage", command: { toSessionId, body, responseRequired, asSession } };
+export function sendMessage(
+  asSession: string,
+  toSessionId: string,
+  body: string,
+  responseRequired = false,
+  delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
+): MarshalCommand<SendMessageResult> {
+  return {
+    commandId: "SendMessage",
+    command: stripUndefined({ toSessionId, body, responseRequired, delivery, threadId, replyTo, asSession }),
+  };
 }
 
-export function broadcastMessage(asSession: string, toRoomId: string, body: string, responseRequired = false): MarshalCommand<BroadcastMessageResult> {
-  return { commandId: "BroadcastMessage", command: { toRoomId, body, responseRequired, asSession } };
+export function broadcastMessage(
+  asSession: string,
+  toRoomId: string,
+  body: string,
+  responseRequired = false,
+  delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
+): MarshalCommand<BroadcastMessageResult> {
+  return {
+    commandId: "BroadcastMessage",
+    command: stripUndefined({ toRoomId, body, responseRequired, delivery, threadId, replyTo, asSession }),
+  };
 }
 
 export function joinRoom(asSession: string, name: string, description?: string): MarshalCommand<JoinRoomResult> {
@@ -81,6 +131,22 @@ export function leaveRoom(asSession: string, room: string): MarshalCommand<Leave
   return { commandId: "LeaveRoom", command: { room, asSession } };
 }
 
+export function addRoomMember(asSession: string, room: string, sessionId: string): MarshalCommand<AddRoomMemberResult> {
+  return { commandId: "AddRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function removeRoomMember(asSession: string, room: string, sessionId: string): MarshalCommand<RemoveRoomMemberResult> {
+  return { commandId: "RemoveRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function setSessionUrl(sessionId: string, sessionUrl: string | null): MarshalCommand<void> {
+  return { commandId: "SetSessionSessionUrl", command: { id: sessionId, sessionUrl } };
+}
+
+export function setLeviTask(sessionId: string, leviTask: string | null): MarshalCommand<void> {
+  return { commandId: "SetSessionLeviTask", command: { id: sessionId, leviTask } };
+}
+
 export function ackMessages(asSession: string, messageIds: string[]): MarshalCommand<AckMessagesResult> {
   return { commandId: "AckMessages", command: { messageIds, asSession } };
 }
@@ -89,6 +155,10 @@ export function ackMessages(asSession: string, messageIds: string[]): MarshalCom
  *  (`Set{Item}{Field}` — myko/macros/src/item.rs). Payload is `{ id, currentTask }`. */
 export function setSessionStatus(sessionId: string, currentTask: string | null): MarshalCommand<void> {
   return { commandId: "SetSessionCurrentTask", command: { id: sessionId, currentTask } };
+}
+
+export function setSessionIntake(sessionId: string, intake: SessionIntake): MarshalCommand<void> {
+  return { commandId: "SetSessionIntake", command: { id: sessionId, intake } };
 }
 
 /** Liveness bump — the generated setter for `Session.last_activity_at`. Mirrors
@@ -102,6 +172,7 @@ export interface ReadMessagesArgs {
   inbox?: boolean;
   sent?: boolean;
   unread?: boolean;
+  threadId?: string;
   room?: string;
   from?: string;
   toSession?: string;
@@ -116,6 +187,7 @@ export function readMessages(args: ReadMessagesArgs): MarshalCommand<ReadMessage
     inbox: args.inbox ?? false,
     sent: args.sent ?? false,
     unread: args.unread ?? false,
+    threadId: args.threadId,
     room: args.room,
     from: args.from,
     toSession: args.toSession,
@@ -173,9 +245,9 @@ export interface SendMessageResult {
   sentAt: number;
   presentation?: MessageReceipt | null;
   /** Optional only for compatibility with daemons older than v0.45.0. */
-  livePush?: "unknown" | "delivered" | "unavailable" | "failed";
+  livePush?: LivePushStatus;
   /** Optional only for compatibility with daemons older than v0.45.0. */
-  wake?: "not_needed" | "unobserved";
+  wake?: "not_needed" | "expected" | "unobserved";
   /** Compatibility alias for livePush === "delivered"; not wake status. */
   deliveredLive: boolean;
 }
@@ -202,6 +274,20 @@ export interface LeaveRoomResult {
   left: boolean;
 }
 
+export interface AddRoomMemberResult {
+  roomId: string;
+  roomName: string;
+  sessionId: string;
+  added: boolean;
+}
+
+export interface RemoveRoomMemberResult {
+  roomId: string;
+  roomName: string;
+  sessionId: string;
+  removed: boolean;
+}
+
 export interface AckMessagesResult {
   newlyAcked: number;
   alreadyAcked: number;
@@ -213,7 +299,11 @@ export interface MessageView {
   fromParticipant?: MessageParticipant;
   toSessionId?: string;
   toRoomId?: string;
+  toOperator?: string;
   responseRequired?: boolean;
+  delivery?: DeliveryMode;
+  threadId?: string;
+  replyTo?: string;
   body: string;
   sentAt: number;
   readByMe: boolean;
@@ -252,6 +342,7 @@ export interface NotifyChannelMeta {
   from_participant?: MessageParticipant;
   to_session?: string;
   response_required?: boolean;
+  delivery?: DeliveryMode;
   body?: string;
   /** True when `body` is a preview the daemon cut short. */
   body_truncated?: boolean;

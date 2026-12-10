@@ -217,6 +217,159 @@ impl CommandHandler for LeaveRoom {
     }
 }
 
+// ─── AddRoomMember (Operator-only) ───────────────────────────────────
+
+#[myko_command(AddRoomMemberResult)]
+pub struct AddRoomMember {
+    pub room: String,
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts-export", derive(myko::TS), ts(export))]
+pub struct AddRoomMemberResult {
+    pub room_id: RoomId,
+    pub room_name: String,
+    pub session_id: SessionId,
+    pub added: bool,
+}
+
+impl CommandHandler for AddRoomMember {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<Self::Result, CommandError> {
+        unreachable!("AddRoomMember::execute is server-only");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<Self::Result, CommandError> {
+        if ctx
+            .req
+            .auth
+            .as_ref()
+            .and_then(|a| a.identity())
+            .and_then(|i| i.user_id.as_ref())
+            .is_none()
+        {
+            return Err(err(&ctx, "Verified user required"));
+        }
+
+        let rooms: Vec<Arc<Room>> = ctx.exec_query(GetAllRooms {})?;
+        let room = resolve_room(&rooms, &self.room).map_err(|error| err(&ctx, error.message()))?;
+
+        if !matches!(room.kind, RoomKind::Adhoc) {
+            return Err(err(
+                &ctx,
+                &format!("cannot modify membership of auto-room '{}'", room.id.0),
+            ));
+        }
+
+        let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
+        if !sessions.iter().any(|s| s.id == self.session_id) {
+            return Err(err(
+                &ctx,
+                &format!("session '{}' not found", self.session_id.0),
+            ));
+        }
+
+        let member_id = RoomMember::make_id(room.id.0.as_ref(), self.session_id.0.as_ref());
+        let memberships: Vec<Arc<RoomMember>> = ctx.exec_query(GetAllRoomMembers {})?;
+        let is_member = memberships
+            .iter()
+            .any(|m| m.id.0.as_ref() == member_id.as_str());
+
+        let added = if !is_member {
+            let now = Utc::now().timestamp_millis();
+            ctx.emit_set(&RoomMember {
+                id: RoomMemberId(Arc::from(member_id.as_str())),
+                room_id: room.id.clone(),
+                session_id: self.session_id.clone(),
+                joined_at: now,
+            })?;
+            true
+        } else {
+            false
+        };
+
+        Ok(AddRoomMemberResult {
+            room_id: room.id.clone(),
+            room_name: render_room_name(&room.name),
+            session_id: self.session_id,
+            added,
+        })
+    }
+}
+
+// ─── RemoveRoomMember (Operator-only) ────────────────────────────────
+
+#[myko_command(RemoveRoomMemberResult)]
+pub struct RemoveRoomMember {
+    pub room: String,
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts-export", derive(myko::TS), ts(export))]
+pub struct RemoveRoomMemberResult {
+    pub room_id: RoomId,
+    pub room_name: String,
+    pub session_id: SessionId,
+    pub removed: bool,
+}
+
+impl CommandHandler for RemoveRoomMember {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<Self::Result, CommandError> {
+        unreachable!("RemoveRoomMember::execute is server-only");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<Self::Result, CommandError> {
+        if ctx
+            .req
+            .auth
+            .as_ref()
+            .and_then(|a| a.identity())
+            .and_then(|i| i.user_id.as_ref())
+            .is_none()
+        {
+            return Err(err(&ctx, "Verified user required"));
+        }
+
+        let rooms: Vec<Arc<Room>> = ctx.exec_query(GetAllRooms {})?;
+        let room = resolve_room(&rooms, &self.room).map_err(|error| err(&ctx, error.message()))?;
+
+        if !matches!(room.kind, RoomKind::Adhoc) {
+            return Err(err(
+                &ctx,
+                &format!("cannot modify membership of auto-room '{}'", room.id.0),
+            ));
+        }
+
+        let member_id = RoomMember::make_id(room.id.0.as_ref(), self.session_id.0.as_ref());
+        let memberships: Vec<Arc<RoomMember>> = ctx.exec_query(GetAllRoomMembers {})?;
+        let existing = memberships
+            .iter()
+            .find(|m| m.id.0.as_ref() == member_id.as_str())
+            .cloned();
+
+        let removed = if let Some(member) = existing {
+            ctx.emit_del(&*member)?;
+            true
+        } else {
+            false
+        };
+
+        Ok(RemoveRoomMemberResult {
+            room_id: room.id.clone(),
+            room_name: render_room_name(&room.name),
+            session_id: self.session_id,
+            removed,
+        })
+    }
+}
+
 // ─── Helpers ───────────────────────────────────────────────────────────
 
 fn err(ctx: &CommandContext, message: &str) -> CommandError {

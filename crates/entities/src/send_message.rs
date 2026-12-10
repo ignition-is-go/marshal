@@ -30,9 +30,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    message::{CONTEXT_BODY_MAX_CHARS, Message, MessageId, context_preview},
+    intake::{DeliveryMode, IntakeContext, IntakeDecision, SessionIntake, evaluate_intake},
+    message::{CONTEXT_BODY_MAX_CHARS, GetAllMessages, Message, MessageId, context_preview},
     message_read::{MessageRead, MessageReadId},
     notify::NotifyChannel,
+    room::{GetAllRooms, Room},
+    room_member::{GetAllRoomMembers, RoomMember},
     session::{GetAllSessions, Session, SessionId, resolve_caller},
     wake_watcher::{GetAllWakeWatchers, WakeWatcher},
 };
@@ -43,6 +46,12 @@ pub struct SendMessage {
     pub to_session_id: SessionId,
     #[serde(default)]
     pub response_required: bool,
+    #[serde(default)]
+    pub delivery: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
 
     pub body: String,
 
@@ -111,6 +120,8 @@ pub enum LivePushStatus {
     Unknown,
     /// The recipient's live channel accepted the push.
     Delivered,
+    /// Delivery was intentionally kept in durable inbox without live push.
+    Deferred,
     /// The recipient had no render-capable live channel, so no push was tried.
     Unavailable,
     /// A render-capable live channel was advertised, but dispatch failed.
@@ -150,7 +161,10 @@ impl SendMessageResult {
 
     /// Normalize wake status across mixed daemon/client versions.
     pub fn effective_wake(&self) -> WakeStatus {
-        if self.effective_live_push() == LivePushStatus::Delivered {
+        if matches!(
+            self.effective_live_push(),
+            LivePushStatus::Delivered | LivePushStatus::Deferred
+        ) {
             WakeStatus::NotNeeded
         } else {
             self.wake
@@ -181,24 +195,124 @@ impl CommandHandler for SendMessage {
         let (recipient, to_operator) =
             resolve_recipient(&ctx, &sessions, self.to_session_id.0.as_ref())?;
 
+        let rooms: Vec<Arc<Room>> = ctx.exec_query(GetAllRooms {})?;
+        let memberships: Vec<Arc<RoomMember>> = ctx.exec_query(GetAllRoomMembers {})?;
+        let existing_messages: Vec<Arc<Message>> = ctx.exec_query(GetAllMessages {})?;
+        let intake_ctx = IntakeContext::from_messages(
+            &sessions,
+            &rooms,
+            &memberships,
+            &sender.id,
+            &existing_messages,
+        );
+        let decision = evaluate_intake(
+            &sender,
+            &recipient,
+            self.delivery,
+            to_operator.as_deref(),
+            &intake_ctx,
+            |id| {
+                crate::nickname_for(&ctx, id.0.as_ref())
+                    .unwrap_or_else(|_| crate::nickname(id.0.as_ref()))
+            },
+        );
+
+        let effective_delivery = match decision {
+            IntakeDecision::Reject { reason } => return Err(err(&ctx, &reason)),
+            IntakeDecision::Queue => DeliveryMode::Queue,
+            IntakeDecision::DeliverLive => DeliveryMode::Interrupt,
+        };
+
+        let my_rooms: std::collections::HashSet<crate::room::RoomId> = memberships
+            .iter()
+            .filter(|m| m.session_id == sender.id)
+            .map(|m| m.room_id.clone())
+            .collect();
+        let visible_messages: Vec<Arc<Message>> = existing_messages
+            .iter()
+            .filter(|m| {
+                m.from_session_id == sender.id
+                    || m.to_session_id.as_ref() == Some(&sender.id)
+                    || m.to_room_id.as_ref().is_some_and(|r| my_rooms.contains(r))
+            })
+            .cloned()
+            .collect();
+        let (resolved_thread_id, resolved_reply_to) = crate::message::resolve_thread(
+            self.reply_to.as_ref(),
+            self.thread_id.as_deref(),
+            &visible_messages,
+        )
+        .map_err(|e| err(&ctx, &e))?;
+
         let now = Utc::now().timestamp_millis();
         let msg = Message {
             response_required: self.response_required,
+            delivery: effective_delivery,
             id: MessageId(Arc::from(Uuid::now_v7().to_string())),
             from_session_id: sender.id.clone(),
             to_session_id: Some(recipient.id.clone()),
             to_room_id: None,
             to_operator,
+            thread_id: resolved_thread_id,
+            reply_to: resolved_reply_to,
             body: self.body,
             sent_at: now,
         };
 
         ctx.emit_set(&msg)?;
+        if effective_delivery == DeliveryMode::Queue {
+            let presentation = Self::build_presentation(&ctx, &sender, &recipient, &msg);
+            return Ok(SendMessageResult {
+                message_id: msg.id,
+                to_session_id: recipient.id.clone(),
+                sent_at: msg.sent_at,
+                presentation: Some(presentation),
+                live_push: LivePushStatus::Deferred,
+                wake: WakeStatus::NotNeeded,
+                delivered_live: false,
+            });
+        }
         Self::deliver_persisted(&ctx, &sender, &recipient, msg)
     }
 }
 
 impl SendMessage {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_presentation(
+        ctx: &CommandContext,
+        sender: &Session,
+        recipient: &Session,
+        msg: &Message,
+    ) -> crate::MessageReceipt {
+        let from = crate::MessageParticipant::from_report(
+            &msg.from_session_id,
+            crate::nickname_for(ctx, msg.from_session_id.0.as_ref())
+                .unwrap_or_else(|_| crate::nickname(msg.from_session_id.0.as_ref())),
+            Some(sender),
+        );
+        Self::build_presentation_with_from(ctx, from, recipient, msg)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_presentation_with_from(
+        ctx: &CommandContext,
+        from: crate::MessageParticipant,
+        recipient: &Session,
+        msg: &Message,
+    ) -> crate::MessageReceipt {
+        crate::MessageReceipt {
+            message_id: msg.id.0.to_string(),
+            from,
+            to: crate::MessageParticipant::from_report(
+                &recipient.id,
+                crate::nickname_for(ctx, recipient.id.0.as_ref())
+                    .unwrap_or_else(|_| crate::nickname(recipient.id.0.as_ref())),
+                Some(recipient),
+            ),
+            sent_at: msg.sent_at,
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn deliver_persisted(
         ctx: &CommandContext,
@@ -230,6 +344,30 @@ impl SendMessage {
         let (context_body, body_truncated) = context_preview(&msg.body, CONTEXT_BODY_MAX_CHARS);
         let live_push = match recipient.client_id.as_ref() {
             Some(cid) if recipient_can_render => {
+                let mut meta = serde_json::json!({
+                    "source": "marshal",
+                    "kind": "new_message",
+                    "message_id": msg.id.0.as_ref(),
+                    "from_session": msg.from_session_id.0.as_ref(),
+                    "from_nickname": from.nickname,
+                    "from_participant": from,
+                    "to_session": recipient.id.0.as_ref(),
+                    // Present when addressed to a human via their operator
+                    // identity: the receiving agent should surface it to that
+                    // operator, not treat it as ordinary peer chatter.
+                    "to_operator": msg.to_operator,
+                    "response_required": msg.response_required,
+                    "delivery": msg.delivery.as_str(),
+                    "body": context_body,
+                    "body_truncated": body_truncated,
+                    "sent_at": now,
+                });
+                if let Some(tid) = &msg.thread_id {
+                    meta["thread_id"] = serde_json::json!(tid);
+                }
+                if let Some(reply) = &msg.reply_to {
+                    meta["reply_to"] = serde_json::json!(reply.0.as_ref());
+                }
                 if push_to_client(
                     cid.0.as_ref(),
                     // Concise origin ping only — no leading "marshal:" (Claude
@@ -242,23 +380,7 @@ impl SendMessage {
                         msg.to_operator.as_deref(),
                         body_truncated.then_some(msg.id.0.as_ref()),
                     ),
-                    serde_json::json!({
-                        "source": "marshal",
-                        "kind": "new_message",
-                        "message_id": msg.id.0.as_ref(),
-                        "from_session": msg.from_session_id.0.as_ref(),
-                        "from_nickname": from.nickname,
-                        "from_participant": from,
-                        "to_session": recipient.id.0.as_ref(),
-                        // Present when addressed to a human via their operator
-                        // identity: the receiving agent should surface it to that
-                        // operator, not treat it as ordinary peer chatter.
-                        "to_operator": msg.to_operator,
-                        "response_required": msg.response_required,
-                        "body": context_body,
-                        "body_truncated": body_truncated,
-                        "sent_at": now,
-                    }),
+                    meta,
                 ) {
                     LivePushStatus::Delivered
                 } else {
@@ -318,17 +440,7 @@ impl SendMessage {
             }
         }
 
-        let presentation = crate::MessageReceipt {
-            message_id: msg.id.0.to_string(),
-            from,
-            to: crate::MessageParticipant::from_report(
-                &recipient.id,
-                crate::nickname_for(ctx, recipient.id.0.as_ref())
-                    .unwrap_or_else(|_| crate::nickname(recipient.id.0.as_ref())),
-                Some(recipient),
-            ),
-            sent_at: msg.sent_at,
-        };
+        let presentation = Self::build_presentation_with_from(ctx, from, recipient, &msg);
         Ok(SendMessageResult {
             message_id: msg.id,
             to_session_id: recipient.id.clone(),
@@ -398,6 +510,9 @@ impl CommandHandler for SendLaunchTask {
             to_room_id: None,
             to_operator: None,
             response_required: false,
+            delivery: DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             body: self.body,
             sent_at: Utc::now().timestamp_millis(),
         };
@@ -559,8 +674,16 @@ pub(crate) fn pick_operator_session(sessions: &[Arc<Session>], op: &str) -> Opti
         })
         .cloned()
         .max_by_key(|s| {
+            let is_dnd = s.effective_intake() == SessionIntake::Dnd;
+            let live_console =
+                crate::session::is_operator_console(s.id.0.as_ref()) && s.client_id.is_some();
             let live = s.client_id.is_some() && s.channels_enabled != Some(false);
-            (live as i64, s.last_activity_at.unwrap_or(s.connected_at))
+            (
+                !is_dnd as i64,
+                live_console as i64,
+                live as i64,
+                s.last_activity_at.unwrap_or(s.connected_at),
+            )
         })
 }
 

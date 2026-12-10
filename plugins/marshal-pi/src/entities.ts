@@ -14,17 +14,22 @@
 
 import type {
   AckMessagesResult,
+  AddRoomMemberResult,
   BroadcastMessageResult,
+  DeliveryMode,
   JoinRoomResult,
   LeaveRoomResult,
+  LivePushStatus,
   MessageParticipant,
   MessageView,
   ReadMessagesArgs,
   ReadMessagesResult,
+  RemoveRoomMemberResult,
   Room,
   RoomMember,
   SendMessageResult,
   Session,
+  SessionIntake,
   SessionNickname,
 } from "./generated/index.ts";
 
@@ -32,21 +37,47 @@ import type {
 
 export type {
   AckMessagesResult,
+  AddRoomMemberResult,
   BroadcastMessageResult,
+  DeliveryMode,
   HostInfo,
   JoinRoomResult,
   LeaveRoomResult,
+  LivePushStatus,
   MessageView,
   ReadMessagesResult,
+  RemoveRoomMemberResult,
   Room,
   RoomMember,
   SendMessageResult,
   Session,
+  SessionIntake,
   SessionNickname,
   SessionId,
+  SetSessionIntake,
   RoomId,
   MessageId,
 } from "./generated/index.ts";
+
+export function parseSessionIntake(value?: string): SessionIntake | undefined {
+  switch (value?.trim().toLowerCase()) {
+    case "open":
+      return "open";
+    case "scoped":
+      return "scoped";
+    case "inbox_only":
+    case "inbox-only":
+      return "inbox_only";
+    case "dnd":
+      return "dnd";
+    default:
+      return undefined;
+  }
+}
+
+export function defaultIntake(_agentId?: string | null, _kind?: string | null): SessionIntake {
+  return "scoped";
+}
 
 /** The roster-row payload this extension SETs. The generated `Session` type
  *  brands timestamps as `bigint` (ts-rs maps Rust `i64` that way); at runtime
@@ -76,7 +107,11 @@ export interface NotifyChannelMeta {
   from_nickname?: string;
   from_participant?: MessageParticipant;
   to_session?: string;
+  to_operator?: string | null;
   response_required?: boolean;
+  delivery?: DeliveryMode;
+  thread_id?: string;
+  reply_to?: string;
   /** A preview capped at `CONTEXT_BODY_MAX_CHARS`; see `body_truncated`. */
   body?: string;
   /** Set when `body` was clipped. The durable message keeps the full body. */
@@ -108,8 +143,14 @@ export function sendMessage(
   toSessionId: string,
   body: string,
   responseRequired = false,
+  delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
 ): MarshalCommand<SendMessageResult> {
-  return { commandId: "SendMessage", command: { toSessionId, body, responseRequired, asSession } };
+  return {
+    commandId: "SendMessage",
+    command: stripUndefined({ toSessionId, body, responseRequired, delivery, threadId, replyTo, asSession }),
+  };
 }
 
 export function broadcastMessage(
@@ -117,8 +158,14 @@ export function broadcastMessage(
   toRoomId: string,
   body: string,
   responseRequired = false,
+  delivery?: DeliveryMode,
+  threadId?: string,
+  replyTo?: string,
 ): MarshalCommand<BroadcastMessageResult> {
-  return { commandId: "BroadcastMessage", command: { toRoomId, body, responseRequired, asSession } };
+  return {
+    commandId: "BroadcastMessage",
+    command: stripUndefined({ toRoomId, body, responseRequired, delivery, threadId, replyTo, asSession }),
+  };
 }
 
 export function joinRoom(
@@ -134,6 +181,36 @@ export function leaveRoom(
   room: string,
 ): MarshalCommand<LeaveRoomResult> {
   return { commandId: "LeaveRoom", command: { room, asSession } };
+}
+
+export function addRoomMember(
+  asSession: string,
+  room: string,
+  sessionId: string,
+): MarshalCommand<AddRoomMemberResult> {
+  return { commandId: "AddRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function removeRoomMember(
+  asSession: string,
+  room: string,
+  sessionId: string,
+): MarshalCommand<RemoveRoomMemberResult> {
+  return { commandId: "RemoveRoomMember", command: stripUndefined({ room, sessionId, asSession }) };
+}
+
+export function setSessionUrl(
+  sessionId: string,
+  sessionUrl: string | null,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionSessionUrl", command: { id: sessionId, sessionUrl } };
+}
+
+export function setLeviTask(
+  sessionId: string,
+  leviTask: string | null,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionLeviTask", command: { id: sessionId, leviTask } };
 }
 
 export function ackMessages(
@@ -152,6 +229,13 @@ export function setSessionStatus(
   return { commandId: "SetSessionCurrentTask", command: { id: sessionId, currentTask } };
 }
 
+export function setSessionIntake(
+  sessionId: string,
+  intake: SessionIntake,
+): MarshalCommand<void> {
+  return { commandId: "SetSessionIntake", command: { id: sessionId, intake } };
+}
+
 /** Liveness bump — the generated setter for `Session.last_activity_at`. Mirrors
  *  the Rust shim's 5s roster-publish loop so the daemon sweeper doesn't reap us. */
 export function setLastActivityAt(
@@ -167,6 +251,7 @@ export function readMessages(args: ReadMessagesArgs): MarshalCommand<ReadMessage
     inbox: args.inbox ?? false,
     sent: args.sent ?? false,
     unread: args.unread ?? false,
+    threadId: args.threadId,
     room: args.room,
     from: args.from,
     toSession: args.toSession,

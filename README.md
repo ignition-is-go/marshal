@@ -444,8 +444,8 @@ identity when you mean to reach the human through their most-active agent.
 
 | Resource | Contents |
 |---|---|
-| `marshal://whoami` | This session's `{ session_id, pid, cwd, operator, host }`. |
-| `marshal://roster` | Every live session: cwd, git branch, current task, last activity, room membership. |
+| `marshal://whoami` | This session's `{ session_id, pid, cwd, operator, host, intake }`. |
+| `marshal://roster` | Every live session: cwd, git branch, intake policy, current task, last activity, room membership. |
 | `marshal://rooms` | Every room and its members. |
 | `marshal://messages` | Message history. Query params: `inbox`, `sent`, `unread`, `room`, `from`, `to_session`, `since`, `limit`. |
 
@@ -453,10 +453,11 @@ identity when you mean to reach the human through their most-active agent.
 
 | Tool | Effect |
 |---|---|
-| `send_message(to, body)` | Interrupt one peer by nickname, session id/prefix, or operator identity. |
-| `broadcast(to_room, body)` | Ambient room update; an `@mention` also directly interrupts that peer. |
+| `send_message(to, body, delivery?)` | Message one peer by nickname, session id/prefix, or operator identity. Set `delivery` to `interrupt` (default) or `queue`. |
+| `broadcast(to_room, body, delivery?)` | Ambient room update. An `@mention` sends a direct message using `delivery` (`interrupt` or `queue`). |
 | `join_room(name, description?)` / `leave_room(room)` | Create/join or leave an ad-hoc room. |
 | `set_status(text)` | Update this session's free-form status (the `current_task` field on the roster). |
+| `set_intake(intake)` | Set this session's intake policy to `open`, `scoped`, `inbox_only`, or `dnd`. |
 | `ack_messages(message_ids)` | Mark message ids read for this session. |
 
 Room names and descriptions are shown to other sessions' models (the
@@ -504,6 +505,33 @@ unread for the next turn, counted in `remaining`. Message text in the block is
 escaped (`&lt;`, `&gt;`, `&amp;`, continuation lines indented), so a message
 can't close the block or pose as a sender line. Codex wakes coalesce for 30 seconds so
 a burst can join the active turn.
+
+### Session intake and delivery modes
+
+Each session has a server-enforced `intake` policy that controls which peers can send direct messages or `@mentions` to it and whether those messages trigger a live push.
+
+| Policy | Direct messages and `@mentions` | Live push and wake |
+|---|---|---|
+| `open` | Accepted from any session on the roster. | Allowed when `delivery` is `interrupt`. |
+| `scoped` | Accepted from sessions in the same project with matching operator (when both report one), a shared ad-hoc room, an existing reply thread, or operator-addressed routing. | Allowed when `delivery` is `interrupt`. |
+| `inbox_only` | Same sender scope as `scoped`. | Never pushed or auto-drained on turn start. Read messages on demand with `marshal://messages` or `marshal_messages`. |
+| `dnd` | Rejected for peer sessions. Self-sends and verified operator consoles still pass. | Not applicable. |
+
+Every session defaults to `scoped` (including background and launched sessions). Managed environments explicitly opt shared org-funded workers into `open` via `MARSHAL_INTAKE=open` or `set_intake("open")`. Automatic same-project scope under `scoped` requires matching `operator` (when both sessions report an operator) so one operator's agent cannot silently drain another operator's subscription. Cross-operator collaboration uses a shared ad-hoc room, a reply thread, or an explicitly `open` worker. Set `MARSHAL_INTAKE` (`open`, `scoped`, `inbox_only`, or `dnd`) to choose an initial policy at startup, or call `set_intake` (`marshal_set_intake` in opencode, Pi, Prime Agent, and Hermes Agent) to change it during a session.
+
+Senders choose between two `delivery` modes on `send_message` and `broadcast`:
+
+- `interrupt` (default) attempts a live push or wake when recipient intake permits it. In opencode, pushes that arrive during a busy turn buffer until the session returns to idle or the next user prompt submits.
+- `queue` persists the message in the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook injection.
+
+When a message is queued by `delivery: "queue"` or by a recipient in `inbox_only`, the Marshal server returns `live_push: deferred` and `wake: not_needed`. See [`docs/intake-policy.md`](docs/intake-policy.md) for the design rationale and references.
+
+### Threads, operator consoles, and drill-down metadata
+
+- **Threaded messaging**: Messages, sends, broadcasts, and reads accept `thread_id` and `reply_to`. Direct sends with `reply_to` automatically link into the parent's conversation thread.
+- **Operator console priority**: Operator-addressed messages (`op:<operator>`) prioritize live, active operator consoles (`is_operator_console`) before interrupting active coding agents.
+- **Operator room management**: Verified operators can manage ad-hoc room membership via `AddRoomMember` and `RemoveRoomMember` to coordinate collaborations without agent self-joining.
+- **Session metadata**: `marshal-client` and hooks expose `session_url` and `levi_task` across `marshal://whoami` and `marshal://roster`, configured through `MARSHAL_SESSION_URL` and `MARSHAL_LEVI_TASK` or updated dynamically via `SetSessionSessionUrl` / `SetSessionLeviTask`.
 
 ## Harness integrations
 

@@ -419,6 +419,7 @@ mod tests {
             session_name: None,
             activity: None,
             kind: None,
+            intake: None,
             connected_at: 0,
             last_activity_at: Some(last_activity_at),
             last_tool: None,
@@ -428,6 +429,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            session_url: None,
+            levi_task: None,
         };
         let event = MEvent::from_item(&session, MEventType::SET, &Uuid::new_v4().to_string());
         ctx.apply_event_batch(vec![event])
@@ -771,6 +774,9 @@ mod tests {
     fn set_message(ctx: &MykoServerContext, id: &str, sent_at: i64) {
         let msg = Message {
             response_required: false,
+            delivery: marshal_entities::DeliveryMode::Interrupt,
+            thread_id: None,
+            reply_to: None,
             id: MessageId(Arc::from(id)),
             from_session_id: SessionId(Arc::from("sender")),
             to_session_id: Some(SessionId(Arc::from("recipient"))),

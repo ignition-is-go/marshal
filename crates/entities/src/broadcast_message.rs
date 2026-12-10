@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    message::{CONTEXT_BODY_MAX_CHARS, Message, MessageId, context_preview},
+    intake::{DeliveryMode, IntakeContext, IntakeDecision, evaluate_intake},
+    message::{CONTEXT_BODY_MAX_CHARS, GetAllMessages, Message, MessageId, context_preview},
     message_read::{MessageRead, MessageReadId},
     room::{GetAllRooms, Room, RoomId, render_room_name, resolve_room},
     room_member::{GetAllRoomMembers, RoomMember},
@@ -40,6 +41,12 @@ pub struct BroadcastMessage {
     pub to_room_id: RoomId,
     #[serde(default)]
     pub response_required: bool,
+    #[serde(default)]
+    pub delivery: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
 
     pub body: String,
 
@@ -118,17 +125,43 @@ impl CommandHandler for BroadcastMessage {
             return Err(err(&ctx, "room has no other members"));
         }
 
+        let existing_messages: Vec<Arc<Message>> =
+            ctx.exec_query(crate::message::GetAllMessages {})?;
+        let my_rooms: std::collections::HashSet<RoomId> = memberships
+            .iter()
+            .filter(|m| m.session_id == sender.id)
+            .map(|m| m.room_id.clone())
+            .collect();
+        let visible_messages: Vec<Arc<Message>> = existing_messages
+            .iter()
+            .filter(|m| {
+                m.from_session_id == sender.id
+                    || m.to_session_id.as_ref() == Some(&sender.id)
+                    || m.to_room_id.as_ref().is_some_and(|r| my_rooms.contains(r))
+            })
+            .cloned()
+            .collect();
+        let (resolved_thread_id, resolved_reply_to) = crate::message::resolve_thread(
+            self.reply_to.as_ref(),
+            self.thread_id.as_deref(),
+            &visible_messages,
+        )
+        .map_err(|e| err(&ctx, &e))?;
+
         // Persist the single Message row up-front so per-recipient
         // failures still leave durable history that the broadcast was
         // attempted.
         let now = Utc::now().timestamp_millis();
         let msg = Message {
             response_required: self.response_required,
+            delivery: self.delivery,
             id: MessageId(Arc::from(Uuid::now_v7().to_string())),
             from_session_id: sender.id.clone(),
             to_session_id: None,
             to_room_id: Some(room.id.clone()),
             to_operator: None,
+            thread_id: resolved_thread_id.clone(),
+            reply_to: resolved_reply_to.clone(),
             body: self.body.clone(),
             sent_at: now,
         };
@@ -181,7 +214,20 @@ impl CommandHandler for BroadcastMessage {
         // ambient-broadcast change (#47) left a TODO for.
         let mut mentioned: Vec<SessionId> = Vec::new();
         let mut pinged: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
-        for token in parse_mentions(&self.body) {
+        let mention_tokens = parse_mentions(&self.body);
+        let existing_messages: Vec<Arc<Message>> = if mention_tokens.is_empty() {
+            Vec::new()
+        } else {
+            ctx.exec_query(GetAllMessages {})?
+        };
+        let intake_ctx = IntakeContext::from_messages(
+            &sessions,
+            &rooms,
+            &memberships,
+            &sender.id,
+            &existing_messages,
+        );
+        for token in mention_tokens {
             let Some((target, to_operator)) =
                 crate::send_message::resolve_mention(&ctx, &sessions, &token)?
             else {
@@ -192,6 +238,28 @@ impl CommandHandler for BroadcastMessage {
             if target.id == sender.id || !pinged.insert(target.id.0.clone()) {
                 continue;
             }
+            let decision = evaluate_intake(
+                &sender,
+                &target,
+                self.delivery,
+                to_operator.as_deref(),
+                &intake_ctx,
+                |id| {
+                    crate::nickname_for(&ctx, id.0.as_ref())
+                        .unwrap_or_else(|_| crate::nickname(id.0.as_ref()))
+                },
+            );
+            let effective_delivery = match decision {
+                IntakeDecision::Reject { reason } => {
+                    failed.push(FailedRecipient {
+                        session_id: target.id.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+                IntakeDecision::Queue => DeliveryMode::Queue,
+                IntakeDecision::DeliverLive => DeliveryMode::Interrupt,
+            };
             let from = crate::MessageParticipant::from_report(
                 &sender.id,
                 crate::nickname_for(&ctx, sender.id.0.as_ref())?,
@@ -205,31 +273,27 @@ impl CommandHandler for BroadcastMessage {
             // surfaced to the person, same as a direct human-addressed send.
             let ping = Message {
                 response_required: self.response_required,
+                delivery: effective_delivery,
                 id: MessageId(Arc::from(Uuid::now_v7().to_string())),
                 from_session_id: sender.id.clone(),
                 to_session_id: Some(target.id.clone()),
                 to_room_id: None,
                 to_operator: to_operator.clone(),
+                thread_id: resolved_thread_id.clone(),
+                reply_to: resolved_reply_to.clone(),
                 body: format!("[@mention in {room_label}] {}", self.body),
                 sent_at: now,
             };
             ctx.emit_set(&ping)?;
-            let (context_body, body_truncated) =
-                context_preview(&ping.body, CONTEXT_BODY_MAX_CHARS);
-            // Best-effort live push, honest about render capability (same rule
-            // as SendMessage: a flag-off recipient is inbox-only).
-            if target.channels_enabled != Some(false)
-                && let Some(cid) = target.client_id.as_ref()
-            {
-                let pushed = crate::send_message::push_to_client(
-                    cid.0.as_ref(),
-                    mention_push_content(
-                        &from_nickname,
-                        &room_label,
-                        to_operator.as_deref(),
-                        body_truncated.then_some(ping.id.0.as_ref()),
-                    ),
-                    serde_json::json!({
+            if effective_delivery == DeliveryMode::Interrupt {
+                let (context_body, body_truncated) =
+                    context_preview(&ping.body, CONTEXT_BODY_MAX_CHARS);
+                // Best-effort live push, honest about render capability (same rule
+                // as SendMessage: a flag-off recipient is inbox-only).
+                if target.channels_enabled != Some(false)
+                    && let Some(cid) = target.client_id.as_ref()
+                {
+                    let mut meta = serde_json::json!({
                         "source": "marshal",
                         "kind": "mention",
                         "message_id": ping.id.0.as_ref(),
@@ -240,23 +304,41 @@ impl CommandHandler for BroadcastMessage {
                         "to_operator": to_operator,
                         "room": escape_mention_metadata(room.id.0.as_ref()),
                         "response_required": self.response_required,
+                        "delivery": ping.delivery.as_str(),
                         "body": context_body,
                         "body_truncated": body_truncated,
                         "sent_at": now,
-                    }),
-                );
-                // Same dedup as SendMessage: a pushed ping is marked read, so
-                // the per-turn inbox (which reads unread direct messages, and
-                // the ping is one) doesn't show it a second time.
-                if pushed && target.acks_pushes != Some(true) {
-                    let read_id = MessageRead::make_id(ping.id.0.as_ref(), target.id.0.as_ref());
-                    if let Err(e) = ctx.emit_set(&MessageRead {
-                        id: MessageReadId(Arc::from(read_id.as_str())),
-                        message_id: ping.id.clone(),
-                        session_id: target.id.clone(),
-                        read_at: now,
-                    }) {
-                        log::warn!("[broadcast] mention inbox dedup write failed: {e:?}");
+                    });
+                    if let Some(tid) = &ping.thread_id {
+                        meta["thread_id"] = serde_json::json!(tid);
+                    }
+                    if let Some(reply) = &ping.reply_to {
+                        meta["reply_to"] = serde_json::json!(reply.0.as_ref());
+                    }
+                    let pushed = crate::send_message::push_to_client(
+                        cid.0.as_ref(),
+                        mention_push_content(
+                            &from_nickname,
+                            &room_label,
+                            to_operator.as_deref(),
+                            body_truncated.then_some(ping.id.0.as_ref()),
+                        ),
+                        meta,
+                    );
+                    // Same dedup as SendMessage: a pushed ping is marked read, so
+                    // the per-turn inbox (which reads unread direct messages, and
+                    // the ping is one) doesn't show it a second time.
+                    if pushed && target.acks_pushes != Some(true) {
+                        let read_id =
+                            MessageRead::make_id(ping.id.0.as_ref(), target.id.0.as_ref());
+                        if let Err(e) = ctx.emit_set(&MessageRead {
+                            id: MessageReadId(Arc::from(read_id.as_str())),
+                            message_id: ping.id.clone(),
+                            session_id: target.id.clone(),
+                            read_at: now,
+                        }) {
+                            log::warn!("[broadcast] mention inbox dedup write failed: {e:?}");
+                        }
                     }
                 }
             }
