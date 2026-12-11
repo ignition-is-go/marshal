@@ -299,6 +299,7 @@ fn mention_of_unrelated_scoped_peer_records_failure_without_aborting_broadcast()
     sender.cwd = "/work/alpha".into();
     let mut unrelated = session("unrelated", Some("c-unrelated"));
     unrelated.cwd = "/work/beta".into();
+    unrelated.intake = Some(SessionIntake::Scoped);
     let mut open_worker = session("worker", Some("c-worker"));
     open_worker.cwd = "/work/gamma".into();
     open_worker.kind = Some("worker".into());
@@ -341,6 +342,48 @@ fn mention_of_unrelated_scoped_peer_records_failure_without_aborting_broadcast()
             .all(|m| m.to_session_id != Some(SessionId(Arc::from("unrelated")))),
         "rejected mention must not persist a ping"
     );
+}
+
+#[test]
+fn mention_of_unrelated_auto_peer_succeeds_as_queued_ping() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/alpha".into();
+    let mut unrelated = session("unrelated", Some("c-unrelated"));
+    unrelated.cwd = "/work/beta".into();
+    // Default intake is Auto (intake is None)
+    assert_eq!(unrelated.intake, None);
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &unrelated);
+    set_room(&ctx, "everyone");
+    set_member(&ctx, "everyone", "sender");
+    set_member(&ctx, "everyone", "unrelated");
+
+    let unrelated_nick = marshal_entities::nickname("unrelated");
+    let res = BroadcastMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_room_id: RoomId(Arc::from("everyone")),
+        body: format!("ping @{unrelated_nick}"),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("broadcast succeeds");
+
+    assert_eq!(res.mentioned, vec![SessionId(Arc::from("unrelated"))]);
+    assert!(res.failed.is_empty(), "Auto peer must not fail mention");
+
+    let msgs = messages(&ctx);
+    // 1 ambient room message + 1 queued direct ping to unrelated
+    assert_eq!(msgs.len(), 2);
+    let ping = msgs
+        .iter()
+        .find(|m| m.to_session_id == Some(SessionId(Arc::from("unrelated"))))
+        .expect("queued ping persisted for Auto peer");
+    assert_eq!(ping.delivery, DeliveryMode::Queue);
 }
 
 #[test]

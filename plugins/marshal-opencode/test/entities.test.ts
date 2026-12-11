@@ -113,15 +113,18 @@ describe("command payloads are camelCase and carry asSession", () => {
   });
 
   test("parseSessionIntake and defaultIntake match server defaults", () => {
+    expect(parseSessionIntake("auto")).toBe("auto");
+    expect(parseSessionIntake("AUTO")).toBe("auto");
     expect(parseSessionIntake("OPEN")).toBe("open");
     expect(parseSessionIntake("inbox-only")).toBe("inbox_only");
     expect(parseSessionIntake("inbox_only")).toBe("inbox_only");
+    expect(parseSessionIntake("scoped")).toBe("scoped");
     expect(parseSessionIntake("dnd")).toBe("dnd");
     expect(parseSessionIntake("bogus")).toBeUndefined();
-    expect(defaultIntake("launch-1234")).toBe("scoped");
-    expect(defaultIntake(undefined, "bg")).toBe("scoped");
-    expect(defaultIntake(undefined, "worker")).toBe("scoped");
-    expect(defaultIntake(undefined)).toBe("scoped");
+    expect(defaultIntake("launch-1234")).toBe("auto");
+    expect(defaultIntake(undefined, "bg")).toBe("auto");
+    expect(defaultIntake(undefined, "worker")).toBe("auto");
+    expect(defaultIntake(undefined)).toBe("auto");
   });
 
   test("ReadMessages always sends the non-Option bool filters", () => {

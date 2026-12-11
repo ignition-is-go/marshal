@@ -784,8 +784,8 @@ the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
   is rejected.\n\
 - Pass `delivery=\"queue\"` on `marshal__send_message` / `marshal__broadcast` for\n\
   non-urgent updates that should wait in the peer's inbox without interrupting;\n\
-  use `marshal__set_intake` to change your intake mode (`open`, `scoped`,\n\
-  `inbox_only`, `dnd`).\n\
+  use `marshal__set_intake` to change your intake mode (`auto` default, `open`,\n\
+  `inbox_only`, `scoped`, `dnd`).\n\
 - Inbound peer messages arrive automatically in a `<marshal_inbox>` block.\n\
 - To reach a HUMAN, address their operator identity (the email on their roster\n\
   row, e.g. `max@lucid.rocks`).\n";

@@ -40,8 +40,9 @@ describe("inbox pull", () => {
       command: { toRoomId: "everyone", body: "@peer fyi", responseRequired: false, delivery: "queue", asSession: "ses_1" },
     });
     assert.equal(parseSessionIntake("inbox-only"), "inbox_only");
-    assert.equal(defaultIntake("launch-123"), "scoped");
-    assert.equal(defaultIntake(undefined), "scoped");
+    assert.equal(parseSessionIntake("auto"), "auto");
+    assert.equal(defaultIntake("launch-123"), "auto");
+    assert.equal(defaultIntake(undefined), "auto");
   });
 
   test("initial intake honors MARSHAL_INTAKE and inbox_only skips pullInbox", async () => {

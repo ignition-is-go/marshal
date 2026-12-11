@@ -694,6 +694,7 @@ fn unrelated_cross_project_cold_dm_to_scoped_session_is_rejected_without_persist
     sender.cwd = "/work/alpha".into();
     let mut recipient = session("recipient", None);
     recipient.cwd = "/work/beta".into();
+    recipient.intake = Some(SessionIntake::Scoped);
     recipient.host = Some(HostInfo {
         name: "node-1".into(),
         os: "linux".into(),
@@ -732,14 +733,125 @@ fn unrelated_cross_project_cold_dm_to_scoped_session_is_rejected_without_persist
 }
 
 #[test]
+fn cross_project_and_cross_operator_cold_dm_to_default_auto_session_succeeds_as_queued() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/alpha".into();
+    sender.operator = Some("op-alice".into());
+
+    let mut recipient = session("recipient", Some("c-recipient"));
+    recipient.cwd = "/work/beta".into();
+    recipient.operator = Some("op-bob".into());
+    // recipient.intake is None => defaults to Auto
+    assert_eq!(recipient.intake, None);
+    assert_eq!(recipient.effective_intake(), SessionIntake::Auto);
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &recipient);
+
+    let res = SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "cold task to default auto session".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("cross-project/cross-operator DM to default Auto session must succeed");
+
+    assert_eq!(res.live_push, LivePushStatus::Deferred);
+    assert_eq!(res.wake, WakeStatus::NotNeeded);
+    assert!(!res.delivered_live);
+
+    assert_eq!(message_count(&ctx), 1);
+    let msg = only_message(&ctx);
+    assert_eq!(msg.delivery, DeliveryMode::Queue);
+    assert_eq!(msg.body, "cold task to default auto session");
+}
+
+#[test]
+fn in_scope_dm_to_default_auto_session_delivers_live() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/shared".into();
+    sender.operator = Some("op-alice".into());
+
+    let mut recipient = session("recipient", Some("c-recipient"));
+    recipient.cwd = "/work/shared".into();
+    recipient.operator = Some("op-alice".into());
+    // recipient.intake is None => defaults to Auto
+    assert_eq!(recipient.effective_intake(), SessionIntake::Auto);
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &recipient);
+
+    let res = SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "same-project live ping".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("in-scope DM to default Auto session must deliver live");
+
+    // In unit test without live WS client, push attempt fails rather than deferred
+    assert_ne!(res.live_push, LivePushStatus::Deferred);
+
+    assert_eq!(message_count(&ctx), 1);
+    let msg = only_message(&ctx);
+    assert_eq!(msg.delivery, DeliveryMode::Interrupt);
+}
+
+#[test]
+fn out_of_scope_dm_to_inbox_only_session_succeeds_as_queued() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/alpha".into();
+
+    let mut recipient = session("recipient", Some("c-recipient"));
+    recipient.cwd = "/work/beta".into();
+    recipient.intake = Some(SessionIntake::InboxOnly);
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &recipient);
+
+    let res = SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "out-of-scope to inbox-only".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("out-of-scope DM to InboxOnly must succeed as queued");
+
+    assert_eq!(res.live_push, LivePushStatus::Deferred);
+    assert_eq!(res.wake, WakeStatus::NotNeeded);
+    assert!(!res.delivered_live);
+
+    assert_eq!(message_count(&ctx), 1);
+    let msg = only_message(&ctx);
+    assert_eq!(msg.delivery, DeliveryMode::Queue);
+}
+
+#[test]
 fn shared_adhoc_room_and_recipient_initiated_contact_unlock_cross_project_replies() {
     let ctx = setup();
     let mut alpha = session("alpha", Some("c-alpha"));
     alpha.cwd = "/work/alpha".into();
     let mut beta = session("beta", Some("c-beta"));
     beta.cwd = "/work/beta".into();
+    beta.intake = Some(SessionIntake::Scoped);
     let mut gamma = session("gamma", Some("c-gamma"));
     gamma.cwd = "/work/gamma".into();
+    gamma.intake = Some(SessionIntake::Scoped);
     set_session(&ctx, &alpha);
     set_session(&ctx, &beta);
     set_session(&ctx, &gamma);
@@ -826,6 +938,7 @@ fn same_project_different_operator_cold_dm_to_scoped_session_is_rejected_until_r
     let mut recipient = session("recipient", Some("c-recipient"));
     recipient.cwd = "/work/shared".into();
     recipient.operator = Some("max@lucid.rocks".into());
+    recipient.intake = Some(SessionIntake::Scoped);
 
     set_session(&ctx, &sender);
     set_session(&ctx, &recipient);

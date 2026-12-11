@@ -106,9 +106,7 @@ acknowledges the inbox batch after the wake turn completes successfully.
 
 ## Intake policy and queued delivery
 
-Each session advertises an `intake` policy enforced by the Marshal server: `open`, `scoped`, `inbox_only`, or `dnd`. Every session defaults to `scoped` (including background and launched sessions). Under `scoped`, direct messages are accepted from peers in the same project with matching operator (when both report one), a shared ad-hoc room, an existing direct thread, or operator routing. Managed environments explicitly opt shared org-funded workers into `open` via `MARSHAL_INTAKE=open` or `set_intake("open")`. Cross-operator collaboration uses a shared ad-hoc room, a reply thread, or an explicitly `open` worker. Set `MARSHAL_INTAKE` at launch or call `set_intake` (`marshal_set_intake` in opencode, Pi, Prime Agent, and Hermes Agent) to change the policy at runtime.
-
-Senders can pass `"delivery": "queue"` on `send_message` or `broadcast` for non-urgent updates instead of the default `"interrupt"`. The Marshal server persists queued messages to the recipient's durable inbox without a live push, idle wake, or mid-turn hook injection, and reports `live_push: "deferred"` with `wake: "not_needed"`. Recipients in `inbox_only` receive the same deferred result and do not auto-drain messages on turn start.
+Each session advertises an `intake` policy enforced by `marshal-server`: `auto`, `open`, `inbox_only`, `scoped`, or `dnd`. Every session defaults to `auto` (including background and launched sessions). Under `auto`, direct messages from in-scope collaborators deliver live (when `delivery == "interrupt"`), while cold out-of-scope messages defer quietly to the recipient's durable inbox without interrupting active turns or waking idle sessions. Sessions can opt into strict `scoped` mode (rejecting out-of-scope peers with an actionable error hint listing open workers on the host) or `dnd` (rejecting peer messages). Under `scoped`, direct messages are accepted only from peers in the same project with matching operator (when both report one), a shared ad-hoc room, an existing direct thread, or operator routing. `inbox_only` accepts all peers and always queues to the durable inbox without live push or wake. Senders can pass `"delivery": "queue"` on `send_message` or `broadcast` for non-urgent updates instead of the default `"interrupt"`. The `marshal-server` persists queued messages to the recipient's durable inbox without a live push, idle wake, or mid-turn hook injection, and reports `live_push: "deferred"` with `wake: "not_needed"`. Recipients in `inbox_only` receive the same deferred result and do not auto-drain messages on turn start.
 
 ```json
 {
@@ -136,7 +134,7 @@ Keep displayed wording aligned with the
 [receipt formatter](../crates/entities/src/presentation.rs),
 [hook output](../crates/shim/src/codex_hook.rs), and
 [MCP tool result](../crates/shim/src/tools.rs). The
-[daemon hook tests](../crates/daemon/src/hooks.rs) cover inbox rendering and
+[server hook tests](../crates/daemon/src/hooks.rs) cover inbox rendering and
 escaping. The [bridge integration tests](../crates/shim/tests/codex_bridge_e2e.rs)
 cover idle wake and acknowledgement.
 

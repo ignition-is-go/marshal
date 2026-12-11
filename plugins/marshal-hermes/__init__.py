@@ -205,8 +205,8 @@ def register(ctx):
         return {"id": session_id, "intake": args["intake"]}
 
     add_tool(ctx, "marshal_set_intake",
-             "Set this session's server-enforced intake policy (open, scoped, inbox_only, or dnd).",
-             {"intake": {"type": "string", "enum": ["open", "scoped", "inbox_only", "dnd"]}},
+             "Set this session's server-enforced intake policy (auto, open, inbox_only, scoped, or dnd).",
+             {"intake": {"type": "string", "enum": ["auto", "open", "inbox_only", "scoped", "dnd"]}},
              ["intake"], set_intake)
 
     add_tool(ctx, "marshal_messages", "Read this session's Marshal inbox.",

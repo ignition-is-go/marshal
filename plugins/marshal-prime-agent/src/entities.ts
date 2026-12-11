@@ -61,6 +61,8 @@ export type {
 
 export function parseSessionIntake(value?: string): SessionIntake | undefined {
   switch (value?.trim().toLowerCase()) {
+    case "auto":
+      return "auto";
     case "open":
       return "open";
     case "scoped":
@@ -76,7 +78,7 @@ export function parseSessionIntake(value?: string): SessionIntake | undefined {
 }
 
 export function defaultIntake(_agentId?: string | null, _kind?: string | null): SessionIntake {
-  return "scoped";
+  return "auto";
 }
 
 /** The roster-row payload this extension SETs. The generated `Session` type
