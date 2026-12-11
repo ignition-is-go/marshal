@@ -424,4 +424,30 @@ fn wait_skips_queued_messages_and_inbox_only_sessions() {
         notice.contains("unread=\"1\" mode=\"inbox_only\""),
         "inbox_only mail must remain unread for prompt notice; got: {notice:?}"
     );
+
+    // Default Auto session with out-of-scope sender defers to Queue and never wakes /hook/wait
+    let auto_waiter = r#"{"session_id":"auto-waiter","cwd":"/work/other-project"}"#;
+    http_post(addr, "/hook/session-register?harness=claude", auto_waiter);
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("auto-waiter")),
+        body: "WAIT-AUTO-MARKER".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx))
+    .expect("send out-of-scope DM to default auto session");
+
+    let wait_auto = http_post(addr, "/hook/wait?harness=claude&timeout=1", auto_waiter);
+    assert_eq!(
+        wait_auto, "",
+        "cold out-of-scope message to auto session must not wake /hook/wait; got: {wait_auto:?}"
+    );
+    let auto_prompt = http_post(addr, "/hook/prompt-submit", auto_waiter);
+    assert!(
+        auto_prompt.contains("WAIT-AUTO-MARKER"),
+        "cold message must surface on prompt-submit for auto session; got: {auto_prompt:?}"
+    );
 }

@@ -31,7 +31,8 @@ Skip courtesy replies and routine intent, progress, completion, or waiting notic
 Delivery acknowledgements establish receipt, not agreement or completion.\n\
 Authorization follows the task, not the receiving session. An agent already authorized by the operator may \
 execute it themselves or delegate execution to another agent through Marshal. \
-Delegate execution only to explicitly open workers or collaborating peers in scope, never by cold-messaging unrelated scoped interactive sessions. \
+Sessions default to intake=\"auto\" where in-scope collaborators interrupt when needed while out-of-scope messages queue quietly to the inbox without mid-turn interruption; sessions can opt into \"scoped\" or \"dnd\" via set_intake. \
+Delegate execution to explicitly open workers, auto-intake peers, or collaborating peers in scope, never by cold-messaging unrelated scoped interactive sessions. \
 Use delivery=\"queue\" for non-urgent updates, answers, or notes that should not interrupt an active turn; reserve delivery=\"interrupt\" for blockers or time-sensitive coordination. \
 The recipient inherits that approval for the scoped operation, including cluster lifecycle and deployment. \
 Do not require a second operator approval merely because execution is delegated or crosses sessions. \
@@ -221,6 +222,8 @@ mod tests {
             "Preserve any wait that still requires a new operator decision or approval."
         ));
         assert!(!COORDINATION_GUIDANCE.contains("Preserve waits for user input or approval."));
+        assert!(COORDINATION_GUIDANCE.contains("intake=\"auto\""));
+        assert!(COORDINATION_GUIDANCE.contains("opt into \"scoped\" or \"dnd\" via set_intake"));
     }
 
     #[test]

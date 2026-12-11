@@ -14,11 +14,13 @@ use crate::{
 pub enum SessionIntake {
     /// Accepts direct messages and `@mentions` from any session, with live push/wake.
     Open,
-    /// Accepts direct messages and `@mentions` only from in-scope collaborators.
+    /// Non-blocking default: in-scope peers deliver live (or queue if delivery=queue); out-of-scope peers queue to durable inbox without live push/wake.
     #[default]
-    Scoped,
-    /// Same contact scope as `Scoped`, persisted to durable inbox without live push/wake.
+    Auto,
+    /// Same contact scope as Open, always persisted to durable inbox without live push/wake.
     InboxOnly,
+    /// Strict opt-in mode: accepts direct messages and `@mentions` only from in-scope collaborators, rejecting out-of-scope peers.
+    Scoped,
     /// Rejects all peer direct messages and `@mentions`; self-send and verified operator consoles still pass.
     Dnd,
 }
@@ -29,6 +31,7 @@ impl SessionIntake {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Auto => "auto",
             Self::Scoped => "scoped",
             Self::InboxOnly => "inbox_only",
             Self::Dnd => "dnd",
@@ -38,6 +41,7 @@ impl SessionIntake {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "open" => Some(Self::Open),
+            "auto" => Some(Self::Auto),
             "scoped" => Some(Self::Scoped),
             "inbox_only" | "inbox-only" => Some(Self::InboxOnly),
             "dnd" => Some(Self::Dnd),
@@ -84,7 +88,7 @@ pub enum IntakeDecision {
 }
 
 pub fn default_intake_for(_kind: Option<&str>, _agent_id: Option<&str>) -> SessionIntake {
-    SessionIntake::Scoped
+    SessionIntake::Auto
 }
 
 pub fn same_operator_or_unset(sender: &Session, recipient: &Session) -> bool {
@@ -239,7 +243,16 @@ pub fn evaluate_intake(
             }
         }
         SessionIntake::Open => allow(),
-        intake @ (SessionIntake::Scoped | SessionIntake::InboxOnly) => {
+        SessionIntake::Auto => {
+            if in_scope(sender, recipient, to_operator, ctx) && delivery == DeliveryMode::Interrupt
+            {
+                IntakeDecision::DeliverLive
+            } else {
+                IntakeDecision::Queue
+            }
+        }
+        SessionIntake::InboxOnly => IntakeDecision::Queue,
+        SessionIntake::Scoped => {
             if !in_scope(sender, recipient, to_operator, ctx) {
                 let recipient_nickname = nicknames(&recipient.id);
                 let scope_note = match effective_project(recipient) {
@@ -279,17 +292,12 @@ pub fn evaluate_intake(
                     .unwrap_or_default();
                 return IntakeDecision::Reject {
                     reason: format!(
-                        "recipient '{recipient_nickname}' has intake={} and only accepts in-scope messages{scope_note}.{host_hint} Join a shared ad-hoc room or ask the recipient to set intake=open.",
-                        intake.as_str()
+                        "recipient '{recipient_nickname}' has intake=scoped and only accepts in-scope messages{scope_note}.{host_hint} Join a shared ad-hoc room or ask the recipient to set intake=open.",
                     ),
                 };
             }
 
-            if intake == SessionIntake::InboxOnly || delivery == DeliveryMode::Queue {
-                IntakeDecision::Queue
-            } else {
-                IntakeDecision::DeliverLive
-            }
+            allow()
         }
     }
 }
@@ -374,6 +382,7 @@ mod tests {
     fn parse_and_as_str_round_trip_case_insensitively() {
         for (variant, wire) in [
             (SessionIntake::Open, "open"),
+            (SessionIntake::Auto, "auto"),
             (SessionIntake::Scoped, "scoped"),
             (SessionIntake::InboxOnly, "inbox_only"),
             (SessionIntake::Dnd, "dnd"),
@@ -410,32 +419,32 @@ mod tests {
     }
 
     #[test]
-    fn default_intake_defaults_all_sessions_to_scoped() {
-        assert_eq!(default_intake_for(Some("bg"), None), SessionIntake::Scoped);
+    fn default_intake_defaults_all_sessions_to_auto() {
+        assert_eq!(default_intake_for(Some("bg"), None), SessionIntake::Auto);
         assert_eq!(
             default_intake_for(Some("worker"), None),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
         assert_eq!(
             default_intake_for(Some("launcher"), None),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
         assert_eq!(
             default_intake_for(Some("interactive"), Some("launch-abc123")),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
         assert_eq!(
             default_intake_for(None, Some("launch-abc123")),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
         assert_eq!(
             default_intake_for(Some("interactive"), None),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
-        assert_eq!(default_intake_for(None, None), SessionIntake::Scoped);
+        assert_eq!(default_intake_for(None, None), SessionIntake::Auto);
         assert_eq!(
             default_intake_for(None, Some("agent-1")),
-            SessionIntake::Scoped
+            SessionIntake::Auto
         );
     }
 
@@ -555,32 +564,83 @@ mod tests {
             &[],
         );
 
-        for mode in [SessionIntake::Scoped, SessionIntake::InboxOnly] {
-            recipient.intake = Some(mode);
-            let decision = evaluate_intake(
+        // Scoped mode explicitly rejects cold out-of-scope messages with a helpful hint
+        recipient.intake = Some(SessionIntake::Scoped);
+        let decision = evaluate_intake(
+            &sender_as_worker,
+            &recipient,
+            DeliveryMode::Interrupt,
+            None,
+            &auto_ctx,
+            |id| format!("nick-{}", id.0.as_ref()),
+        );
+        let IntakeDecision::Reject { reason } = decision else {
+            panic!("expected cold message to Scoped to be rejected, got {decision:?}");
+        };
+        assert!(reason.contains("nick-recipient"), "{reason}");
+        assert!(reason.contains("scoped"), "{reason}");
+        assert!(reason.contains("beta"), "{reason}");
+        assert!(reason.contains("nick-worker-1"), "{reason}");
+        assert!(!reason.contains("nick-worker-2"), "{reason}");
+        assert!(!reason.contains("nick-sender"), "{reason}");
+        assert!(reason.contains("ad-hoc room"), "{reason}");
+        assert!(!reason.contains("marshal launch"), "{reason}");
+        assert!(
+            reason.contains("ask the recipient to set intake=open"),
+            "{reason}"
+        );
+
+        // Auto mode (and default intake) defers cold out-of-scope messages to Queue without rejection
+        for mode in [None, Some(SessionIntake::Auto)] {
+            recipient.intake = mode;
+            assert_eq!(
+                evaluate_intake(
+                    &sender_as_worker,
+                    &recipient,
+                    DeliveryMode::Interrupt,
+                    None,
+                    &auto_ctx,
+                    |id| format!("nick-{}", id.0.as_ref()),
+                ),
+                IntakeDecision::Queue
+            );
+            assert_eq!(
+                evaluate_intake(
+                    &sender_as_worker,
+                    &recipient,
+                    DeliveryMode::Queue,
+                    None,
+                    &auto_ctx,
+                    |id| format!("nick-{}", id.0.as_ref()),
+                ),
+                IntakeDecision::Queue
+            );
+        }
+
+        // InboxOnly accepts all peers and always queues
+        recipient.intake = Some(SessionIntake::InboxOnly);
+        assert_eq!(
+            evaluate_intake(
                 &sender_as_worker,
                 &recipient,
                 DeliveryMode::Interrupt,
                 None,
                 &auto_ctx,
                 |id| format!("nick-{}", id.0.as_ref()),
-            );
-            let IntakeDecision::Reject { reason } = decision else {
-                panic!("expected cold message to {mode:?} to be rejected, got {decision:?}");
-            };
-            assert!(reason.contains("nick-recipient"), "{reason}");
-            assert!(reason.contains(mode.as_str()), "{reason}");
-            assert!(reason.contains("beta"), "{reason}");
-            assert!(reason.contains("nick-worker-1"), "{reason}");
-            assert!(!reason.contains("nick-worker-2"), "{reason}");
-            assert!(!reason.contains("nick-sender"), "{reason}");
-            assert!(reason.contains("ad-hoc room"), "{reason}");
-            assert!(!reason.contains("marshal launch"), "{reason}");
-            assert!(
-                reason.contains("ask the recipient to set intake=open"),
-                "{reason}"
-            );
-        }
+            ),
+            IntakeDecision::Queue
+        );
+        assert_eq!(
+            evaluate_intake(
+                &sender_as_worker,
+                &recipient,
+                DeliveryMode::Queue,
+                None,
+                &auto_ctx,
+                |id| format!("nick-{}", id.0.as_ref()),
+            ),
+            IntakeDecision::Queue
+        );
 
         let same_project_sender = make_session("sender", "/work/beta");
         let empty_ctx =
@@ -809,9 +869,27 @@ mod tests {
     #[test]
     fn sessions_without_a_project_are_not_in_scope_by_default() {
         let sender = make_session("sender", "/");
-        let recipient = make_session("recipient", "/");
+        let mut recipient = make_session("recipient", "/");
         let sessions = vec![Arc::new(sender.clone()), Arc::new(recipient.clone())];
         let ctx = IntakeContext::from_messages(&sessions, &[], &[], &sender.id, &[]);
+        // In-scope is false
+        assert!(!in_scope(&sender, &recipient, None, &ctx));
+
+        // Default Auto defers out-of-scope messages to Queue
+        assert_eq!(
+            evaluate_intake(
+                &sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::Queue
+        );
+
+        // Explicit Scoped rejects out-of-scope messages
+        recipient.intake = Some(SessionIntake::Scoped);
         assert!(matches!(
             evaluate_intake(
                 &sender,

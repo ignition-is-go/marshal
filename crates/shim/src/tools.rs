@@ -626,11 +626,11 @@ fn parse_intake(args: &Value) -> Result<SessionIntake, ToolError> {
     let raw = arg_str(
         args,
         "intake",
-        "set_intake: missing `intake` (expected open, scoped, inbox_only, or dnd)",
+        "set_intake: missing `intake` (expected auto, open, inbox_only, scoped, or dnd)",
     )?;
     SessionIntake::parse(&raw).ok_or_else(|| {
         ToolError::invalid_params(format!(
-            "set_intake: invalid `intake` '{raw}' (expected open, scoped, inbox_only, or dnd)"
+            "set_intake: invalid `intake` '{raw}' (expected auto, open, inbox_only, scoped, or dnd)"
         ))
     })
 }
@@ -927,8 +927,8 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
                 json!({
                     "intake": {
                         "type": "string",
-                        "enum": ["open", "scoped", "inbox_only", "dnd"],
-                        "description": "Intake policy: `open` accepts peer DMs/@mentions from any session with live push/wake; `scoped` accepts only in-scope collaborators (same project, shared ad-hoc room, prior DM from you, or operator-addressed mail); `inbox_only` uses scoped rules and persists to durable inbox without live push, idle wake, or mid-turn interrupts; `dnd` rejects all peer DMs/@mentions (self-send and verified operator consoles still pass)."
+                        "enum": ["auto", "open", "inbox_only", "scoped", "dnd"],
+                        "description": "Intake policy: `auto` (default) accepts all peers, delivering live for in-scope collaborators and deferring cold out-of-scope messages to the durable inbox without live push or wake; `open` accepts any peer with live push/wake; `inbox_only` accepts all peers and persists to durable inbox without live push, idle wake, or mid-turn interrupts; `scoped` rejects out-of-scope peers; `dnd` rejects all peer DMs/@mentions (self-send and verified operator consoles still pass)."
                     }
                 }),
                 &["intake"],
@@ -1552,7 +1552,7 @@ mod tests {
             .expect("set_intake tool present");
         assert_eq!(
             set_intake_def.input_schema["properties"]["intake"]["enum"],
-            json!(["open", "scoped", "inbox_only", "dnd"])
+            json!(["auto", "open", "inbox_only", "scoped", "dnd"])
         );
         assert_eq!(set_intake_def.input_schema["required"], json!(["intake"]));
 
@@ -1591,11 +1591,13 @@ mod tests {
         assert!(roster_def.description.contains("?reachable=true"));
 
         for (raw, expected) in [
+            ("auto", SessionIntake::Auto),
             ("open", SessionIntake::Open),
             ("scoped", SessionIntake::Scoped),
             ("inbox_only", SessionIntake::InboxOnly),
             ("inbox-only", SessionIntake::InboxOnly),
             ("dnd", SessionIntake::Dnd),
+            ("AUTO", SessionIntake::Auto),
             ("OPEN", SessionIntake::Open),
         ] {
             assert_eq!(parse_intake(&json!({"intake": raw})).unwrap(), expected);
@@ -1667,7 +1669,13 @@ mod tests {
         let empty = std::collections::HashMap::new();
         let claude_res = read_whoami(&claude_host, "marshal://whoami", &empty);
         let claude_json: Value = serde_json::from_str(&claude_res.text).unwrap();
-        assert_eq!(claude_json["intake"], "scoped");
+        // Default intake is Auto when intake is None
+        assert_eq!(claude_json["intake"], "auto");
+
+        claude_host.session.lock().unwrap().intake = Some(SessionIntake::Scoped);
+        let scoped_res = read_whoami(&claude_host, "marshal://whoami", &empty);
+        let scoped_json: Value = serde_json::from_str(&scoped_res.text).unwrap();
+        assert_eq!(scoped_json["intake"], "scoped");
 
         claude_host.session.lock().unwrap().intake = Some(SessionIntake::Open);
         let open_res = read_whoami(&claude_host, "marshal://whoami", &empty);
@@ -1720,15 +1728,21 @@ mod tests {
             "diff-op",
             "/work/alpha",
             Some("interactive"),
-            None,
+            Some(SessionIntake::Scoped),
             Some("max@lucid.rocks"),
         );
-        let other_proj_scoped = make("other-proj", "/work/beta", Some("interactive"), None, None);
+        let other_proj_scoped = make(
+            "other-proj",
+            "/work/beta",
+            Some("interactive"),
+            Some(SessionIntake::Scoped),
+            None,
+        );
         let shared_room_peer = make(
             "shared-room",
             "/work/gamma",
             Some("interactive"),
-            None,
+            Some(SessionIntake::Scoped),
             None,
         );
         let open_worker = make(
@@ -1738,7 +1752,13 @@ mod tests {
             Some(SessionIntake::Open),
             None,
         );
-        let scoped_worker = make("scoped-worker", "/work/delta", Some("worker"), None, None);
+        let scoped_worker = make(
+            "scoped-worker",
+            "/work/delta",
+            Some("worker"),
+            Some(SessionIntake::Scoped),
+            None,
+        );
         let dnd_peer = make(
             "dnd-peer",
             "/work/alpha",
@@ -1801,10 +1821,10 @@ mod tests {
                 .find(|r| r["session_id"] == id)
                 .unwrap_or_else(|| panic!("missing row for {id}"))
         };
-        assert_eq!(row_for("self")["intake"], "scoped");
+        assert_eq!(row_for("self")["intake"], "auto");
         assert_eq!(row_for("self")["reachable"], true);
         assert_eq!(row_for("self")["is_self"], true);
-        assert_eq!(row_for("same-proj")["intake"], "scoped");
+        assert_eq!(row_for("same-proj")["intake"], "auto");
         assert_eq!(row_for("same-proj")["reachable"], true);
         assert_eq!(row_for("same-proj-inbox")["intake"], "inbox_only");
         assert_eq!(row_for("same-proj-inbox")["reachable"], true);

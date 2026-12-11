@@ -654,7 +654,7 @@ fn surface_unread(
         .ok()
         .flatten()
         .map(|s| s.effective_intake())
-        .unwrap_or(SessionIntake::Scoped);
+        .unwrap_or(SessionIntake::Auto);
 
     if recipient_intake == SessionIntake::InboxOnly
         && matches!(boundary, SurfaceBoundary::Tool | SurfaceBoundary::Wake)

@@ -121,12 +121,12 @@ export function marshalTools(
 
     marshal_set_intake: tool({
       description:
-        "Set this session's marshal intake policy: open (any peer), scoped (in-scope collaborators only), " +
-        "inbox_only (store in-scope DMs in inbox without live push), or dnd (reject peer DMs).",
+        "Set this session's marshal intake policy: auto (default, in-scope interrupt and out-of-scope queue), " +
+        "open (any peer), inbox_only (queue all peer DMs without live push), scoped (in-scope collaborators only), or dnd (reject peer DMs).",
       args: {
         intake: z
-          .enum(["open", "scoped", "inbox_only", "dnd"])
-          .describe("intake policy: open | scoped | inbox_only | dnd"),
+          .enum(["auto", "open", "inbox_only", "scoped", "dnd"])
+          .describe("intake policy: auto | open | inbox_only | scoped | dnd"),
       },
       async execute(args, ctx) {
         daemon.registerSession(ctx.sessionID);

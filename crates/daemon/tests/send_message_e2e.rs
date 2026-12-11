@@ -822,3 +822,96 @@ fn queue_delivery_and_inbox_only_skip_live_channel_push_over_ws() {
 
     server.shutdown();
 }
+
+#[test]
+fn out_of_scope_cold_dm_to_default_auto_session_defers_and_skips_ws_push() {
+    let port = pick_free_port();
+    let addr = format!("ws://127.0.0.1:{port}");
+    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let server = spawn_server(bind);
+
+    let client_a = MykoClient::new();
+    client_a.set_protocol(MykoProtocol::JSON);
+    let client_b = MykoClient::new();
+    client_b.set_protocol(MykoProtocol::JSON);
+
+    let received: Arc<Mutex<Vec<NotifyChannel>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_for_handler = Arc::clone(&received);
+    let notify_guard = client_b.on_command::<NotifyChannel, _>(move |cmd, _responder| {
+        received_for_handler.lock().expect("notify mutex").push(cmd);
+    });
+    Box::leak(Box::new(notify_guard));
+
+    let _a_sessions = client_a.watch_query::<GetAllSessions>(GetAllSessions {});
+    let _b_sessions = client_b.watch_query::<GetAllSessions>(GetAllSessions {});
+    client_a.set_address(Some(addr.clone()));
+    client_b.set_address(Some(addr));
+    {
+        let s = client_a.connection_status();
+        wait_for("A connected", move || {
+            matches!(s.get(), ConnectionStatus::Connected(_))
+        });
+    }
+    {
+        let s = client_b.connection_status();
+        wait_for("B connected", move || {
+            matches!(s.get(), ConnectionStatus::Connected(_))
+        });
+    }
+    thread::sleep(Duration::from_millis(200));
+
+    // Sender on project alpha, recipient on project beta
+    let mut sender = make_session("sess-alpha-auto");
+    sender.cwd = "/work/alpha".into();
+    let mut recipient = make_session("sess-beta-auto");
+    recipient.cwd = "/work/beta".into();
+    recipient.channels_enabled = Some(true);
+    // recipient.intake is None => defaults to Auto
+    assert_eq!(recipient.intake, None);
+
+    send_session_set(&client_a, &sender);
+    send_session_set(&client_b, &recipient);
+    {
+        let cell = _a_sessions.clone();
+        wait_for("both sessions visible with client_ids", move || {
+            let sessions = cell.get();
+            let a = sessions
+                .iter()
+                .find(|s| s.id.0.as_ref() == "sess-alpha-auto");
+            let b = sessions
+                .iter()
+                .find(|s| s.id.0.as_ref() == "sess-beta-auto");
+            matches!((a, b), (Some(a), Some(b)) if a.client_id.is_some() && b.client_id.is_some())
+        });
+    }
+
+    let dm = SendMessage {
+        response_required: false,
+        delivery: marshal_entities::DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("sess-beta-auto")),
+        body: "cold message to auto session".into(),
+        as_session: None,
+    };
+    let res_cell = client_a.send_command::<SendMessage, SendMessageResult>(&dm);
+    {
+        let cell = res_cell.clone();
+        wait_for("cold dm response", move || {
+            matches!(cell.get(), Some(Ok(_)))
+        });
+    }
+    let res = res_cell.get().unwrap().unwrap();
+    assert_eq!(res.live_push, LivePushStatus::Deferred);
+    assert_eq!(res.wake, WakeStatus::NotNeeded);
+    assert!(!res.delivered_live);
+
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "cold out-of-scope message to Auto session must not trigger a live WS push"
+    );
+    assert_eq!(message_count(&server.ctx), 1);
+
+    server.shutdown();
+}

@@ -721,4 +721,52 @@ fn tool_boundary_skips_queued_mail_while_prompt_boundary_surfaces_it_and_inbox_o
             .all(|r| r.session_id.0.as_ref() != "inbox-only-peer"),
         "inbox_only prompt notice must not ack messages"
     );
+
+    // Default Auto intake with out-of-scope sender defers to Queue:
+    // does NOT surface on tool boundary, DOES surface on prompt boundary.
+    http_post(
+        addr,
+        "/hook/session-register?host=test-host&operator=bob",
+        r#"{"session_id":"auto-default-peer","cwd":"/work/other-project"}"#,
+    );
+    SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("auto-default-peer")),
+        body: "AUTO-DEFERRED-MARKER".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("send out-of-scope DM to default auto session");
+
+    // Boundary=tool skips DeliveryMode::Queue messages
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/prompt-submit?boundary=tool",
+            r#"{"session_id":"auto-default-peer"}"#,
+        ),
+        ""
+    );
+    // /hook/inbox defaults to boundary=wake, which also skips DeliveryMode::Queue messages
+    assert_eq!(
+        http_post(
+            addr,
+            "/hook/inbox?ack=client",
+            r#"{"session_id":"auto-default-peer"}"#,
+        ),
+        ""
+    );
+    // Boundary=prompt surfaces the queued message
+    let auto_prompt = http_post(
+        addr,
+        "/hook/prompt-submit?boundary=prompt",
+        r#"{"session_id":"auto-default-peer"}"#,
+    );
+    assert!(
+        auto_prompt.contains("AUTO-DEFERRED-MARKER"),
+        "{auto_prompt:?}"
+    );
 }

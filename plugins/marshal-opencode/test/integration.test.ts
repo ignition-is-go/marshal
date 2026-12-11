@@ -212,6 +212,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
       return ids.includes(C);
     }, 5_000);
 
+    await daemonA.setIntake(A, "scoped");
     let rejected = false;
     try {
       await daemonC.sendMessage(C, A, "cross-operator attempt");
@@ -219,6 +220,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
       rejected = true;
       expect((err as Error).message).toContain("scoped");
     } finally {
+      await daemonA.setIntake(A, "auto");
       daemonC.stop();
     }
     expect(rejected).toBe(true);
@@ -332,7 +334,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
     expect(ok).toBe(true);
   }, 20_000);
 
-  test("intake policy rejects cross-project DMs until open, and delivery queue defers live push", async () => {
+  test("default auto intake defers cold cross-project DMs, scoped rejects, open delivers live", async () => {
     const D = "ses_itest_other_project";
     const daemonD = new MarshalDaemon({
       address,
@@ -353,9 +355,26 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
         await waitFor(async () => (await daemonA.roster_snapshot()).some((s) => s.id === D), 10_000),
       ).toBe(true);
 
+      // Default intake is auto: cold cross-project message succeeds and defers to Queue without live push
+      const autoRes = await daemonA.sendMessage(A, D, "cold cross-project ping");
+      expect(autoRes.livePush).toBe("deferred");
+      expect(autoRes.wake).toBe("not_needed");
+      expect(autoRes.deliveredLive).toBe(false);
+      await sleep(300);
+      expect(pushed.length).toBe(0);
+
+      // Explicit scoped intake rejects cold cross-project messages
+      await daemonD.setIntake(D, "scoped");
+      expect(
+        await waitFor(
+          async () => (await daemonA.roster_snapshot()).find((s) => s.id === D)?.intake === "scoped",
+          10_000,
+        ),
+      ).toBe(true);
+
       let rejected = false;
       try {
-        await daemonA.sendMessage(A, D, "cold cross-project ping");
+        await daemonA.sendMessage(A, D, "cold cross-project ping to scoped");
       } catch (e) {
         rejected = true;
         expect(String(e)).toContain("scoped");
@@ -385,6 +404,7 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
       expect(pushed.some((meta) => meta.body === "queued update")).toBe(false);
 
       const drained = await daemonD.drainInbox(D);
+      expect(drained).toContain("cold cross-project ping");
       expect(drained).toContain("queued update");
     } finally {
       daemonD.stop();

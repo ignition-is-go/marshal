@@ -41,12 +41,14 @@ export interface MarshalQuery<_Item = unknown> {
 
 // ── Session entity (roster row) ──────────────────────────────────────────
 
-export type SessionIntake = "open" | "scoped" | "inbox_only" | "dnd";
+export type SessionIntake = "auto" | "open" | "inbox_only" | "scoped" | "dnd";
 export type DeliveryMode = "interrupt" | "queue";
 export type LivePushStatus = "unknown" | "delivered" | "deferred" | "unavailable" | "failed";
 
 export function parseSessionIntake(value?: string): SessionIntake | undefined {
   switch (value?.trim().toLowerCase()) {
+    case "auto":
+      return "auto";
     case "open":
       return "open";
     case "scoped":
@@ -62,7 +64,7 @@ export function parseSessionIntake(value?: string): SessionIntake | undefined {
 }
 
 export function defaultIntake(_agentId?: string, _kind?: string): SessionIntake {
-  return "scoped";
+  return "auto";
 }
 
 export interface HostInfo {
