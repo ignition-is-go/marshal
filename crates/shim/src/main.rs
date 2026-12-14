@@ -10,6 +10,7 @@
 // 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
+mod agy_setup;
 mod channels;
 mod codex_bridge;
 mod codex_hook;
@@ -141,19 +142,50 @@ fn main() -> Result<()> {
             grok_setup::run(&rest)?;
             return Ok(());
         }
+        // Antigravity CLI (`agy`). PreInvocation injects mail before each model
+        // call, and Stop continues a turn for mail or a missing doorbell. Idle
+        // wake is `watch --once` as an agy background command. See `agy_setup`.
+        Some("agy-hook") => {
+            let ep = argv.next().unwrap_or_else(|| "pre-invocation".to_string());
+            let base = argv.next();
+            codex_hook::run_for(codex_hook::Harness::Agy, &ep, base.as_deref());
+            return Ok(());
+        }
+        Some("agy-setup") => {
+            let rest: Vec<String> = argv.collect();
+            agy_setup::run(&rest)?;
+            return Ok(());
+        }
         // Live inbox without the channels flag: Claude runs `marshal-shim watch
         // <session_id>` under its Monitor tool, and each message the daemon
         // hands back is printed as a Monitor event that wakes the session.
         // `--once` exits after one delivery, for a background Bash command.
+        // Without an id (the first argument may then be the base URL) it serves
+        // the agy conversation that ran it: agy gives every command it runs
+        // ANTIGRAVITY_CONVERSATION_ID.
         Some("watch") => {
             let mut args: Vec<String> = argv.by_ref().collect();
             let once = args.iter().any(|a| a == "--once");
             args.retain(|a| a != "--once");
+            let url = |a: &String| a.starts_with("http://") || a.starts_with("https://");
+            if args.first().is_some_and(url) {
+                let agy = std::env::var("ANTIGRAVITY_CONVERSATION_ID").unwrap_or_default();
+                args.insert(0, agy);
+            }
             let mut args = args.into_iter();
             let sid = args
                 .next()
-                .context("usage: marshal-shim watch <session_id> [base-url] [--once]")?;
+                .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
+                .filter(|id| !id.trim().is_empty())
+                .context("usage: marshal-shim watch [session_id] [base-url] [--once]")?;
             let base = args.next();
+            if codex_hook::agy_runs_headless() {
+                println!(
+                    "marshal-shim watch: this agy run is non-interactive (-p), so nothing \
+                     waits for Marshal mail here; do not start the watch again."
+                );
+                return Ok(());
+            }
             codex_hook::watch(&sid, base.as_deref(), once);
             return Ok(());
         }
@@ -230,13 +262,17 @@ Commands:
   statusline    Render the Claude Code status line prefix from stdin
   claude-hook   Forward a Claude hook, or wait for mail:
                 claude-hook <session-start|prompt-submit|post-tool-use|wait> [base-url]
-  watch         Print live mail: watch <session_id> [base-url] [--once]
+  watch         Print live mail: watch [session_id] [base-url] [--once]
+                (no id: the agy conversation that ran it)
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
   codex-setup   Wire Marshal into a Codex install (codex-setup --help for options)
   grok-hook     Forward a Grok or Cursor hook:
                 grok-hook <session-start|session-end|pre-tool-use|post-tool-use|stop> [base-url]
   grok-setup    Wire Marshal into Grok and Cursor (grok-setup --help for options)
+  agy-hook      Forward an Antigravity CLI hook:
+                agy-hook <session-start|pre-invocation|stop> [base-url]
+  agy-setup     Wire Marshal into the Antigravity CLI (agy-setup --help for options)
   codex-run     Start local Codex with Marshal live delivery
   codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
   codex-presence-observer  Observe one existing Linux runtime without waking it
@@ -285,6 +321,7 @@ async fn serve_session_mcp() -> Result<()> {
     // per-host source of truth; env becomes a deliberate one-off
     // override the operator can apply by deleting the file.
     let daemon_address = daemon_address();
+    let hook_base = codex_hook::registration_base(&daemon_address);
 
     log::info!("[marshal-shim] connecting to {daemon_address}");
 
@@ -323,11 +360,13 @@ async fn serve_session_mcp() -> Result<()> {
     // register under a synthetic id and silently break peer routing.
     let harness_env = std::env::var("MARSHAL_HARNESS").unwrap_or_default();
     let harness_key = harness_env.to_ascii_lowercase();
-    // Codex and Grok both leave the mailbox with the hook session id. The MCP
-    // process is shared and is not that id, so callers pass asSession.
-    let is_codex = matches!(harness_key.as_str(), "codex" | "grok");
+    // Codex, Grok and agy all leave the mailbox with the hook session id. The
+    // MCP process is shared and is not that id, so callers pass asSession.
+    let is_codex = matches!(harness_key.as_str(), "codex" | "grok" | "agy");
     let harness_label: &'static str = if harness_key == "grok" {
         "grok"
+    } else if harness_key == "agy" {
+        "agy"
     } else if is_codex {
         "codex"
     } else {
@@ -584,6 +623,24 @@ async fn serve_session_mcp() -> Result<()> {
              caller-relative reads. Direct messages arrive on PreToolUse, PostToolUse, and, \
              when mail is waiting, Stop. While idle, arm a persistent monitor on \
              `marshal-shim watch <id>` with that same id; each line it prints starts a turn."
+        )
+    } else if harness_label == "agy" {
+        // The exact command: a bare watch resolves its own daemon, not this one.
+        let exe = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "marshal-shim".to_string());
+        let watch = codex_hook::agy_watch_command(&exe, &hook_base).map_or_else(
+            || "the watch command your Marshal rule names".to_string(),
+            |watch| format!("`{watch}`"),
+        );
+        format!(
+            "You are a marshal-connected Antigravity CLI session in {cwd}. Marshal tools act \
+             as this conversation on their own, so writes need no `asSession`. \
+             Caller-relative reads take `?asSession=` with this conversation's id: the id \
+             in the latest <marshal_session>, also `$ANTIGRAVITY_CONVERSATION_ID` in any \
+             command you run. Direct messages arrive before each model call. While \
+             idle, keep {watch} running as a background command; it exits with the mail, \
+             which wakes the session. Start it again after each delivery."
         )
     } else if is_codex {
         format!(
