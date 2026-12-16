@@ -243,12 +243,20 @@ jobs:
         # Bound apt's network waits (Acquire timeouts + retries) so a flaky
         # azure.archive.ubuntu.com mirror can't hang the job indefinitely —
         # this is what stalled a release for ~2h on 2026-06-18.
+        # Acquire::Retries does not cover a mirror that is mid-sync (exit 100
+        # from update or install), so retry the pair as the check job does.
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update \
-            -o Acquire::Retries=3 \
-            -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential pkg-config mingw-w64
+          attempt=1
+          until sudo apt-get update \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
+            sudo apt-get install -y -o Acquire::Retries=3 build-essential pkg-config mingw-w64; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::Installing Linux packages failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
       - name: Cross-compile the Windows shim
         run: cargo check -p marshal-shim --target x86_64-pc-windows-gnu
 
