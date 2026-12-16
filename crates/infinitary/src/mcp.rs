@@ -32,7 +32,11 @@ pub struct McpServer<L> {
     link: Arc<L>,
     session_id: String,
     install_id: String,
+    /// Re-reads the identity the service holds; see `with_identity_source`.
+    identity_source: Option<IdentitySource>,
 }
+
+type IdentitySource = Box<dyn Fn() -> Option<(String, String)> + Send + Sync>;
 
 fn text_result(value: &Value) -> Value {
     json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(value).unwrap_or_default() }] })
@@ -139,7 +143,23 @@ impl<L: Link> McpServer<L> {
             link,
             session_id,
             install_id,
+            identity_source: None,
         }
+    }
+
+    /// An MCP process outlives service reinstalls, and a reinstall can change the session id. Reading the
+    /// identity on every call keeps `asSession` on the row the service actually registers; the startup
+    /// value is only the fallback when the file cannot be read.
+    pub fn with_identity_source(mut self, source: IdentitySource) -> Self {
+        self.identity_source = Some(source);
+        self
+    }
+
+    fn identity(&self) -> (String, String) {
+        self.identity_source
+            .as_ref()
+            .and_then(|read| read())
+            .unwrap_or_else(|| (self.session_id.clone(), self.install_id.clone()))
     }
 
     fn describe(&self, s: &Session) -> Value {
@@ -158,8 +178,8 @@ impl<L: Link> McpServer<L> {
         })
     }
 
-    fn service_present(&self, row: Option<&Session>) -> bool {
-        let prefix = format!("marshal-infinitary:{}:", self.install_id);
+    fn service_present(install_id: &str, row: Option<&Session>) -> bool {
+        let prefix = format!("marshal-infinitary:{install_id}:");
         row.is_some_and(|r| {
             r.agent_id
                 .as_deref()
@@ -190,12 +210,13 @@ impl<L: Link> McpServer<L> {
     }
 
     async fn run_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let me = self.session_id.as_str();
+        let (me_owned, install_id) = self.identity();
+        let me = me_owned.as_str();
         match name {
             "whoami" => {
                 self.wait_for_roster().await;
                 let row = self.link.session_row(me);
-                let present = self.service_present(row.as_ref());
+                let present = Self::service_present(&install_id, row.as_ref());
                 Ok(json!({
                     "sessionId": me,
                     // Two separate facts: this process's own socket, and the service's registration on the roster.
@@ -397,6 +418,27 @@ mod tests {
             Arc::clone(&link),
             McpServer::new(link, "first-mate-test".into(), "install-test".into()),
         )
+    }
+
+    #[tokio::test]
+    async fn it_follows_an_identity_that_changes_while_the_process_runs() {
+        let link = Arc::new(FakeLink::default());
+        let current = Arc::new(std::sync::Mutex::new((
+            "first-mate-old".to_string(),
+            "install-test".to_string(),
+        )));
+        let source = Arc::clone(&current);
+        let s = McpServer::new(link, "first-mate-old".into(), "install-test".into())
+            .with_identity_source(Box::new(move || Some(source.lock().unwrap().clone())));
+        assert_eq!(
+            data(&call(&s, "whoami", json!({})).await)["sessionId"],
+            "first-mate-old"
+        );
+        current.lock().unwrap().0 = "first-mate-new".to_string();
+        assert_eq!(
+            data(&call(&s, "whoami", json!({})).await)["sessionId"],
+            "first-mate-new"
+        );
     }
 
     async fn call(s: &McpServer<FakeLink>, name: &str, args: Value) -> Value {

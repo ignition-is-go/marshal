@@ -138,7 +138,14 @@ async fn run_mcp(args: &[String], io: &Io) -> Result<i32> {
     let cfg = load_config(&io.env, flag(args, "--daemon").as_deref(), false)?;
     let link = Arc::new(MykoLink::new(&cfg.address));
     link.start();
-    let server = McpServer::new(Arc::clone(&link), cfg.session_id, cfg.install_id);
+    let state_dir = resolve_state_dir(&io.env);
+    let env = io.env.clone();
+    let server = McpServer::new(Arc::clone(&link), cfg.session_id, cfg.install_id)
+        .with_identity_source(Box::new(move || {
+            resolve_identity(&state_dir, &env, false)
+                .ok()
+                .map(|i| (i.session_id, i.install_id))
+        }));
     tokio::select! {
         served = server.serve_stdio() => served.context("serving MCP on stdio")?,
         _ = shutdown_signal() => {}
