@@ -125,7 +125,9 @@ jobs:
             marshal-daemon-x86_64-unknown-linux-gnu \
             marshal-shim-x86_64-unknown-linux-gnu \
             marshal-shim-x86_64-pc-windows-gnu.exe \
-            marshal-shim-aarch64-apple-darwin; do
+            marshal-shim-aarch64-apple-darwin \
+            marshal-infinitary-x86_64-unknown-linux-gnu \
+            marshal-infinitary-aarch64-apple-darwin; do
             if ! grep -Fxq "$asset" <<<"$ASSETS"; then
               COMPLETE=false
               break
@@ -200,6 +202,7 @@ jobs:
           # already present.
           cargo build --locked --release -p marshal-daemon
           cargo build --locked --release -p marshal-shim
+          cargo build --locked --release -p marshal-infinitary
           cargo build --locked --release -p marshal-launch -p marshal-launch-ssh
           cp target/release/marshal marshal-x86_64-unknown-linux-gnu
           cp target/release/marshal-server marshal-server-x86_64-unknown-linux-gnu
@@ -208,6 +211,7 @@ jobs:
           cp target/release/marshal-launch-ssh marshal-launch-ssh-x86_64-unknown-linux-gnu
           cp target/release/marshal-daemon  marshal-daemon-x86_64-unknown-linux-gnu
           cp target/release/marshal-shim    marshal-shim-x86_64-unknown-linux-gnu
+          cp target/release/marshal-infinitary marshal-infinitary-x86_64-unknown-linux-gnu
           gh release upload "v$VERSION" --clobber \
             marshal-x86_64-unknown-linux-gnu \
             marshal-server-x86_64-unknown-linux-gnu \
@@ -216,6 +220,7 @@ jobs:
             marshal-launch-ssh-x86_64-unknown-linux-gnu \
             marshal-daemon-x86_64-unknown-linux-gnu \
             marshal-shim-x86_64-unknown-linux-gnu \
+            marshal-infinitary-x86_64-unknown-linux-gnu \
             scripts/install-codex.sh
 
           rustup target add x86_64-pc-windows-gnu
@@ -343,11 +348,13 @@ jobs:
         run: |
           VERSION="${{ needs.release.outputs.version }}"
           rustup target add aarch64-apple-darwin
-          cargo build --locked --release -p marshal-shim --target aarch64-apple-darwin
+          cargo build --locked --release -p marshal-shim -p marshal-infinitary --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/marshal-client marshal-client-aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/marshal-shim marshal-shim-aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/marshal-infinitary marshal-infinitary-aarch64-apple-darwin
           gh release upload "v$VERSION" --clobber \
-            marshal-client-aarch64-apple-darwin marshal-shim-aarch64-apple-darwin
+            marshal-client-aarch64-apple-darwin marshal-shim-aarch64-apple-darwin \
+            marshal-infinitary-aarch64-apple-darwin
 
       - name: Report runner resources
         if: always()

@@ -2476,6 +2476,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "marshal-infinitary"
+version = "0.68.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gethostname",
+ "hyphae",
+ "libc",
+ "log",
+ "marshal-entities",
+ "myko",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "marshal-launch"
 version = "0.68.0"
 dependencies = [
