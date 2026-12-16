@@ -30,19 +30,20 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          # Ubuntu's mirrors can serve a package list that disagrees with the
-          # release file just fetched ("File has unexpected size ... Mirror
-          # sync in progress?"), and apt-get update then exits 100. Servers
-          # disagree for a while after a sync, so a later request usually gets
-          # a matching set: retry with growing pauses before failing the job.
+          # Ubuntu's mirror servers disagree for a while after a sync. One can
+          # serve a package list that disagrees with the release file just
+          # fetched ("File has unexpected size ... Mirror sync in progress?"),
+          # failing apt-get update; another can lack a package file that a
+          # fresh list names (404), failing apt-get install. Both exit 100. A
+          # later request usually gets a matching set, so retry update and
+          # install together, with growing pauses, before failing the job.
           attempt=1
-          until sudo apt-get update; do
+          until sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev python3-venv tmux strace; do
             if [ "$attempt" -ge 5 ]; then exit 1; fi
-            echo "::warning::apt-get update failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            echo "::warning::Installing Linux packages failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
             sleep "$((attempt * 15))"
             attempt=$((attempt + 1))
           done
-          sudo apt-get install -y build-essential pkg-config libssl-dev python3-venv tmux strace
       - name: Install pinned workflow validator
         run: |
           bash scripts/ci/install-actionlint.sh "$RUNNER_TEMP/actionlint"
