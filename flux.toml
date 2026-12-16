@@ -41,8 +41,11 @@ npm = "npm run gen"
 # `cascade = "all"` makes flux walk every crate that opted into the
 # `publish` task; `depends_on = ["build", "gen"]` ensures the build
 # task runs first and TS types are fresh before npm publish.
+# The cargo command stays a structured array: flux then skips a version
+# crates.io already has and waits out crates.io's rate limits, so a rerun
+# resumes a partial publication.
 cascade = "all"
 autoapply = "inherit"
 depends_on = ["build", "gen"]
-cargo = ["bash", "../../scripts/publish-cargo-package.sh"]
+cargo = ["cargo", "publish"]
 npm = "bash ../../scripts/publish-npm-package.sh"
