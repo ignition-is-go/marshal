@@ -304,7 +304,9 @@ jobs:
           toolchain: stable
       - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo install cargo-flux
+      # 0.16.0 is the first cargo-flux release that skips a version crates.io
+      # already has and waits out crates.io's rate limits.
+      - run: cargo install cargo-flux --version 0.16.0
       - name: Publish crates and plugins
         run: cargo flux run publish
 
