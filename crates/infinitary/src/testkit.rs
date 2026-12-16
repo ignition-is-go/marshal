@@ -399,12 +399,8 @@ fn shape(verb: &str, reply: Reply) -> ExecResult {
                     serde_json::json!({ "sent": "yes", "reply": reply, "cards": "0 new cards" }).to_string()
                 }
                 "note" => serde_json::json!({ "id": "evt", "recorded": true }).to_string(),
-                _ => serde_json::json!({
-                    "cards": "0 open cards; nothing waits on you",
-                    "tasks": "2 waiting on you · 3 working · 1 idle · 4 queued · 5 in the backlog · 6 done this week",
-                    "working": [{ "key": "SECRET-1", "title": "A private task title", "activity": "thinking" }],
-                })
-                .to_string(),
+                // Plain text, as the real bare command prints; it refuses a flag before the command.
+                _ => "bin: infinitary-axi\ncards: 0 open cards; nothing waits on you\ntasks: 2 waiting on you · 3 working · 1 idle · 4 queued · 5 in the backlog · 6 done this week\nworking[1]: SECRET-1 A private task title\n".to_string(),
             };
             ExecResult {
                 exit_code: Some(0),
@@ -417,11 +413,7 @@ fn shape(verb: &str, reply: Reply) -> ExecResult {
 
 impl Exec for FakeAxi {
     async fn run(&self, _file: &str, args: &[String], _timeout: Duration) -> ExecResult {
-        let verb = if args[0].starts_with("--") {
-            "probe".to_string()
-        } else {
-            args[0].clone()
-        };
+        let verb = args.first().cloned().unwrap_or_else(|| "probe".to_string());
         let text = match verb.as_str() {
             "say" => args[args.iter().position(|a| a == "--for").unwrap() + 2].clone(),
             "note" => args.last().cloned().unwrap_or_default(),

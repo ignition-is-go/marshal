@@ -279,17 +279,28 @@ pub enum Probe {
     Down { failure: Failure, detail: String },
 }
 
+/// The bare command takes no flags before a command (`infinitary-axi --json` is
+/// refused), so it is run bare and its text read: exit 0 with no `error:` line
+/// means the app answered, and the counts come from whichever line carries them.
 pub async fn probe<E: Exec>(exec: &E, axi: &str) -> Probe {
-    let result = exec.run(axi, &["--json".to_string()], QUICK_TIMEOUT).await;
-    if result.exit_code == Some(0)
-        && let Some(answer) = parse_object(&result.stdout)
-    {
+    let result = exec.run(axi, &[], QUICK_TIMEOUT).await;
+    let refused = result.stdout.lines().any(|l| l.starts_with("error:"));
+    if result.exit_code == Some(0) && !refused {
         return Probe::Connected {
-            counts: parse_task_counts(answer.get("tasks")),
+            counts: counts_in(&result.stdout),
         };
     }
     let (failure, detail) = classify_failure(&result);
     Probe::Down { failure, detail }
+}
+
+/// The first line that reads as the task counts, with or without a `tasks:` label.
+fn counts_in(text: &str) -> Option<TaskCounts> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let body = line.strip_prefix("tasks:").map_or(line, str::trim);
+        parse_task_counts(Some(&Value::String(body.to_string())))
+    })
 }
 
 #[cfg(test)]
@@ -481,7 +492,10 @@ mod tests {
             }
         );
         assert!(!format!("{got:?}").contains("SECRET"));
-        assert_eq!(axi.calls()[0].args, ["--json"]);
+        assert!(
+            axi.calls()[0].args.is_empty(),
+            "the bare command takes no flags"
+        );
     }
 
     #[tokio::test]

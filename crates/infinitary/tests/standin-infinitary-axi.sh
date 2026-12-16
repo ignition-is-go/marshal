@@ -32,7 +32,12 @@ case "$1" in
   note)
     printf '{"id":"evt-1","recorded":true,"rules":1}\n'
     ;;
+  --*)
+    # The real command refuses a flag before the command.
+    printf 'error: Flags must come after the command\ncode: MALFORMED\n'
+    exit 2
+    ;;
   *)
-    printf '{"cards":"0 open cards","tasks":"2 waiting on you · 3 working · 1 idle · 4 queued · 5 in the backlog · 6 done this week","working":[{"key":"PRIV-1","title":"private task title"}]}\n'
+    printf 'bin: infinitary-axi\ncards: 0 open cards\ntasks: 2 waiting on you · 3 working · 1 idle · 4 queued · 5 in the backlog · 6 done this week\nworking[1]: PRIV-1 private task title\n'
     ;;
 esac
