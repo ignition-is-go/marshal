@@ -474,6 +474,65 @@ fn normalize_cwd(cwd: &str) -> String {
     cwd.to_string()
 }
 
+/// The argv of this process's ancestors, nearest first, at most `max`. Empty
+/// where another process's argv cannot be read (Windows, for now).
+pub(crate) fn ancestor_argvs(max: usize) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut pid = std::process::id();
+    while out.len() < max {
+        let Some(parent) = parent_of(pid).filter(|&parent| parent != 0 && parent != pid) else {
+            break;
+        };
+        let argv = process_cmdline(parent);
+        if argv.is_empty() {
+            break;
+        }
+        out.push(argv);
+        pid = parent;
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the parenthesised comm: state, then ppid.
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn process_cmdline(pid: u32) -> Vec<String> {
+    linux_process_cmdline(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cmdline(pid: u32) -> Vec<String> {
+    macos_process_cmdline(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_cmdline(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
 // ── Platform: real ParentInfo lookup ──────────────────────────────────
 
 #[cfg(target_os = "linux")]
