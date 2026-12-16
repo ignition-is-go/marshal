@@ -246,7 +246,10 @@ jobs:
     needs: release
     if: needs.release.outputs.skip == 'false' || inputs.publish_version != ''
     runs-on: ["self-hosted", "Linux", "X64", "ram-ge-16g", "disk-ge-100g"]
-    timeout-minutes: 20
+    # A publication takes about ten minutes. The rest leaves room for flux to
+    # wait out crates.io's per-account rate limits, which refill one new
+    # version a minute and one new crate every ten minutes.
+    timeout-minutes: 40
     permissions:
       contents: read
       id-token: write
@@ -271,9 +274,8 @@ jobs:
         run: |
           git fetch --no-tags origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:flux.toml" > flux.toml
-          git show "$GITHUB_SHA:scripts/publish-cargo-package.sh" > scripts/publish-cargo-package.sh
           git show "$GITHUB_SHA:scripts/publish-npm-package.sh" > scripts/publish-npm-package.sh
-          chmod +x scripts/publish-cargo-package.sh scripts/publish-npm-package.sh
+          chmod +x scripts/publish-npm-package.sh
       - name: Install package build dependencies
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
