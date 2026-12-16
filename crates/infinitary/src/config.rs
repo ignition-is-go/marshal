@@ -82,9 +82,11 @@ fn random_hex(bytes: usize) -> String {
 
 /// The session id this install registers, kept in the state directory so the
 /// service and the MCP process (and every restart) resolve the same one. It is
-/// random rather than a fixed word, so two installs on one Marshal server do
-/// not write the same roster row. `MARSHAL_INFINITARY_SESSION_ID` overrides it
-/// for an operator who wants to choose.
+/// named for the computer (`first-mate-<hostname>`), so the roster says where
+/// the first mate runs. Two installs on one computer share that name; the
+/// install id in the registration keeps the second from consuming the first's
+/// mail. `MARSHAL_INFINITARY_SESSION_ID` overrides it for an operator who wants
+/// to choose.
 pub fn resolve_identity(state_dir: &Path, env: &Env, create: bool) -> Result<Identity> {
     let file = state_dir.join("identity.json");
     let over = var(env, "MARSHAL_INFINITARY_SESSION_ID").map(str::to_string);
@@ -104,7 +106,7 @@ pub fn resolve_identity(state_dir: &Path, env: &Env, create: bool) -> Result<Ide
         );
     }
     let fresh = Identity {
-        session_id: over.unwrap_or_else(|| format!("first-mate-{}", random_hex(6))),
+        session_id: over.unwrap_or_else(|| default_session_id(&detect_host().name)),
         install_id: random_hex(12),
     };
     create_private_dir(state_dir)?;
@@ -115,6 +117,22 @@ pub fn resolve_identity(state_dir: &Path, env: &Env, create: bool) -> Result<Ide
             Ok(fresh)
         }
         Err(_) => resolve_identity(state_dir, env, false),
+    }
+}
+
+/// `first-mate-<host>`, the host lowercased with anything but letters and digits turned into a hyphen.
+pub fn default_session_id(host: &str) -> String {
+    let slug: String = host
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug: String = slug.chars().take(40).collect();
+    if slug.is_empty() || slug == "unknown" {
+        format!("first-mate-{}", random_hex(3))
+    } else {
+        format!("first-mate-{slug}")
     }
 }
 
@@ -215,12 +233,33 @@ mod tests {
     }
 
     #[test]
-    fn two_installs_get_different_ids_so_they_never_share_a_roster_row() {
+    fn the_id_names_the_computer_while_two_installs_still_differ_by_install_id() {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ia = resolve_identity(a.path(), &env_in(a.path()), true).unwrap();
         let ib = resolve_identity(b.path(), &env_in(b.path()), true).unwrap();
-        assert_ne!(ia.session_id, ib.session_id);
-        assert_ne!(ia.install_id, ib.install_id);
+        assert_eq!(
+            ia.session_id,
+            default_session_id(&detect_host().name),
+            "a readable name, not a random one"
+        );
+        assert_eq!(ia.session_id, ib.session_id);
+        assert_ne!(
+            ia.install_id, ib.install_id,
+            "the install id is what keeps one install from consuming another's mail"
+        );
+    }
+
+    #[test]
+    fn the_default_id_is_first_mate_and_the_lowercased_host_with_odd_characters_turned_into_hyphens()
+     {
+        assert_eq!(default_session_id("malcolm"), "first-mate-malcolm");
+        assert_eq!(default_session_id("Build_Box 7"), "first-mate-build-box-7");
+        assert!(default_session_id("unknown").starts_with("first-mate-"));
+        assert_ne!(default_session_id("unknown"), "first-mate-unknown");
+        assert_eq!(
+            default_session_id(&"x".repeat(80)).len(),
+            "first-mate-".len() + 40
+        );
     }
 
     #[test]

@@ -39,10 +39,12 @@ before you log in.
 ## The service
 
 It registers one session: kind `infinitary`, session name `first-mate`, intake
-`open`. The session id is `first-mate-<random>`, created once by
+`open`. The session id is `first-mate-<hostname>`, created once by
 `install-service` (or the first `run`) and kept in `identity.json` in the state
-folder, so the service and the MCP server read the same id and two installs on
-one Marshal server never share a roster row. Marshal assigns nicknames itself,
+folder, so the service and the MCP server read the same id. Two installs on one
+computer would share the name; the install id in the registration keeps the
+second from consuming the first's mail (set `MARSHAL_INFINITARY_SESSION_ID` to
+give one a different name). Marshal assigns nicknames itself,
 so peers address the first mate by that id (the roster shows it). The service
 consumes mail only while its own registration owns the row; a row another
 install keeps alive is left alone and logged.
@@ -104,7 +106,7 @@ copies the ones present in the shell that runs it).
 | `MARSHAL_DAEMON_ADDRESS` | required (`--daemon` sets it at install) |
 | `MARSHAL_INFINITARY_OPERATOR` | `MARSHAL_OPERATOR`, then `$USER`. Peers reporting this name go in as `say`. |
 | `MARSHAL_INTAKE` | `open` |
-| `MARSHAL_INFINITARY_SESSION_ID` | the generated `first-mate-<random>` (set it to choose one) |
+| `MARSHAL_INFINITARY_SESSION_ID` | `first-mate-<hostname>` (set it to choose one) |
 | `MARSHAL_INFINITARY_STATE_DIR` | `$XDG_STATE_HOME/marshal-infinitary` or `~/.local/state/marshal-infinitary` |
 | `MARSHAL_INFINITARY_AXI` | `infinitary-axi` (install writes the absolute path it found) |
 
