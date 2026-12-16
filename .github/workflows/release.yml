@@ -67,11 +67,21 @@ jobs:
         run: |
           # The public runner network permits Ubuntu mirrors over HTTPS only.
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          sudo timeout 8m apt-get update \
-            -o Acquire::Retries=3 \
-            -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-          sudo timeout 8m apt-get install -y -o Acquire::Retries=3 \
-            build-essential gh jq libssl-dev pkg-config
+          # A mirror that is mid-sync fails update or install with exit 100,
+          # which Acquire::Retries does not retry, so retry the pair (see the
+          # check job in ci.yml). `timeout` bounds each attempt; the job's
+          # timeout-minutes bounds them all.
+          attempt=1
+          until sudo timeout 8m apt-get update \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
+            sudo timeout 8m apt-get install -y -o Acquire::Retries=3 \
+              build-essential gh jq libssl-dev pkg-config; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::Installing Linux packages failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
           gh --version
           jq --version
       - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
@@ -227,7 +237,18 @@ jobs:
           # Bounded apt: Acquire timeouts + retries bound connection stalls,
           # and the hard `timeout` bounds a mirror that keeps trickling bytes
           # (the 2026-08-19 failure mode — 33 min inside one apt install).
-          sudo timeout 8m apt-get install -y -o Acquire::Retries=3 mingw-w64
+          # The package lists are minutes old here and a mirror may be
+          # mid-sync, so refresh them and retry update and install together.
+          attempt=1
+          until sudo timeout 8m apt-get update \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
+            sudo timeout 8m apt-get install -y -o Acquire::Retries=3 mingw-w64; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::Installing Linux packages failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
           cargo build --locked --release -p marshal-shim --target x86_64-pc-windows-gnu
           cp target/x86_64-pc-windows-gnu/release/marshal-client.exe marshal-client-x86_64-pc-windows-gnu.exe
           cp target/x86_64-pc-windows-gnu/release/marshal-shim.exe marshal-shim-x86_64-pc-windows-gnu.exe
@@ -279,11 +300,18 @@ jobs:
       - name: Install package build dependencies
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          sudo timeout 8m apt-get update \
-            -o Acquire::Retries=3 \
-            -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-          sudo timeout 8m apt-get install -y -o Acquire::Retries=3 \
-            build-essential libssl-dev pkg-config
+          # Retried for a mirror that is mid-sync, as in the release job.
+          attempt=1
+          until sudo timeout 8m apt-get update \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
+            sudo timeout 8m apt-get install -y -o Acquire::Retries=3 \
+              build-essential libssl-dev pkg-config; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::Installing Linux packages failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
       # npm trusted publishing uses GitHub OIDC, which requires Node >=22.14
       # and npm >=11.5.1. The runner's ambient npm has repeatedly fallen back
       # to legacy token auth (ENEEDAUTH), even though id-token permission is
