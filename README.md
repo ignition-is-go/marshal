@@ -59,6 +59,10 @@ The `marshal-shim` Cargo package installs both `marshal-client` and
 `marshal-server-x86_64-unknown-linux-gnu` from the [same release](https://github.com/ignition-is-go/marshal/releases/latest),
 make it executable, and install it as `marshal-server` on the server. The daemon is also available as a source build.
 
+To put an Infinitary first mate on the roster, install
+[`marshal-infinitary`](crates/infinitary/README.md) on the computer that runs
+Infinitary.
+
 ### 2. Start the daemon
 
 Start the daemon where the agent sessions can reach it. Run it in the
