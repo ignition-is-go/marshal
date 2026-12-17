@@ -418,6 +418,7 @@ async fn serve_session_mcp() -> Result<()> {
         // The drain task below acks each direct push once it is written to
         // Claude, so the daemon can leave it unread until then.
         acks_pushes: (!is_codex).then_some(true),
+        queued_wake: None,
     };
     let session = Arc::new(Mutex::new(session));
 
@@ -1644,6 +1645,7 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                queued_wake: None,
                 session_url: None,
                 levi_task: None,
             })

@@ -66,6 +66,7 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        queued_wake: None,
         session_url: None,
         levi_task: None,
     }
