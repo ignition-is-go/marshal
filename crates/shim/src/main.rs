@@ -113,9 +113,9 @@ fn main() -> Result<()> {
         }
         // Claude Code hook bridge: the same bridge, run from the plugin's
         // `hooks/hooks.json` as `marshal-shim claude-hook
-        // session-start|prompt-submit|post-tool-use`. It pulls unread direct
+        // session-start|prompt-submit|post-tool-use|stop`. It pulls unread direct
         // messages into the turn, so a session launched without the channels
-        // flag still receives them. `claude-hook wait` is the asyncRewake
+        // flag still receives them; `stop` tells the daemon the turn ended. `claude-hook wait` is the asyncRewake
         // waiter that wakes an idle session when mail arrives.
         Some("claude-hook") => {
             let ep = argv.next().unwrap_or_else(|| "prompt-submit".to_string());
@@ -229,7 +229,7 @@ With no command, serves MCP on stdio for the agent session that started it.
 Commands:
   statusline    Render the Claude Code status line prefix from stdin
   claude-hook   Forward a Claude hook, or wait for mail:
-                claude-hook <session-start|prompt-submit|post-tool-use|wait> [base-url]
+                claude-hook <session-start|prompt-submit|post-tool-use|stop|wait> [base-url]
   watch         Print live mail: watch <session_id> [base-url] [--once]
   codex-hook    Forward a Codex hook to the daemon:
                 codex-hook <session-start|session-end|prompt-submit|pre-tool-use|post-tool-use> [base-url]
@@ -418,6 +418,7 @@ async fn serve_session_mcp() -> Result<()> {
         // The drain task below acks each direct push once it is written to
         // Claude, so the daemon can leave it unread until then.
         acks_pushes: (!is_codex).then_some(true),
+        queued_wake: None,
     };
     let session = Arc::new(Mutex::new(session));
 
@@ -1644,6 +1645,7 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                queued_wake: None,
                 session_url: None,
                 levi_task: None,
             })

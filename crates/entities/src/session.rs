@@ -8,7 +8,7 @@ use myko::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::intake::{SessionIntake, default_intake_for};
+use crate::intake::{QueuedWake, SessionIntake, default_intake_for};
 
 /// Per-session host environment summary the shim auto-populates at startup
 /// so the roster can show "which machine is this session on" without
@@ -79,6 +79,7 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            queued_wake: None,
             session_url: None,
             levi_task: None,
         };
@@ -120,6 +121,7 @@ mod tests {
             }),
             channels_enabled: None,
             acks_pushes: None,
+            queued_wake: None,
             session_url: Some("https://example.com/sessions/s3".into()),
             levi_task: Some("lv-1234".into()),
         };
@@ -270,6 +272,11 @@ pub struct Session {
     /// `None` falls back to `default_intake_for(kind, agent_id)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake: Option<SessionIntake>,
+
+    /// Whether queued mail may wake this session once it goes idle. `None`
+    /// means the default, `QueuedWake::WhenIdle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_wake: Option<QueuedWake>,
 
     /// Wall-clock millis since unix epoch when the session connected.
     pub connected_at: i64,
@@ -538,6 +545,7 @@ pub fn new_hook_session(id: SessionId, cwd: String, connected_at: i64) -> Sessio
         host: None,
         channels_enabled: None,
         acks_pushes: None,
+        queued_wake: None,
     }
 }
 
@@ -562,6 +570,9 @@ pub fn update_registered_session(
         .or_else(|| prior.and_then(|s| s.agent_id.clone()));
     if session.intake.is_none() {
         session.intake = prior.and_then(|s| s.intake);
+    }
+    if session.queued_wake.is_none() {
+        session.queued_wake = prior.and_then(|s| s.queued_wake);
     }
     session.session_url = session
         .session_url
@@ -768,6 +779,12 @@ session_field_command!(
     Option<SessionIntake>,
     std::convert::identity
 );
+session_field_command!(
+    SetSessionQueuedWake,
+    queued_wake,
+    Option<QueuedWake>,
+    std::convert::identity
+);
 
 #[myko::myko_command]
 #[myko_scope(Session, write)]
@@ -843,6 +860,7 @@ public_session_commands!(
     SetSessionLastTool,
     SetSessionLastToolAt,
     SetSessionIntake,
+    SetSessionQueuedWake,
     SetSessionSessionUrl,
     SetSessionLeviTask,
     DeleteSession

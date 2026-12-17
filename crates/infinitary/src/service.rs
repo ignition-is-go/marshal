@@ -291,6 +291,7 @@ impl<L: Link, E: Exec> Inner<L, E> {
             channels_enabled: Some(true),
             // The daemon marks a pushed message read unless the client acks it itself.
             acks_pushes: Some(true),
+            queued_wake: None,
             session_url: None,
             levi_task: None,
         }

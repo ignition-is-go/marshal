@@ -37,8 +37,8 @@ use serde_json::Value;
 
 use marshal_entities::{
     AckMessages, CONTEXT_BODY_MAX_CHARS, DeliveryMode, GetAllWakeWatchers, GetSessionById,
-    HostInfo, MessageId, MessageParticipant, MessageView, ReadMessages, Session, SessionId,
-    SessionIntake, WakeWatcher, WakeWatcherId, context_preview, nickname_for,
+    HostInfo, MessageId, MessageParticipant, MessageView, QueuedWake, ReadMessages, Session,
+    SessionId, SessionIntake, WakeWatcher, WakeWatcherId, context_preview, nickname_for,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +172,41 @@ impl Leases {
 
 static LEASES: LazyLock<Mutex<Leases>> = LazyLock::new(Mutex::default);
 
+/// Whether a session is in a turn, as its hooks last reported. Kept in memory:
+/// after a daemon restart a session is unknown until its next hook, and unknown
+/// counts as busy so queued mail never lands mid-turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Busy,
+    Idle,
+}
+
+static TURNS: LazyLock<Mutex<HashMap<String, Turn>>> = LazyLock::new(Mutex::default);
+
+fn set_turn(sid: &str, turn: Option<Turn>) {
+    if let Ok(mut turns) = TURNS.lock() {
+        match turn {
+            Some(turn) => turns.insert(sid.to_owned(), turn),
+            None => turns.remove(sid),
+        };
+    }
+}
+
+fn turn_of(sid: &str) -> Option<Turn> {
+    TURNS.lock().ok()?.get(sid).copied()
+}
+
+/// Whether a message may start a turn in, or reach mid-turn, a session that
+/// is not at a prompt boundary.
+fn wakes(delivery: DeliveryMode, turn: Option<Turn>, queued_wake: QueuedWake) -> bool {
+    match (delivery, turn, queued_wake) {
+        (DeliveryMode::Interrupt, _, _) => true,
+        (DeliveryMode::Queue, Some(Turn::Idle), QueuedWake::WhenIdle) => true,
+        (DeliveryMode::Queue, Some(Turn::Busy) | None, _)
+        | (DeliveryMode::Queue, _, QueuedWake::NextPrompt) => false,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static AFTER_UNREAD_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -199,6 +234,7 @@ pub fn dispatch(
         "/hook/session-start" => Some(handle_session_start(query, body, ctx)),
         "/hook/prompt-submit" => Some(handle_prompt_submit(query, body, ctx)),
         "/hook/session-end" => Some(handle_session_end(body, ctx)),
+        "/hook/stop" => Some(handle_stop(query, body, ctx)),
         "/hook/ack" => Some(handle_ack(body, ctx)),
         "/hook/inbox" if query.split('&').any(|kv| kv == "ack=client") => {
             let inbox = parse_body(body)
@@ -292,6 +328,14 @@ fn handle_session_start(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         return HookOutcome::text(String::new());
     };
 
+    // Claude also runs SessionStart after compacting, which can happen mid-turn.
+    let compacted = parse_body(body)
+        .as_ref()
+        .and_then(|b| b.get("source")?.as_str().map(|s| s == "compact"))
+        .unwrap_or(false);
+    if !compacted {
+        set_turn(&sid, Some(Turn::Idle));
+    }
     let mut out = session_identity(query, &cmd_ctx, &sid);
     let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid, SurfaceBoundary::Prompt);
     out.push_str(&inbox);
@@ -462,6 +506,7 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
     let Some((sid, cmd_ctx)) = register_hook_session(query, body, ctx, Activity::Active) else {
         return HookOutcome::text(String::new());
     };
+    set_turn(&sid, Some(Turn::Busy));
 
     let q = parse_query(query);
     let boundary = if q
@@ -484,6 +529,15 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         receipts,
         deferred_ack: (!ids.is_empty()).then(|| (SessionId(Arc::from(sid)), ids)),
     }
+}
+
+/// `/hook/stop`: the session finished its turn, so queued mail may now wake it.
+/// A `/hook/wait` already held for it picks that mail up on its next check.
+fn handle_stop(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
+    if let Some((sid, _)) = register_hook_session(query, body, ctx, Activity::Active) {
+        set_turn(&sid, Some(Turn::Idle));
+    }
+    HookOutcome::text(String::new())
 }
 
 /// Start a `/hook/wait` long-poll: register (or refresh) the waiting session
@@ -573,7 +627,12 @@ pub fn end_wait(cmd_ctx: &CommandContext, sid: &str) {
 /// surface, with its ack deferred until the response is written.
 pub fn poll_wait(cmd_ctx: &CommandContext, sid: &str) -> Option<HookOutcome> {
     let (inbox, ids, receipts) = surface_unread(cmd_ctx, sid, SurfaceBoundary::Wake);
-    (!ids.is_empty()).then(|| HookOutcome {
+    if ids.is_empty() {
+        return None;
+    }
+    // Delivering this starts a turn, which may not pass through prompt-submit.
+    set_turn(sid, Some(Turn::Busy));
+    Some(HookOutcome {
         body: inbox,
         receipts,
         deferred_ack: Some((SessionId(Arc::from(sid)), ids)),
@@ -600,6 +659,7 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
             .any(|id| id.0.as_ref() == sid)
     {
         end_wait(&cmd_ctx, sid);
+        set_turn(sid, None);
         return HookOutcome::text(String::new());
     }
     let stub = Session {
@@ -626,11 +686,13 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        queued_wake: None,
     };
     if let Err(e) = cmd_ctx.emit_del(&stub) {
         log::warn!("[hook] session-end DEL failed for {sid}: {e:?}");
     }
     end_wait(&cmd_ctx, sid);
+    set_turn(sid, None);
     HookOutcome::text(String::new())
 }
 
@@ -647,14 +709,19 @@ fn surface_unread(
     Vec<marshal_entities::MessageReceipt>,
 ) {
     let sid_typed = SessionId(Arc::from(sid));
-    let recipient_intake = cmd_ctx
+    let recipient = cmd_ctx
         .exec_report(GetSessionById {
             id: sid_typed.clone(),
         })
         .ok()
-        .flatten()
-        .map(|s| s.effective_intake())
-        .unwrap_or(SessionIntake::Auto);
+        .flatten();
+    let recipient_intake = recipient
+        .as_ref()
+        .map_or(SessionIntake::Auto, |s| s.effective_intake());
+    let queued_wake = recipient
+        .as_ref()
+        .and_then(|s| s.queued_wake)
+        .unwrap_or_default();
 
     if recipient_intake == SessionIntake::InboxOnly
         && matches!(boundary, SurfaceBoundary::Tool | SurfaceBoundary::Wake)
@@ -717,10 +784,14 @@ fn surface_unread(
     let (messages, total_eligible) = match boundary {
         SurfaceBoundary::Prompt => (result.messages, result.total_matched),
         SurfaceBoundary::Tool | SurfaceBoundary::Wake => {
+            let turn = match boundary {
+                SurfaceBoundary::Wake => turn_of(sid),
+                _ => Some(Turn::Busy),
+            };
             let mut filtered: Vec<MessageView> = result
                 .messages
                 .into_iter()
-                .filter(|m| m.delivery == DeliveryMode::Interrupt)
+                .filter(|m| wakes(m.delivery, turn, queued_wake))
                 .collect();
             let total = filtered.len() as u32;
             filtered.truncate(20);

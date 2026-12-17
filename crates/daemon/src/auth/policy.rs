@@ -71,6 +71,7 @@ mod tests {
             "LeaveRoom",
             "SetSessionLastActivityAt",
             "SetSessionIntake",
+            "SetSessionQueuedWake",
             "SetSessionSessionUrl",
             "SetSessionLeviTask",
         ] {

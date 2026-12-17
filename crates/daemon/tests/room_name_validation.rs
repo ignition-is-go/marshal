@@ -66,6 +66,7 @@ fn session(id: &str, client_id: &str) -> Session {
         // Upstream added these after this fixture was written (#140 acks_pushes, agent_id);
         // the fork's own fixup patch carried acks_pushes, and the rebase onto v0.58.1 needs both.
         acks_pushes: None,
+        queued_wake: None,
         agent_id: None,
         session_url: None,
         levi_task: None,

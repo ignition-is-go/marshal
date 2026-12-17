@@ -1127,6 +1127,7 @@ mod tests {
                 project: Some(format!("project{i}")),
                 channels_enabled: None,
                 acks_pushes: None,
+                queued_wake: None,
                 agent_id: None,
                 session_name: None,
                 activity: None,
