@@ -768,7 +768,8 @@ coding-agent sessions (Claude Code, Codex, Pi, Prime Agent, opencode). Its tools
 are exposed by\n\
 the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
 `marshal__join_room`, `marshal__leave_room`, `marshal__set_status`,\n\
-`marshal__set_intake`, `marshal__ack_messages`; read the roster/history via\n\
+`marshal__set_intake`, `marshal__set_queued_wake`, `marshal__ack_messages`; read\n\
+the roster/history via\n\
 `marshal://roster` / `marshal://messages`.\n\
 \n\
 - Your own marshal **session id** is refreshed at prompt/tool boundaries in a\n\
