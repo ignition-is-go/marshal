@@ -3,7 +3,7 @@ use marshal_entities::{
     MANAGED_PRESENCE_SCAN, ManagedThreadRegistration, ReconcileManagedPresence,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PresenceSelection {
     generation: u64,
     requested: u64,
@@ -40,10 +40,33 @@ impl PresenceSelection {
     }
 }
 
+pub(super) enum Source {
+    Launcher(SharedLauncherState),
+    Service(tokio::sync::watch::Receiver<HashSet<String>>),
+}
+
+impl Source {
+    async fn snapshot(&self) -> (PresenceSelection, Option<String>) {
+        match self {
+            Self::Launcher(state) => {
+                let state = state.lock().await;
+                (PresenceSelection::snapshot(&state), state.launch_id.clone())
+            }
+            Self::Service(threads) => (
+                PresenceSelection {
+                    kept_threads: threads.borrow().clone(),
+                    ..Default::default()
+                },
+                None,
+            ),
+        }
+    }
+}
+
 pub(super) async fn run(
     endpoint: AppServerEndpoint,
     daemon: String,
-    launcher: SharedLauncherState,
+    launcher: Source,
     evidence: Option<Arc<adoption::Evidence>>,
 ) {
     loop {
@@ -56,31 +79,19 @@ pub(super) async fn run(
         let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
         client.set_address(Some(daemon.clone()));
         let result = match &endpoint {
-            AppServerEndpoint::WebSocket(address) => {
-                match tokio::time::timeout(
-                    RPC_TIMEOUT,
-                    connect_async_with_config(
-                        address.as_str(),
-                        Some(app_server_websocket_config()),
-                        false,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok((mut socket, _))) => {
-                        observe(
-                            &mut socket,
-                            &client,
-                            &sessions,
-                            &launcher,
-                            evidence.as_deref(),
-                        )
-                        .await
-                    }
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(error) => Err(error.into()),
+            AppServerEndpoint::WebSocket(address) => match connect_tcp_app_server(address).await {
+                Ok(mut socket) => {
+                    observe(
+                        &mut socket,
+                        &client,
+                        &sessions,
+                        &launcher,
+                        evidence.as_deref(),
+                    )
+                    .await
                 }
-            }
+                Err(error) => Err(error),
+            },
             AppServerEndpoint::Unix(path) => {
                 observe_unix(path, &client, &sessions, &launcher, evidence.as_deref()).await
             }
@@ -100,16 +111,10 @@ async fn observe_unix(
     path: &Path,
     client: &MykoClient,
     sessions: &Sessions,
-    launcher: &SharedLauncherState,
+    launcher: &Source,
     evidence: Option<&adoption::Evidence>,
 ) -> Result<()> {
-    let stream = tokio::time::timeout(RPC_TIMEOUT, tokio::net::UnixStream::connect(path)).await??;
-    let request = "ws://localhost/".into_client_request()?;
-    let (mut socket, _) = tokio::time::timeout(
-        RPC_TIMEOUT,
-        client_async_with_config(request, stream, Some(app_server_websocket_config())),
-    )
-    .await??;
+    let mut socket = connect_unix_app_server(path).await?;
     observe(&mut socket, client, sessions, launcher, evidence).await
 }
 
@@ -118,7 +123,7 @@ async fn observe_unix(
     _path: &Path,
     _client: &MykoClient,
     _sessions: &Sessions,
-    _launcher: &SharedLauncherState,
+    _launcher: &Source,
     _evidence: Option<&adoption::Evidence>,
 ) -> Result<()> {
     anyhow::bail!("Unix-domain presence endpoints are unavailable")
@@ -128,7 +133,7 @@ async fn observe<S>(
     socket: &mut WebSocketStream<S>,
     client: &MykoClient,
     sessions: &Sessions,
-    launcher: &SharedLauncherState,
+    launcher: &Source,
     evidence: Option<&adoption::Evidence>,
 ) -> Result<()>
 where
@@ -171,13 +176,7 @@ where
         if let Some(evidence) = evidence {
             evidence.validate()?;
         }
-        let (selection, agent_id) = {
-            let launcher = launcher.lock().await;
-            (
-                PresenceSelection::snapshot(&launcher),
-                launcher.launch_id.clone(),
-            )
-        };
+        let (selection, agent_id) = launcher.snapshot().await;
         let targets = selection.targets();
         closed.retain(|id| targets.contains(id));
         let missing = last_claims.iter().any(|id| {
@@ -211,8 +210,8 @@ where
         if let Some(evidence) = evidence {
             evidence.validate()?;
         }
-        let current = launcher.lock().await;
-        if selection != PresenceSelection::snapshot(&current) {
+        let (current, _) = launcher.snapshot().await;
+        if selection != current {
             anyhow::bail!("presence observation crossed a launcher generation");
         }
         sequence += 1;
@@ -222,8 +221,7 @@ where
             retire: false,
         };
         let response = client.send_command::<ReconcileManagedPresence, ()>(&command);
-        drop(current);
-        crate::tools::await_command(response, RPC_TIMEOUT)
+        marshal_shim::await_command(response, RPC_TIMEOUT)
             .await
             .map_err(anyhow::Error::msg)?;
         last_claims = command
@@ -234,12 +232,11 @@ where
         if let Some(evidence) = evidence {
             evidence.validate()?;
         }
-        let current = launcher.lock().await;
+        let (current, _) = launcher.snapshot().await;
         anyhow::ensure!(
-            selection == PresenceSelection::snapshot(&current),
+            selection == current,
             "presence publish crossed a launcher generation"
         );
-        drop(current);
         last_selection = Some(selection);
         next_scan = Instant::now() + MANAGED_PRESENCE_SCAN;
     }
@@ -281,48 +278,8 @@ where
         "presence target inventory exceeds limits"
     );
     closed.clear();
-    let mut loaded = HashSet::new();
-    let mut cursor = None::<String>;
-    let mut cursors = HashSet::new();
-    loop {
-        let id = *request_id;
-        *request_id += 1;
-        write_rpc(
-            socket,
-            &json!({"id":id,"method":"thread/loaded/list","params":{"limit":100,"cursor":cursor}}),
-        )
-        .await?;
-        let (page, notifications) = read_response_collecting(socket, id).await?;
-        record_closes(closed, &notifications);
-        let data = page
-            .get("data")
-            .and_then(Value::as_array)
-            .context("presence loaded list omitted data")?;
-        for id in data {
-            loaded.insert(
-                id.as_str()
-                    .context("presence loaded list returned a nonidentity")?
-                    .to_owned(),
-            );
-        }
-        anyhow::ensure!(
-            loaded.len() <= 4096,
-            "presence loaded inventory exceeds limits"
-        );
-        cursor = page
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match &cursor {
-            None => break,
-            Some(cursor) => {
-                anyhow::ensure!(
-                    cursors.insert(cursor.clone()) && cursors.len() <= 64,
-                    "presence loaded pagination did not terminate"
-                );
-            }
-        }
-    }
+    let loaded =
+        loaded_threads(socket, request_id, |events| record_closes(closed, &events)).await?;
     let mut threads = Vec::new();
     for id in targets.intersection(&loaded) {
         if closed.contains(id) {
@@ -377,11 +334,8 @@ fn record_closes(closed: &mut HashSet<String>, notifications: &[Value]) {
     }
 }
 
-async fn relevant_thread(launcher: &SharedLauncherState, id: &str) -> bool {
-    let launcher = launcher.lock().await;
-    PresenceSelection::snapshot(&launcher)
-        .targets()
-        .contains(id)
+async fn relevant_thread(launcher: &Source, id: &str) -> bool {
+    launcher.snapshot().await.0.targets().contains(id)
 }
 
 #[cfg(test)]

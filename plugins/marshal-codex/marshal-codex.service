@@ -1,0 +1,10 @@
+[Unit]
+Description=Marshal live delivery for the current user's Codex app-server
+
+[Service]
+ExecStart=%h/.local/bin/marshal-codex
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

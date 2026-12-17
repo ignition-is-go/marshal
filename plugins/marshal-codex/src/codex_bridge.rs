@@ -5,40 +5,22 @@
 //! issue `turn/start` for a thread, and every frontend attached to that server
 //! receives the resulting turn events.
 //!
-//! `marshal-shim codex-run` opts into that topology:
-//!
-//! 1. start a local Codex app-server;
-//! 2. subscribe this bridge to app-server lifecycle events;
-//! 3. attach the TUI with `codex --remote`.
-//!
-//! A validated Linux native tmux launch owns a dedicated server and persistent
-//! bridge. Its pane supervisor replaces exited frontends on the next raw tmux
-//! attachment. The bridge retains real subscriptions to resumable threads until
-//! explicit managed stop. Other Unix launches use Codex's managed daemon.
-//! Windows reuses an explicitly configured shared server or starts an
-//! authenticated server for this user and CODEX_HOME.
+//! The default service attaches to an existing server, independently of the
+//! lifetime of any frontend. Only managed-run owns a launcher and TUI proxy.
 //!
 //! The bridge watches marshal's durable message/read views. When a direct
 //! unread message targets an idle thread on the local app-server, the bridge
 //! claims its inbox and starts a turn with untrusted context. The bridge
 //! acknowledges the batch after the matching turn completes successfully.
 //! Room broadcasts remain ambient, and a failed wake leaves the message unread.
-//! On Unix, per-TUI bridges attached to the shared app-server elect one
-//! host-local wake leader; every bridge still observes lifecycle events.
-//! A per-TUI loopback proxy observes that connection's authoritative
-//! `thread/started` event or picker-issued `thread/resume` request, while the
-//! bridge registers its root session id before the first prompt. `codex-run`
-//! does not launch the TUI until both are ready.
-//!
-//! This is intentionally opt-in. A plain `codex` process owns an in-process
-//! backend with no control socket, so there is nowhere safe for a peer process
-//! to send `turn/start`; it retains hook-boundary inbox delivery.
+//! Overlapping observers elect a single wake leader per server and daemon.
 
 mod adoption;
 mod keeper;
 #[cfg(target_os = "linux")]
 mod managed;
 mod presence;
+mod service;
 #[cfg(windows)]
 mod windows_server;
 use keeper::ThreadKeepers;
@@ -125,7 +107,7 @@ impl std::fmt::Display for AppServerEndpoint {
 /// app-server and Marshal daemon. Lifecycle registration remains active in
 /// every bridge; only model-turn creation is elected.
 ///
-/// Unix `codex-run` launchers share one managed app-server, so without this
+/// Unix `managed-run` launchers share one managed app-server, so without this
 /// lock every per-TUI bridge sees the same unread row and submits the same
 /// `turn/start`. Windows uses an exclusive file handle for the same election.
 #[cfg(unix)]
@@ -267,6 +249,7 @@ struct BridgeArgs {
     app_server: AppServerEndpoint,
     poll: Duration,
     wake_thread: Option<SessionId>,
+    retain: HashSet<String>,
     ready_file: Option<PathBuf>,
     launcher_state_file: Option<PathBuf>,
     launcher_cwd: Option<PathBuf>,
@@ -465,12 +448,12 @@ impl LauncherStateWriter {
     }
 
     fn persist(&self) -> Result<()> {
-        let encoded = serde_json::to_vec(&self.state).context("encoding codex-run state")?;
+        let encoded = serde_json::to_vec(&self.state).context("encoding managed-run state")?;
         let temporary = self.path.with_extension("tmp");
         fs::write(&temporary, encoded)
-            .with_context(|| format!("writing codex-run state {}", self.path.display()))?;
+            .with_context(|| format!("writing managed-run state {}", self.path.display()))?;
         fs::rename(&temporary, &self.path)
-            .with_context(|| format!("replacing codex-run state {}", self.path.display()))
+            .with_context(|| format!("replacing managed-run state {}", self.path.display()))
     }
 }
 
@@ -497,11 +480,11 @@ pub fn run_codex(args: &[String]) -> Result<()> {
         Some("-h") | Some("--help")
     ) {
         println!(
-            "usage: marshal-shim codex-run [CODEX_ARGS...]\n\
+            "usage: marshal-codex managed-run [CODEX_ARGS...]\n\
              \n\
              Starts a local Codex app-server plus the Marshal wake bridge, then\n\
              attaches the TUI to it. Direct Marshal messages can start an idle\n\
-             turn; plain Codex remains inbox-at-next-boundary.\n\
+             turn. Use marshal-codex alone to attach to an existing server.\n\
              \n\
              Set MARSHAL_CODEX_BIN to override the `codex` executable.\n\
              Set MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE to use an externally managed Windows server."
@@ -581,7 +564,7 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
         "marshal-codex-launcher-{}.json",
         uuid::Uuid::new_v4()
     ));
-    let cwd = std::env::current_dir().context("getting codex-run cwd")?;
+    let cwd = std::env::current_dir().context("getting managed-run cwd")?;
     let thread_cwd = codex_thread_cwd(args, &cwd);
     let mut bridge_args = app_server.bridge_args.clone();
     bridge_args.extend(["--daemon".to_owned(), daemon]);
@@ -606,7 +589,7 @@ fn run_codex_binary(codex: &str, args: &[String]) -> Result<()> {
             managed::OwnedGroup::identity(std::process::id())?,
         ]);
     }
-    let this = std::env::current_exe().context("locating marshal-shim executable")?;
+    let this = std::env::current_exe().context("locating marshal-codex executable")?;
     let mut bridge_command = Command::new(this);
     bridge_command
         .arg("codex-bridge")
@@ -1633,8 +1616,12 @@ fn wait_for_app_server(child: &mut Child, endpoint: &str) -> Result<()> {
 }
 
 /// Run the long-lived bridge. Normally called by [`run_codex`].
-pub async fn run(args: &[String]) -> Result<()> {
+pub async fn run(args: &[String], standalone: bool) -> Result<()> {
     let args = parse_args(args)?;
+    anyhow::ensure!(
+        args.retain.is_empty() || (standalone && args.wake_thread.is_none()),
+        "--retain requires the standalone service"
+    );
     crate::init_logging();
     #[cfg(target_os = "linux")]
     let _owned_groups = if args.keep_threads {
@@ -1691,18 +1678,30 @@ pub async fn run(args: &[String]) -> Result<()> {
     )
     .await?;
     let (titles, observed_title) = tokio::sync::watch::channel(None);
-    let mut registration_task = tokio::spawn(watch_app_server_registrations(
-        args.app_server.clone(),
-        hook_base.clone(),
-        args.ready_file.clone(),
-        launcher.clone(),
-        titles,
-    ));
-    let _presence_task = launcher.clone().map(|launcher| {
+    let (mut registration_task, source) = if standalone {
+        let (active, subscriptions) = tokio::sync::watch::channel(HashSet::new());
+        let service = service::Service::new(&args, active)?;
+        (
+            tokio::spawn(service.run(hook_base.clone())),
+            Some(presence::Source::Service(subscriptions)),
+        )
+    } else {
+        (
+            tokio::spawn(watch_app_server_registrations(
+                args.app_server.clone(),
+                hook_base.clone(),
+                args.ready_file.clone(),
+                launcher.clone(),
+                titles,
+            )),
+            launcher.clone().map(presence::Source::Launcher),
+        )
+    };
+    let _presence_task = source.map(|source| {
         presence::ObserverTask(tokio::spawn(presence::run(
             args.app_server.clone(),
             args.daemon.clone(),
-            launcher,
+            source,
             None,
         )))
     });
@@ -1916,6 +1915,7 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
     let mut endpoint = None;
     let mut poll_ms = None;
     let mut wake_thread = None;
+    let mut retain = HashSet::new();
     let mut ready_file = None;
     let mut launcher_state_file = None;
     let mut launcher_cwd = None;
@@ -1941,6 +1941,11 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
                     raw.parse::<u64>()
                         .with_context(|| format!("invalid --poll-ms value `{raw}`"))?,
                 );
+            }
+            "--retain" => {
+                let id = required_value(&mut it, "--retain")?;
+                anyhow::ensure!(!id.trim().is_empty(), "empty --retain thread ID");
+                retain.insert(id);
             }
             "--wake-thread" => {
                 wake_thread = Some(SessionId(Arc::from(
@@ -1978,12 +1983,15 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
             "--launcher-stdin" => launcher_stdin = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: marshal-shim codex-bridge [--daemon WS_URL] \
+                    "usage: marshal-codex [--daemon WS_URL] \
                      [--socket PATH | --endpoint LOOPBACK_WS_URL] \
-                     [--poll-ms N] [--wake-thread THREAD_ID] [--ready-file PATH]\n\
+                     [--poll-ms N] [--retain THREAD_ID] [--wake-thread THREAD_ID] [--ready-file PATH]\n\
                      \n\
+                     Attach to an existing Codex app-server. Defaults to its control socket under CODEX_HOME.\n\
+                     Reads the Marshal daemon from Codex configuration unless --daemon is supplied.\n\
+                     --retain also subscribes to a saved thread without opening a TUI (repeatable).\n\
                      --wake-thread is a one-shot app-server connectivity diagnostic.\n\
-                     --ready-file is an internal codex-run startup handshake."
+                     --ready-file is an internal managed-run startup handshake."
                 );
                 std::process::exit(0);
             }
@@ -1991,11 +1999,11 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
         }
     }
 
-    let daemon = daemon
-        .or_else(crate::read_address_from_config_file)
-        .or_else(|| std::env::var(crate::ADDRESS_ENV).ok())
-        .or_else(|| std::env::var(crate::ADDRESS_ENV_LEGACY).ok())
-        .unwrap_or_else(|| crate::DEFAULT_DAEMON_ADDRESS.to_string());
+    let daemon = match daemon {
+        Some(address) => address,
+        None => crate::codex_setup::configured_daemon()?.unwrap_or_else(crate::daemon_address),
+    };
+    anyhow::ensure!(poll_ms != Some(0), "--poll-ms must be positive");
     if socket.is_some() && endpoint.is_some() {
         anyhow::bail!("codex-bridge: --socket and --endpoint are mutually exclusive");
     }
@@ -2005,13 +2013,23 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
             .then(|| std::env::var("MARSHAL_CODEX_APP_SERVER_ENDPOINT").ok())
             .flatten()
     });
+    let socket =
+        socket.or_else(|| std::env::var_os("MARSHAL_CODEX_APP_SERVER_SOCKET").map(PathBuf::from));
+    let endpoint = if socket.is_none() && endpoint.is_none() {
+        shared_connection()?.map(|server| server.endpoint)
+    } else {
+        endpoint
+    };
+    #[cfg(windows)]
+    anyhow::ensure!(
+        endpoint.is_some(),
+        "provide --endpoint or an existing Codex Remote Control connection file"
+    );
     let app_server = if let Some(url) = endpoint {
         loopback_address(&url)?;
         AppServerEndpoint::WebSocket(url)
     } else {
-        let socket = socket
-            .or_else(|| std::env::var_os("MARSHAL_CODEX_APP_SERVER_SOCKET").map(PathBuf::from))
-            .unwrap_or_else(default_socket);
+        let socket = socket.unwrap_or_else(default_socket);
         AppServerEndpoint::Unix(socket)
     };
     if proxy_socket.is_some() && proxy_endpoint.is_some() {
@@ -2037,6 +2055,7 @@ fn parse_args(args: &[String]) -> Result<BridgeArgs> {
         app_server,
         poll: poll_ms.map(Duration::from_millis).unwrap_or(DEFAULT_POLL),
         wake_thread,
+        retain,
         ready_file,
         launcher_state_file,
         launcher_cwd,
@@ -2102,6 +2121,23 @@ pub(crate) fn reload_mcp_for_home(home: &Path) -> Result<bool> {
         .await
         .context("timed out refreshing Codex MCP configuration")?
     })
+}
+
+async fn connect_tcp_app_server(
+    endpoint: &str,
+) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    let (websocket, _) = tokio::time::timeout(
+        RPC_TIMEOUT,
+        connect_async_with_config(
+            app_server_request(endpoint)?,
+            Some(app_server_websocket_config()),
+            false,
+        ),
+    )
+    .await
+    .context("timed out connecting to Codex app-server")?
+    .with_context(|| format!("connecting to {endpoint}"))?;
+    Ok(websocket)
 }
 
 #[cfg(unix)]
@@ -2218,7 +2254,7 @@ type TitleObservations = tokio::sync::watch::Sender<Option<ObservedTitle>>;
 
 /// Maintain a subscribed app-server connection for lifecycle discovery.
 ///
-/// `codex-run` waits for this connection's readiness marker before it launches
+/// `managed-run` waits for this connection's readiness marker before it launches
 /// the TUI, so the TUI's initial `thread/started` notification cannot fall into
 /// a startup race. Failed daemon registrations remain pending and are retried;
 /// a successful registration is left to the normal hooks for liveness refresh
@@ -2233,6 +2269,9 @@ async fn watch_app_server_registrations(
     let mut pending = HashMap::new();
     let mut decorations = HashMap::new();
     loop {
+        // An app-server restart invalidates any unfinished registration attempts.
+        pending.clear();
+        decorations.clear();
         let result = match &app_server {
             AppServerEndpoint::WebSocket(endpoint) => {
                 let connection = tokio::time::timeout(
@@ -2338,6 +2377,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     initialize_app_server(websocket).await?;
+    log::info!("[codex-bridge] connected to Codex app-server");
     let mut request_id = 100_i64;
     if let Some(launcher) = launcher.as_ref() {
         let mut launcher = launcher.lock().await;
@@ -2346,20 +2386,22 @@ where
             decorations.remove(thread_id);
         }
     }
+    let launching = launcher.is_some() && ready_file.is_some();
     if let Some(path) = ready_file.as_ref() {
-        // codex-run deliberately starts its TUI only after this marker, so the
+        // managed-run deliberately starts its TUI only after this marker, so the
         // initial thread/started event cannot race us and no snapshot is needed.
-        // Do not make launcher readiness depend on optional thread/list support.
+        // Do not make launcher readiness depend on optional thread/loaded/list support.
         fs::write(path, b"ready")
             .with_context(|| format!("writing bridge readiness file {}", path.display()))?;
         ready_file.take();
-    } else {
+    }
+    if !launching {
         if let Err(error) =
             snapshot_loaded_threads(websocket, pending, decorations, &mut request_id).await
         {
             // Thread discovery is an optimization over the authoritative lifecycle
             // notifications. Keep the subscription alive against older app-server
-            // versions that do not implement thread/list or thread/read.
+            // versions that do not implement thread/loaded/list or thread/read.
             log::warn!("[codex-bridge] could not snapshot loaded threads: {error:#}");
         }
         let session_ids: Vec<String> = pending.keys().cloned().collect();
@@ -2479,10 +2521,61 @@ where
     }
 }
 
-/// Discover threads that were already started before this lifecycle subscriber
-/// connected. Omnigent starts the app-server and TUI independently, so relying
-/// only on `thread/started` leaves a real startup race. Runtime status keeps us
-/// from registering historical, unloaded threads from a shared CODEX_HOME.
+/// Page through runtime identities only. Preserve lifecycle events interleaved
+/// with replies so startup cannot swallow a newly opened or closed thread.
+async fn loaded_threads<S>(
+    socket: &mut WebSocketStream<S>,
+    request_id: &mut i64,
+    mut observe: impl FnMut(Vec<Value>),
+) -> Result<HashSet<String>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut loaded = HashSet::new();
+    let mut cursor = None::<String>;
+    let mut cursors = HashSet::new();
+    loop {
+        let id = *request_id;
+        *request_id += 1;
+        write_rpc(
+            socket,
+            &json!({"id":id,"method":"thread/loaded/list","params":{"limit":100,"cursor":cursor}}),
+        )
+        .await?;
+        let (page, notifications) = read_response_collecting(socket, id).await?;
+        observe(notifications);
+        let data = page
+            .get("data")
+            .and_then(Value::as_array)
+            .context("Codex loaded list omitted data")?;
+        for id in data {
+            loaded.insert(
+                id.as_str()
+                    .context("Codex loaded list returned a nonidentity")?
+                    .to_owned(),
+            );
+        }
+        anyhow::ensure!(
+            loaded.len() <= 4096,
+            "Codex loaded inventory exceeds limits"
+        );
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match &cursor {
+            None => break,
+            Some(cursor) => {
+                anyhow::ensure!(
+                    cursors.insert(cursor.clone()) && cursors.len() <= 64,
+                    "Codex loaded pagination did not terminate"
+                );
+            }
+        }
+    }
+    Ok(loaded)
+}
+
 async fn snapshot_loaded_threads<S>(
     websocket: &mut WebSocketStream<S>,
     pending: &mut HashMap<String, ThreadRegistration>,
@@ -2492,67 +2585,19 @@ async fn snapshot_loaded_threads<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut cursor: Option<String> = None;
-
-    loop {
-        let id = *request_id;
-        *request_id += 1;
-        write_rpc(
-            websocket,
-            &json!({
-                "id": id,
-                "method": "thread/list",
-                "params": {
-                    "cursor": cursor,
-                    "limit": 100,
-                    "sortKey": "updated_at",
-                },
-            }),
-        )
-        .await?;
-        let (page, notifications) = read_response_collecting(websocket, id).await?;
+    let loaded = loaded_threads(websocket, request_id, |events| {
+        apply_lifecycle_notifications(pending, decorations, events);
+    })
+    .await?;
+    for thread_id in loaded {
+        let (registration, notifications) =
+            read_thread_registration(websocket, &thread_id, request_id).await?;
+        if let Some(registration) = registration {
+            pending.insert(thread_id, registration);
+        }
         apply_lifecycle_notifications(pending, decorations, notifications);
-
-        let loaded_ids: Vec<String> = page
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|thread| {
-                thread.pointer("/status/type").and_then(Value::as_str) != Some("notLoaded")
-            })
-            .filter_map(|thread| thread.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect();
-
-        for thread_id in loaded_ids {
-            let id = *request_id;
-            *request_id += 1;
-            write_rpc(
-                websocket,
-                &json!({
-                    "id": id,
-                    "method": "thread/read",
-                    "params": { "threadId": thread_id, "includeTurns": false },
-                }),
-            )
-            .await?;
-            let (result, notifications) = read_response_collecting(websocket, id).await?;
-            if let Some(registration) = result.get("thread").and_then(thread_value_registration)
-                && registration.thread_id == thread_id
-            {
-                pending.insert(registration.thread_id.clone(), registration);
-            }
-            apply_lifecycle_notifications(pending, decorations, notifications);
-        }
-
-        cursor = page
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if cursor.is_none() {
-            return Ok(());
-        }
     }
+    Ok(())
 }
 
 fn apply_lifecycle_notifications(
@@ -2852,6 +2897,7 @@ where
     let (result, notifications) = read_response_collecting(websocket, id).await?;
     let registration = result
         .get("thread")
+        .filter(|thread| thread["status"]["type"] != "notLoaded")
         .and_then(thread_value_registration)
         .filter(|registration| registration.thread_id == thread_id);
     Ok((registration, notifications))
@@ -2945,17 +2991,7 @@ async fn start_thread(
 ) -> Result<Option<Wake>> {
     match app_server {
         AppServerEndpoint::WebSocket(endpoint) => {
-            let (websocket, _) = tokio::time::timeout(
-                RPC_TIMEOUT,
-                connect_async_with_config(
-                    app_server_request(endpoint)?,
-                    Some(app_server_websocket_config()),
-                    false,
-                ),
-            )
-            .await
-            .context("timed out connecting to Codex app-server")?
-            .with_context(|| format!("connecting to {endpoint}"))?;
+            let websocket = connect_tcp_app_server(endpoint).await?;
             initialize_and_start(websocket, session_id, hook_base).await
         }
         AppServerEndpoint::Unix(socket) => {
@@ -2970,26 +3006,7 @@ async fn start_thread_over_unix(
     session_id: &SessionId,
     hook_base: Option<&str>,
 ) -> Result<Option<Wake>> {
-    use tokio::net::UnixStream;
-
-    let stream = tokio::time::timeout(RPC_TIMEOUT, UnixStream::connect(socket))
-        .await
-        .context("timed out connecting to Codex app-server")?
-        .with_context(|| format!("connecting to {}", socket.display()))?;
-    // Codex's Unix transport is WebSocket-over-UDS, not raw JSONL. The URI is
-    // used only for the HTTP Upgrade Host/path; the already-connected Unix
-    // stream determines the destination.
-    let request = "ws://localhost/"
-        .into_client_request()
-        .context("building app-server WebSocket request")?;
-    let (websocket, _) = tokio::time::timeout(
-        RPC_TIMEOUT,
-        client_async_with_config(request, stream, Some(app_server_websocket_config())),
-    )
-    .await
-    .context("timed out upgrading Codex app-server connection")?
-    .context("upgrading Codex app-server Unix socket to WebSocket")?;
-
+    let websocket = connect_unix_app_server(socket).await?;
     initialize_and_start(websocket, session_id, hook_base).await
 }
 
@@ -4580,16 +4597,13 @@ mod tests {
 
             let list = websocket.next().await.unwrap().unwrap();
             let list: Value = serde_json::from_str(list.to_text().unwrap()).unwrap();
-            assert_eq!(list["method"], "thread/list");
+            assert_eq!(list["method"], "thread/loaded/list");
             websocket
                 .send(WebSocketMessage::Text(
                     json!({
                         "id": list["id"],
                         "result": {
-                            "data": [{
-                                "id": "already-running-thread",
-                                "status": { "type": "idle" }
-                            }],
+                            "data": ["already-running-thread"],
                             "nextCursor": null
                         }
                     })

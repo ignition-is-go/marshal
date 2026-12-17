@@ -9,7 +9,7 @@ keywords = ["marshal", "agent", "mcp", "claude", "myko"]
 categories = ["network-programming", "command-line-utilities"]
 # claude_hook.rs reads the plugin's hooks.json from outside the crate, so it
 # runs in the workspace only and stays out of the published package.
-exclude = ["tests/claude_hook.rs", "tests/codex_bridge_e2e.rs"]
+exclude = ["tests/claude_hook.rs"]
 
 [[bin]]
 name = "marshal-shim"
@@ -42,12 +42,9 @@ gethostname = "1"
 tempfile = "3"
 # Event-driven git-branch refresh: OS fs-watch on the repo's HEAD (no polling).
 notify-debouncer-mini = { workspace = true }
-futures-util = { workspace = true }
-tokio-tungstenite = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-tmux-session = { version = "=0.1.2", default-features = false, features = ["blocking"] }
 
 # Used by session_discovery.rs's #[cfg(windows)] parent-process lookup
 # (toolhelp snapshot for parent PID, GetProcessTimes for start time).
@@ -62,6 +59,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
 marshal-daemon = { path = "../daemon" }
 myko-server = { workspace = true }
 socket2 = "0.6"

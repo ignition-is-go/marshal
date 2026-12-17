@@ -1,6 +1,6 @@
 //! Process-level Codex wake canaries.
 //!
-//! These tests deliberately launch the real `marshal-shim codex-bridge`
+//! These tests deliberately launch the real `marshal-codex`
 //! executable. A real in-process Myko cell supplies Session/Message views and
 //! fake loopback app-servers speak Codex's WebSocket protocol. This catches
 //! failures that an in-process lock unit test cannot:
@@ -45,7 +45,7 @@ use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message as Web
 const TEST_HOST: &str = "marshal-wake-canary";
 const POLL: Duration = Duration::from_millis(25);
 const WAIT: Duration = Duration::from_secs(8);
-const SHIM: &str = env!("CARGO_BIN_EXE_marshal-shim");
+const SERVICE: &str = env!("CARGO_BIN_EXE_marshal-codex");
 
 struct CellHarness {
     address: String,
@@ -330,6 +330,7 @@ impl FakeAppServer {
                     // not a failed canary assertion.
                     let _ = serve_app_server_connection(
                         stream,
+                        None,
                         owned,
                         accepted,
                         root_session,
@@ -364,8 +365,38 @@ impl Drop for FakeAppServer {
     }
 }
 
+/// The mock server unloads a thread when the last subscribing client goes away.
+#[derive(Default)]
+struct Subscriptions {
+    frontend: std::sync::atomic::AtomicBool,
+    retained: Mutex<HashSet<String>>,
+}
+
+impl Subscriptions {
+    fn loaded(&self, id: &str) -> bool {
+        self.frontend.load(std::sync::atomic::Ordering::SeqCst)
+            || self.retained.lock().unwrap().contains(id)
+    }
+}
+
+struct Subscriber {
+    server: Arc<Subscriptions>,
+    ids: HashSet<String>,
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        self.server
+            .retained
+            .lock()
+            .unwrap()
+            .retain(|id| !self.ids.contains(id));
+    }
+}
+
 async fn serve_app_server_connection(
-    stream: TcpStream,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    mut subscriber: Option<Subscriber>,
     owned_threads: Arc<HashSet<String>>,
     accepted: Arc<Mutex<Vec<String>>>,
     root_session: Option<String>,
@@ -406,7 +437,7 @@ async fn serve_app_server_connection(
     // a thread. Sending them on every initialized connection is harmless:
     // lifecycle bridges register them, while one-shot wake clients ignore
     // notifications until their matching RPC response arrives.
-    for thread in owned_threads.iter() {
+    for thread in owned_threads.iter().filter(|_| subscriber.is_none()) {
         websocket
             .send(WebSocketMessage::Text(
                 json!({
@@ -434,7 +465,7 @@ async fn serve_app_server_connection(
         };
         let request: Value = serde_json::from_str(text.as_ref())?;
         if request["method"] == "thread/loaded/list" {
-            websocket.send(WebSocketMessage::Text(json!({"id":request["id"],"result":{"data":owned_threads.iter().collect::<Vec<_>>(),"nextCursor":null}}).to_string().into())).await?;
+            websocket.send(WebSocketMessage::Text(json!({"id":request["id"],"result":{"data":owned_threads.iter().filter(|id| subscriber.as_ref().is_none_or(|client|client.server.loaded(id))).collect::<Vec<_>>(),"nextCursor":null}}).to_string().into())).await?;
             continue;
         }
         if matches!(
@@ -444,7 +475,24 @@ async fn serve_app_server_connection(
             let thread = request["params"]["threadId"]
                 .as_str()
                 .unwrap_or("active-thread");
-            let status = if owned_threads.contains(thread) {
+            if let Some(client) = &mut subscriber
+                && request["method"] == "thread/resume"
+            {
+                assert_eq!(request["params"]["excludeTurns"], true);
+                assert!(owned_threads.contains(thread));
+                client.ids.insert(thread.to_owned());
+                client
+                    .server
+                    .retained
+                    .lock()
+                    .unwrap()
+                    .insert(thread.to_owned());
+            }
+            let status = if owned_threads.contains(thread)
+                && subscriber
+                    .as_ref()
+                    .is_none_or(|client| client.server.loaded(thread))
+            {
                 "idle"
             } else {
                 "notLoaded"
@@ -540,7 +588,7 @@ impl BridgeProcess {
         proxy: Option<&str>,
     ) -> Self {
         let ready_file = temp.path().join(format!("{name}.ready"));
-        let mut command = Command::new(SHIM);
+        let mut command = Command::new(SERVICE);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -927,7 +975,7 @@ async fn reconnect_restores_deleted_initial_launch_session_without_started_notif
     let proxy = format!("ws://{}", candidate_addr());
     let state_file = temp.path().join("launcher.json");
     let ready_file = temp.path().join("ready");
-    let child = Command::new(SHIM)
+    let child = Command::new(SERVICE)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", temp.path())
@@ -1406,7 +1454,7 @@ async fn automatic_wake_retention_case(ephemeral: Option<bool>, should_keep: boo
     } else {
         "anchor-thread"
     };
-    let child = Command::new(SHIM)
+    let child = Command::new(SERVICE)
         .creation_flags(0x08000000)
         .args([
             "codex-bridge",
@@ -1586,4 +1634,112 @@ async fn persistent_fork_registers_distinct_parent_and_child_identities() {
             && is_read(&cell.ctx, "child-message", "child-thread")
     })
     .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_service_wakes_after_last_frontend_exits_and_restores_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let cell = CellHarness::spawn(occupied.local_addr().unwrap());
+    let hooks = HookHarness::spawn_daemon(Arc::clone(&cell.ctx)).await;
+    std::fs::write(
+        temp.path().join("config.toml"),
+        format!(
+            "[mcp_servers.marshal.env]\nMARSHAL_DAEMON_ADDRESS = '{}'",
+            cell.address
+        ),
+    )
+    .unwrap();
+    let directory = temp.path().join("app-server-control");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("app-server-control.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let turns = accepted.clone();
+    let runtime = Arc::new(Subscriptions::default());
+    runtime
+        .frontend
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let subscriptions = runtime.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let threads = Arc::new(HashSet::from(["existing-a".into(), "existing-b".into()]));
+            // Both sessions predate the service. No thread/started notification.
+            tokio::spawn(serve_app_server_connection(
+                stream,
+                Some(Subscriber {
+                    server: subscriptions.clone(),
+                    ids: HashSet::new(),
+                }),
+                threads,
+                turns.clone(),
+                None,
+                Some(false),
+            ));
+        }
+    });
+    let spawn = || {
+        let child = Command::new(SERVICE)
+            .env("CODEX_HOME", temp.path())
+            .env("MARSHAL_BASE_URL", &hooks.base_url)
+            .env("MARSHAL_HOST", TEST_HOST)
+            .env_remove("MARSHAL_CODEX_APP_SERVER_ENDPOINT")
+            .env_remove("MARSHAL_CODEX_APP_SERVER_SOCKET")
+            .env_remove("MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE")
+            .env_remove("MARSHAL_AGENT_ID")
+            .env("MARSHAL_CODEX_BIN", temp.path().join("no-launcher"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        BridgeProcess {
+            child: Some(child),
+            ready_file: temp.path().join("unused"),
+        }
+    };
+    let mut service = spawn();
+    wait_for_sessions(&cell.ctx, &["existing-a", "existing-b"]).await;
+    wait_until("service subscribed to both threads", WAIT, || {
+        runtime.retained.lock().unwrap().len() == 2
+    })
+    .await;
+    runtime
+        .frontend
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_until("headless sessions have managed presence", WAIT, || {
+        internal_context(&cell.ctx)
+            .exec_query(GetAllSessions {})
+            .unwrap()
+            .iter()
+            .filter(|row| row.managed_presence)
+            .count()
+            == 2
+    })
+    .await;
+    emit_message(&cell.ctx, "standalone-message", "existing-b");
+    wait_until("standalone delivery acknowledged", WAIT, || {
+        is_read(&cell.ctx, "standalone-message", "existing-b")
+    })
+    .await;
+    assert_eq!(*accepted.lock().unwrap(), ["existing-b"]);
+    service.stop();
+    wait_until("all threads unloaded", WAIT, || {
+        runtime.retained.lock().unwrap().is_empty()
+    })
+    .await;
+    // The server now reports an empty loaded list. Only saved identities can recover.
+    let mut restarted = spawn();
+    wait_until("reacquired subscriptions", WAIT, || {
+        runtime.retained.lock().unwrap().len() == 2
+    })
+    .await;
+    emit_message(&cell.ctx, "after-restart", "existing-a");
+    wait_until("wake acknowledged after restart", WAIT, || {
+        is_read(&cell.ctx, "after-restart", "existing-a")
+    })
+    .await;
+    assert_eq!(*accepted.lock().unwrap(), ["existing-b", "existing-a"]);
+    restarted.stop();
+    assert!(tokio::net::UnixStream::connect(path).await.is_ok());
+    server.abort();
 }

@@ -2438,6 +2438,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "marshal-codex"
+version = "0.69.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "gethostname",
+ "hyphae",
+ "libc",
+ "log",
+ "marshal-daemon",
+ "marshal-entities",
+ "marshal-shim",
+ "myko",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tmux-session",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "marshal-daemon"
 version = "0.69.0"
 dependencies = [
@@ -2549,7 +2576,6 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "tempfile",
- "tmux-session",
  "tokio",
  "tokio-tungstenite",
  "toml_edit",

@@ -259,8 +259,8 @@ is on `PATH`.
 
 #### 1. Install and wire the shim
 
-On Linux x86-64 or macOS, the release installer downloads the correct shim,
-copies it to `~/.local/bin`, adds the Marshal MCP server and lifecycle hooks to
+On Linux x86-64 or macOS, the release installer downloads the client and delivery service,
+copies them to `~/.local/bin`, adds the Marshal MCP server and lifecycle hooks to
 `~/.codex/config.toml`, seeds the coordination instructions in
 `~/.codex/AGENTS.md`, and pre-trusts the hooks:
 
@@ -277,160 +277,37 @@ $download = Join-Path $env:TEMP 'marshal-client.exe'
 Invoke-WebRequest `
   -Uri 'https://github.com/ignition-is-go/marshal/releases/latest/download/marshal-client-x86_64-pc-windows-gnu.exe' `
   -OutFile $download
+$bin = Join-Path $env:LOCALAPPDATA 'marshal\bin'
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
+Invoke-WebRequest `
+  -Uri 'https://github.com/ignition-is-go/marshal/releases/latest/download/marshal-codex-x86_64-pc-windows-gnu.exe' `
+  -OutFile (Join-Path $bin 'marshal-codex.exe')
 & $download codex-setup --daemon 'ws://<marshal-host>:6155'
 ```
 
-Windows installs the stable copy under
-`%LOCALAPPDATA%\marshal\bin` and adds that directory to the user `PATH`.
-Open a new PowerShell window and launch Codex through Marshal to enable idle
-message delivery.
+Windows setup adds the installation directory to the user PATH. Open a new
+PowerShell window before starting the service.
 
-```powershell
-marshal-shim codex-run
+#### 2. Start live delivery
+
+Run the following command once per existing Codex app-server.
+
+```sh
+marshal-codex
 ```
 
-To resume your most recent conversation, exit its current TUI first, then run
-`marshal-shim codex-run resume --last`.
+Open Codex normally and leave Remote Control configured in Codex. Remove old
+shell wrappers that force a separate server. The service discovers loaded
+threads on connection and subscribes to persistent conversations. Direct
+mail can start a turn after the last TUI closes. Use
+`marshal-codex --retain THREAD_ID` to include a saved conversation that is
+already unloaded. The shim provides MCP tools and prompt and tool hooks
+even if the service is stopped or the frontend has no accessible app-server.
 
-To verify idle delivery, leave the launched session at its input prompt and ask
-a peer to send it a test direct message. Confirm the message starts a turn
-without typing a prompt.
-
-Rerun setup to refresh the shim, hooks, or daemon address.
-
-For a source build, install `marshal-shim` with Cargo and run the same setup
-command:
-
-```bash
-cargo install marshal-shim
-marshal-shim codex-setup --daemon ws://<marshal-host>:6155
-```
-
-A normal `codex` launch now gets the Marshal tools and pulls direct messages
-at prompt and tool boundaries. For a message to start a turn while Codex is
-idle, the interactive CLI must run through:
-
-```bash
-marshal-shim codex-run [CODEX_ARGS...]
-```
-
-Launch wrappers can provide `AGENT_SESSION_NAME` as the initial name for an
-unnamed Codex conversation. Marshal prepends its nickname, for example
-`[sunny-summit] review`. Existing conversation titles and subsequent `/rename`
-values take priority over this initial name.
-
-Linux native managed tmux launches keep a dedicated Codex runtime and Marshal
-bridge after the frontend exits. The same raw tmux attach command reopens the
-retained live thread without replaying the original prompt. Explicit managed
-stop ends that runtime; Ctrl+C still interrupts an active turn.
-
-Interactive launchers reuse a local Codex app-server. Linux and macOS use
-Codex's managed daemon. On Windows, Marshal starts an authenticated shared
-app-server for the current user and `CODEX_HOME` when one is needed. Closing a
-terminal leaves the shared server running. The bridge starts an idle turn with
-the inbox as untrusted context and acknowledges the batch after the turn
-completes successfully. Hooks also deliver messages at prompt and tool
-boundaries.
-The launcher waits for the bridge's lifecycle subscription before attaching
-the TUI, so `thread/started` registers new and resumed sessions on the Marshal
-roster before their first prompt. This registration-only path never consumes
-inbox messages; lifecycle hooks still own context injection and acknowledgement.
-After Codex or the user names the selected thread, the bridge prefixes the
-title with its stable Marshal handle, for example
-`[sunny-summit] Fix reconnect handling`. Later automatic titles and
-user renames keep the handle and preserve the new title. The bridge does not
-name an empty thread, because doing so would prevent Codex from generating its
-normal title.
-When several terminals share an app-server, their bridges elect one wake
-leader. Each bridge still observes lifecycle events. Wake leadership passes to
-another bridge when the leader exits.
-
-On Windows, use `marshal-shim codex-server status` to inspect the
-Marshal-managed server. Use `marshal-shim codex-server stop` to stop that
-server and its attached sessions for the current `CODEX_HOME`.
-
-#### 2. Make idle wake the default for interactive Codex
-
-Codex does not currently expose the shared app-server choice as a
-`config.toml` setting, so make `codex-run` the interactive shell launcher.
-Administrative and non-interactive commands must continue to call the real
-Codex binary.
-
-For Bash, add the following to `~/.bashrc`. For Zsh, add it to `~/.zshrc` and
-replace `type -P codex` with `whence -p codex`:
-
-```bash
-export MARSHAL_CODEX_BIN="$(type -P codex)"
-
-codex() {
-    local arg direct=0
-    for arg in "$@"; do
-        case "$arg" in
-            exec|e|review|login|logout|mcp|plugin|mcp-server|app-server|remote-control|completion|update|doctor|sandbox|debug|apply|a|archive|delete|unarchive|cloud|exec-server|features|help|-h|--help|-V|--version|--remote|--remote=*)
-                direct=1
-                ;;
-        esac
-    done
-
-    if [ "$direct" -eq 1 ]; then
-        "$MARSHAL_CODEX_BIN" "$@"
-    else
-        "$HOME/.local/bin/marshal-shim" codex-run "$@"
-    fi
-}
-```
-
-For Windows PowerShell, add this to
-`$PROFILE.CurrentUserAllHosts` after opening a fresh shell:
-
-```powershell
-$script:MarshalCodexBin = (Get-Command codex -CommandType Application).Source
-$script:MarshalShimBin = (Get-Command marshal-shim -CommandType Application).Source
-
-function global:codex {
-    $directCommands = @(
-        'exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin',
-        'mcp-server', 'app-server', 'remote-control', 'completion', 'update',
-        'doctor', 'sandbox', 'debug', 'apply', 'a', 'archive', 'delete',
-        'unarchive', 'cloud', 'exec-server', 'features', 'help', '-h',
-        '--help', '-V', '--version'
-    )
-    $direct = $false
-    foreach ($argument in $args) {
-        $value = [string]$argument
-        if (
-            $directCommands -contains $value -or
-            $value -eq '--remote' -or
-            $value.StartsWith('--remote=')
-        ) {
-            $direct = $true
-            break
-        }
-    }
-
-    if ($direct) {
-        & $script:MarshalCodexBin @args
-        return
-    }
-
-    $previous = $env:MARSHAL_CODEX_BIN
-    try {
-        $env:MARSHAL_CODEX_BIN = $script:MarshalCodexBin
-        & $script:MarshalShimBin codex-run @args
-    } finally {
-        $env:MARSHAL_CODEX_BIN = $previous
-    }
-}
-```
-
-Start a new shell, then run plain `codex` or `codex resume`. An interactive
-session should have both a `marshal-shim codex-run` launcher and a
-`marshal-shim codex-bridge` process, and it should appear in the Marshal roster
-as soon as the TUI opens—even before its first prompt. Commands such as
-`codex exec`, `codex app-server`, and `codex --version` continue to bypass the
-launcher.
-See [`docs/codex-live-delivery.md`](docs/codex-live-delivery.md) for the
-delivery and trust model.
+See [Marshal for Codex](plugins/marshal-codex/README.md) for source builds,
+Linux user service setup and endpoint overrides. The
+[delivery protocol](docs/codex-live-delivery.md) covers managed tmux launches,
+acknowledgements and trust boundaries.
 
 ## What you get
 

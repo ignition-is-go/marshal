@@ -1,0 +1,46 @@
+[package]
+name = "marshal-codex"
+version = "0.69.0"
+edition.workspace = true
+license.workspace = true
+description = "Live Marshal inbox delivery through an existing Codex app-server"
+repository = "https://github.com/ignition-is-go/marshal"
+exclude = ["tests/"]
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "publish"]
+
+[dependencies]
+marshal-shim = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+myko = { workspace = true }
+hyphae = { workspace = true }
+marshal-entities = { workspace = true }
+gethostname = "1"
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tmux-session = { version = "=0.1.2", default-features = false, features = ["blocking"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+chrono = { workspace = true }
+marshal-daemon = { path = "../../crates/daemon" }
+myko-server = { workspace = true }

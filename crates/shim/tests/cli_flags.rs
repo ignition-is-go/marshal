@@ -78,7 +78,6 @@ fn help_names_every_subcommand_and_exits() {
             "grok-hook",
             "grok-setup",
             "codex-run",
-            "codex-bridge",
             "MARSHAL_DAEMON_ADDRESS",
         ] {
             assert!(
@@ -98,4 +97,22 @@ fn an_unknown_argument_points_at_help() {
     let err = stderr(&out);
     assert!(err.contains("unknown argument: --no-such-flag"), "{err}");
     assert!(err.contains("marshal-shim --help"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_codex_run_executes_native_codex_without_transport_overrides() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let fake = temp.path().join("codex");
+    std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_marshal-shim"))
+        .env_remove("MARSHAL_LAUNCH_ID")
+        .env("MARSHAL_CODEX_BIN", fake)
+        .args(["codex-run", "resume", "--last", "a prompt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(stdout(&output), "resume\n--last\na prompt\n");
 }

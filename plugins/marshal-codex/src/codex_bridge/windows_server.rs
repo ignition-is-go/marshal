@@ -353,13 +353,13 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             SharedServer::locate(crate::codex_setup::codex_home(None)?)?.stop()
         }
         [action] if matches!(action.as_str(), "--help" | "-h") => {
-            println!("usage: marshal-shim codex-server <status|stop>");
+            println!("usage: marshal-codex codex-server <status|stop>");
             Ok(())
         }
         [action, codex] if action == "supervise" => {
             SharedServer::locate(crate::codex_setup::codex_home(None)?)?.supervise(codex)
         }
-        _ => anyhow::bail!("usage: marshal-shim codex-server <status|stop>"),
+        _ => anyhow::bail!("usage: marshal-codex codex-server <status|stop>"),
     }
 }
 

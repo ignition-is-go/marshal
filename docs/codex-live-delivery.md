@@ -1,23 +1,26 @@
 # Codex live delivery
 
 Codex command hooks can add context to a turn, but they cannot create a turn.
-That is why a direct Marshal message sent to an idle, normally launched Codex
-session remains unread until the user submits another prompt.
+With hooks alone, direct mail waits for a prompt or tool boundary.
 
 Codex app-server provides the missing control plane. Multiple clients can
 attach to one app-server, and any client can issue `turn/start` for an idle
-thread. The original TUI receives that turn's normal streamed events.
+thread. Any attached frontend receives the turn events.
 
-It also provides the earliest authoritative session lifecycle signal.
-`codex-run` connects the bridge first and waits until its app-server
-subscription is ready before launching the TUI. The TUI's `thread/started`
-notification contains the canonical root `sessionId` and cwd, so the bridge
-registers that session with Marshal immediately—without waiting for a first
-prompt or `SessionStart` hook.
+`marshal-codex` runs independently of the UI. It connects to the existing
+server, pages through `thread/loaded/list`, reads metadata without turns and
+listens for `thread/started`. It issues `thread/resume` with `excludeTurns`
+on its own long-lived connection for each eligible persistent thread. Closing
+the UI leaves that subscription active. The service remembers subscribed
+IDs per endpoint and daemon, restores them after reconnect and accepts
+`--retain THREAD_ID` for an already unloaded session. It skips ephemeral and
+subagent threads. Archiving a thread ends retention. Thread IDs
+identify the recipient even when multiple conversations share a directory.
+The service leaves Codex startup, Remote Control and shutdown to Codex.
 
 ## Runtime presence
 
-Selected managed bridges observe the current `thread/loaded/list` inventory and
+The standalone service and managed bridges observe the current `thread/loaded/list` inventory and
 read metadata only for their selected and explicitly retained threads. A fresh
 full snapshot renews a connection-scoped claim every 30 seconds. The daemon
 expires claims after 90 seconds on its monotonic clock. Last-owner loss starts
@@ -73,13 +76,10 @@ ownership and receive the normal reconnect grace.
 ## Delivery path
 
 ```text
-codex-run ──wait for subscriber──> local Codex bridge
-                                      ▲
-                                      │ thread/started(sessionId, cwd)
-                                      │
-                               shared app-server <── attached TUI
-                                      │
-                                      └── /hook/session-register ──> roster
+Codex frontends ──> existing app-server <── marshal-codex
+                                                  │ loaded and started threads
+                                                  ▼
+                                      /hook/session-register ──> roster
 
 sender ──send_message──> marshal daemon ──durable unread Message
                                       │
@@ -88,7 +88,7 @@ sender ──send_message──> marshal daemon ──durable unread Message
                                       │ claims inbox from daemon
                                       │ turn/start with untrusted inbox context
                                       ▼
-                               shared app-server ──> attached TUI
+                               shared app-server ──> optional TUI
                                       │
                                       ▼
                          bridge verifies the matching turn succeeded
@@ -135,8 +135,8 @@ arrives before its thread lifetime is confirmed waits for the matching successfu
 selection reply before keeper acquisition. An ephemeral request or server report
 excludes the thread even when the other reports a persistent lifetime.
 Automatic message wakes deliver and acknowledge mail to hook-registered threads
-without claiming them for retention. Keeper ownership requires an explicit durable
-resume or a confirmed persistent launcher selection.
+without claiming them for retention. The standalone service acquires its own subscriptions independently of mail.
+Managed launchers retain confirmed persistent selections.
 
 The original managed launch association stays on its first confirmed thread.
 A confirmed child can register independently without copying `MARSHAL_LAUNCH_ID`.
@@ -188,7 +188,7 @@ Automatic delivery is intentionally smaller than durable history:
   the first message is acknowledged, so a burst joins the active turn instead
   of creating one turn per message.
 
-Every interactive launcher keeps its lifecycle subscriber. Bridges using the
+Services using the
 same app-server and Marshal daemon elect one local wake leader. A new leader
 waits briefly for in-flight acknowledgements to settle. The leader releases the
 lock when it exits, so another bridge can take over.
@@ -278,46 +278,18 @@ compatibility, but describe only the synchronous live push.
 
 ## Running it
 
-First install the normal Codex integration:
+Follow the [plugin setup](../plugins/marshal-codex/README.md). Start
+`marshal-codex` once and launch Codex normally. An existing
+`marshal-shim codex-run` shell alias forwards ordinary invocations to native
+Codex with the original arguments. Remove the alias when upgrading.
 
-```sh
-marshal-shim codex-setup --daemon ws://marshal-host:6155
-```
+## Managed launches
 
-Then use the live launcher for an interactive session:
-
-```sh
-marshal-shim codex-run
-marshal-shim codex-run resume --last
-```
-
-On Linux and macOS, `codex-run` performs three actions:
-
-1. idempotently starts `codex app-server daemon`;
-2. starts `marshal-shim codex-bridge` and waits until its lifecycle
-   subscription is ready;
-3. runs `codex --remote unix:// ...`; the resulting `thread/started` event
-   registers the session before any prompt is required.
-
-When the installed CLI is newer than the running managed app-server,
-`codex-run` does not attach a new session to the stale daemon. It starts an
-isolated loopback app-server from the installed binary for that launcher. The
-existing launchers remain attached to the old daemon, while every new local
-launcher gets the new Codex version immediately. The isolated server exits with
-its TUI. Once the managed daemon reaches the CLI version, new launchers share it
-again.
-
-This generation split applies to local `codex-run` sessions. Codex Remote
-Control exposes one managed server identity per `CODEX_HOME`; Codex must roll
-that server through its managed daemon lifecycle.
-
-The wrapper is a Marshal integration boundary, not a replacement Codex
-client. Marshal needs a second app-server connection because Codex hooks only
-run at turn boundaries and therefore cannot wake an idle TUI. The TUI remains
-the normal Codex executable and owns user interaction and thread selection.
+`marshal-launch` uses the explicit `marshal-codex managed-run` entry point.
+These launches require thread selection and recovery tied to a launcher.
 
 On Linux, a native Marshal tmux launch keeps its runtime after the frontend
-exits. The shim verifies the launch key against the current tmux socket,
+exits. The plugin verifies the launch key against the current tmux socket,
 session ownership marker, and pane PID before enabling this behavior. A launch
 ID alone does not enable persistence. Each managed launch owns a dedicated
 app-server and a bridge that retains real thread subscriptions.
@@ -333,7 +305,7 @@ clients and waits for an attachment. The existing raw tmux attach command opens
 a fresh frontend on the last confirmed retained thread without replaying the
 original prompt or images. Stopping the managed launch ends its owned runtime.
 A closed keeper thread or failed bridge ends that runtime instead of silently
-reloading a transcript. Other platforms and ordinary `codex-run` invocations
+reloading a transcript. Other platforms and other `managed-run` invocations
 retain their existing cleanup behavior.
 
 The per-TUI proxy records the selected `thread.id` from an explicit
@@ -382,39 +354,22 @@ does not keep the installed launcher locked during updates.
 
 An explicit connection file or an installed Codex Remote Control server takes
 precedence over the Marshal-managed server. Use
-`marshal-shim codex-server status` to inspect the Marshal-managed server.
-`marshal-shim codex-server stop` stops it and its attached sessions for the
+`marshal-codex codex-server status` to inspect the Marshal-managed server.
+`marshal-codex codex-server stop` stops it and its attached sessions for the
 current `CODEX_HOME`. The command controls the server Marshal started.
 
 For diagnostics or a supervisor-managed deployment, run the bridge directly:
 
 ```sh
-marshal-shim codex-bridge \
+marshal-codex \
   --daemon ws://marshal-host:6155 \
   --socket "$CODEX_HOME/app-server-control/app-server-control.sock"
 
 # Native Windows or a manually supervised local app-server:
-marshal-shim codex-bridge \
+marshal-codex \
   --daemon ws://marshal-host:6155 \
   --endpoint ws://127.0.0.1:4500
 ```
-
-## Making it the fleet default
-
-Codex currently exposes the shared endpoint as a CLI flag, not a
-`config.toml` setting. Make the behavior default at the agent-launcher layer:
-
-- interactive `codex` and `codex resume` jobs invoke
-  `marshal-shim codex-run ...`;
-- non-interactive and administrative subcommands (`codex exec`, `codex mcp`,
-  `codex update`, and similar) continue to invoke the real Codex executable;
-- the Ansible role runs `marshal-shim codex-setup` so SessionStart,
-  SessionEnd, prompt, and tool hooks stay installed and trusted.
-
-Do not overwrite Codex's own managed executable or symlink. Its updater owns
-that path. A fleet launcher or explicit wrapper command is stable across Codex
-updates and avoids recursion when `codex-run` delegates back to the real
-binary.
 
 ## Reload Marshal MCP configuration
 
@@ -427,9 +382,3 @@ procedure.
 Use `marshal-shim codex-setup --reload-mcp` to refresh the running server
 without editing configuration. Setup reports a rejected automatic reload as an
 error after saving the configuration.
-
-## Platform boundary
-
-Linux and macOS use the Codex daemon and its Unix-domain control socket.
-Marshal supervises the Windows app-server and connects over an authenticated
-loopback WebSocket. The transports have the same launcher lifecycle.

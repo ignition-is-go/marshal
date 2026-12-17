@@ -11,11 +11,8 @@
 
 mod activity;
 mod channels;
-mod codex_bridge;
-mod codex_hook;
 mod codex_setup;
 mod grok_setup;
-mod link;
 mod mcp;
 mod session_discovery;
 mod statusline;
@@ -28,6 +25,7 @@ use marshal_entities::{
     AckMessages, AckMessagesResult, GetAllSessions, HostInfo, MessageId, NotifyChannel, Session,
     SessionId,
 };
+use marshal_shim::*;
 use mcp::ServerConfig;
 use myko::{
     client::{ConnectionStatus, MykoClient},
@@ -37,41 +35,21 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-const DEFAULT_DAEMON_ADDRESS: &str = "ws://localhost:6155";
-
-/// Env var that overrides the daemon WebSocket URL. Set this to point
-/// the shim at a daemon other than the default `ws://localhost:6155` —
-/// e.g. a daemon on another host or a non-default port. The plugin's
-/// `.mcp.json` plumbs this through with `${MARSHAL_DAEMON_ADDRESS}`
-/// substitution, so a user-shell `export` is enough to reach Claude
-/// Code's spawned shim. The legacy `MYKO_ADDRESS` name is honored as
-/// a fallback so existing setups don't break on upgrade.
-const ADDRESS_ENV: &str = "MARSHAL_DAEMON_ADDRESS";
-const ADDRESS_ENV_LEGACY: &str = "MYKO_ADDRESS";
-
 /// Publisher ticks (5s each) our own session may be absent from the roster before
 /// we conclude the registration was lost and re-SET. Two ticks (~10s) is long
 /// enough that a just-sent SET has propagated, short enough that a dropped one
 /// heals quickly instead of leaving the session write-blocked indefinitely.
 const ROSTER_MISS_TICKS: u32 = 2;
 
-/// Filename the shim reads from a per-user config dir when neither
-/// `MARSHAL_DAEMON_ADDRESS` nor `MYKO_ADDRESS` is set in the
-/// environment. The file contains a single line: the daemon URL.
-///
-/// Why: env-var propagation across shells (VS Code terminal, dev-channels
-/// plugin spawn, Git Bash, cmd.exe) is fragile — a user-level env var set
-/// after a parent process started isn't seen by that process or its
-/// children. A file at a fixed path the operator owns is read fresh on
-/// every shim startup, so it works regardless of how the shim was
-/// invoked.
-///
-/// Search order, first match wins:
-/// 1. Linux/macOS: `$XDG_CONFIG_HOME/marshal/daemon-address`, then
-///    `$HOME/.config/marshal/daemon-address`.
-/// 2. Windows: `%APPDATA%\marshal\daemon-address`, then
-///    `%PROGRAMDATA%\marshal\daemon-address`.
-const ADDRESS_FILE: &str = "daemon-address";
+fn codex_plugin() -> Result<std::process::Command> {
+    let sibling = std::env::current_exe()?
+        .with_file_name(format!("marshal-codex{}", std::env::consts::EXE_SUFFIX));
+    Ok(std::process::Command::new(if sibling.is_file() {
+        sibling
+    } else {
+        "marshal-codex".into()
+    }))
+}
 
 fn main() -> Result<()> {
     // Subcommands are dispatched BEFORE the async runtime is built so the
@@ -166,37 +144,26 @@ fn main() -> Result<()> {
             codex_setup::run(&rest)?;
             return Ok(());
         }
-        // Opt-in Codex launcher with real idle-session wakeups. It starts the
-        // managed Codex app-server, runs the local marshal bridge, then attaches
-        // the normal Codex TUI to that shared server. See `codex_bridge`.
+        // Existing shell aliases must preserve native Codex transport and remote control.
         Some("codex-run") => {
-            let rest: Vec<String> = argv.collect();
-            codex_bridge::run_codex(&rest)?;
-            return Ok(());
-        }
-        #[cfg(windows)]
-        Some("codex-server") => {
-            let rest: Vec<String> = argv.collect();
-            return codex_bridge::run_server_command(&rest);
-        }
-        // Long-lived local half of Codex live delivery. Normally started by
-        // `codex-run`; exposed as a subcommand so services and tests can run it
-        // independently.
-        Some("codex-bridge") => {
-            let rest: Vec<String> = argv.collect();
-            return tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("building tokio runtime")?
-                .block_on(codex_bridge::run(&rest));
-        }
-        Some("codex-presence-observer") => {
-            let rest: Vec<String> = argv.collect();
-            return tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("building observer runtime")?
-                .block_on(codex_bridge::observe_presence(&rest));
+            let mut cmd = if std::env::var_os("MARSHAL_LAUNCH_ID").is_some_and(|id| !id.is_empty())
+            {
+                let mut plugin = codex_plugin()?;
+                plugin.arg("managed-run");
+                plugin
+            } else {
+                std::process::Command::new(
+                    std::env::var_os("MARSHAL_CODEX_BIN").unwrap_or_else(|| "codex".into()),
+                )
+            };
+            cmd.args(argv);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                return Err(cmd.exec().into());
+            }
+            #[cfg(not(unix))]
+            std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
         Some(other) => {
             anyhow::bail!("unknown argument: {other} (try 'marshal-shim --help')");
@@ -237,9 +204,7 @@ Commands:
   grok-hook     Forward a Grok or Cursor hook:
                 grok-hook <session-start|session-end|pre-tool-use|post-tool-use|stop> [base-url]
   grok-setup    Wire Marshal into Grok and Cursor (grok-setup --help for options)
-  codex-run     Start local Codex with Marshal live delivery
-  codex-bridge  Run the Codex live-delivery bridge on its own (codex-run starts it)
-  codex-presence-observer  Observe one existing Linux runtime without waking it
+  codex-run     Compatibility entry for native Codex or a managed launch
 
 Options:
   --check        Print \"ok\" and exit (install smoke test)
@@ -1106,7 +1071,7 @@ fn emit_session_set(client: &MykoClient, session: &Session, current: &Arc<Mutex<
     let client = client.clone();
     let session = session.clone();
     tokio::spawn(async move {
-        match tools::await_command(result, std::time::Duration::from_secs(10)).await {
+        match await_command(result, std::time::Duration::from_secs(10)).await {
             Ok(()) => {}
             Err(error) if error == "Command handler not found: RegisterSession" => {
                 let current = current.lock().unwrap();
@@ -1137,88 +1102,6 @@ fn emit_session_del(client: &MykoClient, session: &Session) {
                 id: session.id.clone(),
             },
         );
-}
-
-/// Try each well-known per-user config path in order; return the first
-/// non-empty trimmed line from the first readable file. Trailing newlines
-/// and surrounding whitespace are stripped so an operator can `echo URL >
-/// daemon-address` without worrying about formatting.
-/// The daemon this shim connects to, in the order described in `main`:
-/// address file, then `MARSHAL_DAEMON_ADDRESS`, then `MYKO_ADDRESS`, then
-/// localhost. The Claude/Codex hook bridge derives its hook URL from the same
-/// answer.
-pub(crate) fn daemon_address() -> String {
-    first_daemon_address(
-        read_address_from_config_file(),
-        std::env::var(ADDRESS_ENV).ok(),
-        std::env::var(ADDRESS_ENV_LEGACY).ok(),
-    )
-}
-
-fn first_daemon_address(
-    file: Option<String>,
-    env: Option<String>,
-    legacy_env: Option<String>,
-) -> String {
-    file.or(env)
-        .or(legacy_env)
-        .unwrap_or_else(|| DEFAULT_DAEMON_ADDRESS.to_string())
-}
-
-pub(crate) fn read_address_from_config_file() -> Option<String> {
-    for path in config_file_candidates(ADDRESS_FILE) {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            let line = contents.lines().next().unwrap_or("").trim();
-            if !line.is_empty() {
-                log::info!(
-                    "[marshal-shim] daemon address from config file {}: {}",
-                    path.display(),
-                    line
-                );
-                return Some(line.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// The per-session config filename the shim mirrors its daemon-ASSIGNED
-/// nickname into.
-fn nickname_file_name(session_id: &str) -> String {
-    format!("nickname-{session_id}")
-}
-
-/// Read the daemon-assigned nickname the shim mirrored for `session_id` (first
-/// existing config-dir candidate). `None` → the caller (statusline) falls back
-/// to the deterministic `marshal_entities::nickname`. This is why the
-/// statusline shows the SAME handle peers address even when the daemon salted
-/// this session's nickname on a collision.
-pub(crate) fn read_assigned_nickname(session_id: &str) -> Option<String> {
-    for path in config_file_candidates(&nickname_file_name(session_id)) {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            let line = contents.lines().next().unwrap_or("").trim();
-            if !line.is_empty() {
-                return Some(line.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Mirror `nickname` for `session_id` to the first writable config-dir
-/// candidate. Best-effort: a failure just leaves the statusline on its
-/// deterministic fallback.
-fn write_assigned_nickname(session_id: &str, nickname: &str) {
-    let Some(path) = config_file_candidates(&nickname_file_name(session_id))
-        .into_iter()
-        .next()
-    else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&path, nickname);
 }
 
 fn health_file_name(session_id: &str) -> String {
@@ -1304,52 +1187,6 @@ pub(crate) fn read_channels(session_id: &str) -> Option<bool> {
         }
     }
     None
-}
-
-#[cfg(unix)]
-pub(crate) fn config_file_candidates(filename: &str) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        out.push(std::path::PathBuf::from(xdg).join("marshal").join(filename));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        out.push(
-            std::path::PathBuf::from(home)
-                .join(".config")
-                .join("marshal")
-                .join(filename),
-        );
-    }
-    out
-}
-
-#[cfg(windows)]
-pub(crate) fn config_file_candidates(filename: &str) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        out.push(
-            std::path::PathBuf::from(appdata)
-                .join("marshal")
-                .join(filename),
-        );
-    }
-    if let Some(pd) = std::env::var_os("PROGRAMDATA") {
-        out.push(std::path::PathBuf::from(pd).join("marshal").join(filename));
-    }
-    out
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn config_file_candidates(_filename: &str) -> Vec<std::path::PathBuf> {
-    Vec::new()
-}
-
-fn init_logging() {
-    let mut b = env_logger::Builder::from_default_env();
-    if std::env::var("RUST_LOG").is_err() {
-        b.filter_level(log::LevelFilter::Info);
-    }
-    b.target(env_logger::Target::Stderr).init();
 }
 
 /// Directory containing the repo's `HEAD` file for `cwd`: `<cwd>/.git` for a
