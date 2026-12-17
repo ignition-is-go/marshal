@@ -66,12 +66,20 @@ and resource reads using the calling thread's metadata, falling back to
 `asSession`. Hooks confirm output before the service acknowledges mail.
 If the service is down, hooks skip delivery and MCP is unavailable.
 
-The service watches Marshal sessions, messages and read receipts. It checks
-unread direct mail against its retained local threads. For an idle match it
-fetches the inbox, sends `turn/start` with untrusted context to that thread,
-and acknowledges the batch after successful completion. Busy threads can
-pick up mail through hooks. A private in-process backend with no attachable
-endpoint can only receive mail through hooks.
+The service holds a Marshal `/hook/wait` request for each eligible idle
+thread it retains. Peers see `wake: waiting` on the roster and
+`wake: expected` for an interrupt while the wait is held. The service
+checks that the thread is still idle, passes the leased batch to
+`turn/start` as untrusted context, and acknowledges it after successful
+completion. Busy threads use hooks. Queued messages wait for a prompt.
+A private in-process backend without an attachable endpoint can only
+receive mail through hooks.
+
+Set `MARSHAL_OPERATOR` in the service environment to the same identity
+used by your other agents. It defaults to your OS username. Under automatic
+intake, two agents in the same project with different operator identities
+can have their first direct message queued. Existing registrations keep
+their original operator until updated or expired.
 
 ## Running without a TUI
 

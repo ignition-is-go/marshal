@@ -267,24 +267,6 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Option<St
         .map(|reply| reply.body)
 }
 
-pub async fn take_inbox(
-    base: String,
-    session_id: marshal_entities::SessionId,
-) -> anyhow::Result<(String, Vec<String>)> {
-    tokio::task::spawn_blocking(move || {
-        let body = serde_json::json!({"session_id": session_id.0.as_ref()}).to_string();
-        let reply = http_post_why(
-            &base,
-            "/hook/inbox?ack=client",
-            &body,
-            Instant::now() + TIMEOUT,
-        )
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-        anyhow::Ok((reply.body, reply.ack_ids))
-    })
-    .await?
-}
-
 pub async fn acknowledge_inbox(
     base: String,
     session_id: marshal_entities::SessionId,
@@ -478,4 +460,42 @@ fn registration_body(session_id: &str, cwd: &str, agent_id: Option<&str>) -> Str
         body["levi_task"] = levi_task.into();
     }
     body.to_string()
+}
+
+/// A real held wait makes the daemon report wake=waiting to other agents.
+/// The daemon leases this batch until acknowledgement. Forward the batch
+/// directly to Codex, since a second inbox read would skip the leased IDs.
+/// Dropping this future closes the wait socket.
+pub async fn wait_for_interrupt(base: String, sid: String, cwd: String) -> anyhow::Result<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = base
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("invalid hook base"))?;
+    let path = format!(
+        "/hook/wait?ack=client&timeout=45&harness=codex&host={}&operator={}",
+        url_q(&short_host()),
+        url_q(&operator())
+    );
+    let body = serde_json::json!({"session_id":sid,"cwd":cwd}).to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::time::timeout(TIMEOUT, async {
+        let addr = if authority.contains("]:")
+            || (!authority.starts_with('[') && authority.contains(':'))
+        {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        let mut socket = tokio::net::TcpStream::connect(addr).await?;
+        socket.write_all(request.as_bytes()).await?;
+        std::io::Result::Ok(socket.take(crate::link::MAX_RESPONSE_BYTES as u64 + 1))
+    })
+    .await??;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(52), stream.read_to_end(&mut bytes)).await??;
+    let reply = crate::link::parse_response(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(reply)
 }

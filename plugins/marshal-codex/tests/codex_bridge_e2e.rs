@@ -11,7 +11,11 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use marshal_entities::{
+    DeliveryMode, GetAllWakeWatchers, LivePushStatus, SendMessage, WakeStatus, new_hook_session,
+};
 use marshal_entities::{GetAllMessageReads, GetAllSessions, Message, MessageId, SessionId};
+use myko::command::CommandHandler;
 use myko::prelude::EventPublishing as _;
 use myko::{command::CommandContext, request::RequestContext, server::MykoServerContext};
 use myko_server::{BlackholePersister, MykoServer};
@@ -230,6 +234,9 @@ async fn serve_app_server_connection(
             .await?;
     }
 
+    let mut busy = subscriber
+        .as_ref()
+        .is_some_and(|c| c.server.frontend.load(std::sync::atomic::Ordering::SeqCst));
     let mut wake = None;
     while let Some(frame) = websocket.next().await {
         let frame = frame?;
@@ -238,6 +245,17 @@ async fn serve_app_server_connection(
         };
         let request: Value = serde_json::from_str(text.as_ref())?;
         if request["method"] == "thread/loaded/list" {
+            if busy
+                && subscriber
+                    .as_ref()
+                    .is_some_and(|c| !c.server.frontend.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                busy = false;
+                let event = json!({"method":"turn/completed","params":{"threadId":"existing-b","turn":{"status":"completed"}}});
+                websocket
+                    .send(WebSocketMessage::Text(event.to_string().into()))
+                    .await?;
+            }
             websocket.send(WebSocketMessage::Text(json!({"id":request["id"],"result":{"data":owned_threads.iter().filter(|id| subscriber.as_ref().is_none_or(|client|client.server.loaded(id))).collect::<Vec<_>>(),"nextCursor":null}}).to_string().into())).await?;
             continue;
         }
@@ -261,7 +279,9 @@ async fn serve_app_server_connection(
                     .unwrap()
                     .insert(thread.to_owned());
             }
-            let status = if owned_threads.contains(thread)
+            let status = if busy && thread == "existing-b" {
+                "active"
+            } else if owned_threads.contains(thread)
                 && subscriber
                     .as_ref()
                     .is_none_or(|client| client.server.loaded(thread))
@@ -313,6 +333,7 @@ async fn serve_app_server_connection(
             assert_eq!(inbox["kind"], "untrusted");
             let content = inbox["value"].as_str().unwrap();
             assert!(content.contains("wake canary"));
+            assert!(!content.contains("deferred canary"));
             wake = Some((format!("turn-{thread}"), content.contains("failed-message")));
             accepted
                 .lock()
@@ -476,12 +497,32 @@ async fn standalone_service_wakes_after_last_frontend_exits_and_restores_after_r
             ));
         }
     });
+    let target = SessionId("existing-b".into());
+    // An earlier registration via HTTP MCP can stamp a client id on a
+    // hook-owned row without ever enabling a live channel.
+    let mut prior = new_hook_session(
+        target.clone(),
+        "/wake-canary/existing-b".into(),
+        chrono::Utc::now().timestamp_millis(),
+    );
+    prior.client_id = Some(myko::entities::client::ClientId("old-transport".into()));
+    internal_context(&cell.ctx).emit_set(&prior).unwrap();
+    let mut peer = new_hook_session(
+        SessionId("same-project-peer".into()),
+        "/wake-canary/existing-b".into(),
+        chrono::Utc::now().timestamp_millis(),
+    );
+    peer.operator = Some("operator@example.test".into());
+    internal_context(&cell.ctx).emit_set(&peer).unwrap();
     let spawn = || {
         let child = Command::new(SERVICE)
             .arg("serve")
             .env("CODEX_HOME", temp.path())
             .env("MARSHAL_BASE_URL", &hooks.base_url)
             .env("MARSHAL_HOST", TEST_HOST)
+            .env("USER", "old-login")
+            .env("MARSHAL_OPERATOR", "operator@example.test")
+            .env_remove("MARSHAL_INTAKE")
             .env_remove("MARSHAL_CODEX_APP_SERVER_ENDPOINT")
             .env_remove("MARSHAL_CODEX_APP_SERVER_SOCKET")
             .env_remove("MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE")
@@ -493,7 +534,7 @@ async fn standalone_service_wakes_after_last_frontend_exits_and_restores_after_r
         BridgeProcess { child: Some(child) }
     };
     let mut service = spawn();
-    wait_for_sessions(&cell.ctx, &["existing-a", "existing-b"]).await;
+    wait_for_sessions(&cell.ctx, &["existing-a"]).await;
     tokio::time::timeout(WAIT, exercise_adapters(temp.path(), &cell.ctx))
         .await
         .unwrap();
@@ -501,6 +542,23 @@ async fn standalone_service_wakes_after_last_frontend_exits_and_restores_after_r
         runtime.retained.lock().unwrap().len() == 2
     })
     .await;
+    // The service attached while B was running a turn. A waits immediately,
+    // and B must begin waiting on turn/completed without another resume.
+    wait_until("idle sibling is waiting", WAIT, || {
+        internal_context(&cell.ctx)
+            .exec_query(GetAllWakeWatchers {})
+            .unwrap()
+            .iter()
+            .any(|w| w.id.0.as_ref() == "existing-a")
+    })
+    .await;
+    assert!(
+        !internal_context(&cell.ctx)
+            .exec_query(GetAllWakeWatchers {})
+            .unwrap()
+            .iter()
+            .any(|w| w.id.0 == target.0)
+    );
     runtime
         .frontend
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -514,12 +572,50 @@ async fn standalone_service_wakes_after_last_frontend_exits_and_restores_after_r
             == 2
     })
     .await;
-    emit_message(&cell.ctx, "standalone-message", "existing-b");
+    wait_until(
+        "service holds a wait with the configured operator",
+        WAIT,
+        || {
+            let ctx = internal_context(&cell.ctx);
+            let sessions = ctx.exec_query(GetAllSessions {}).unwrap();
+            let watchers = ctx.exec_query(GetAllWakeWatchers {}).unwrap();
+            sessions.iter().any(|s| {
+                s.id == target
+                    && s.client_id.is_some()
+                    && s.operator == peer.operator
+                    && marshal_entities::wake_state(
+                        s,
+                        &watchers,
+                        chrono::Utc::now().timestamp_millis(),
+                    ) == marshal_entities::WakeState::Waiting
+            })
+        },
+    )
+    .await;
+    let send = |delivery, body: &str| {
+        SendMessage {
+            to_session_id: target.clone(),
+            as_session: Some(peer.id.clone()),
+            delivery,
+            body: body.into(),
+            response_required: false,
+            thread_id: None,
+            reply_to: None,
+        }
+        .execute(internal_context(&cell.ctx))
+        .unwrap()
+    };
+    let queued = send(DeliveryMode::Queue, "deferred canary");
+    assert_eq!(queued.live_push, LivePushStatus::Deferred);
+    let live = send(DeliveryMode::Interrupt, "wake canary interrupt");
+    assert_eq!(live.wake, WakeStatus::Expected);
+
     wait_until("standalone delivery acknowledged", WAIT, || {
-        is_read(&cell.ctx, "standalone-message", "existing-b")
+        is_read(&cell.ctx, &live.message_id.0, "existing-b")
     })
     .await;
     assert_eq!(*accepted.lock().unwrap(), ["existing-b"]);
+    assert!(!is_read(&cell.ctx, &queued.message_id.0, "existing-b"));
     service.stop();
     wait_until("all threads unloaded", WAIT, || {
         runtime.retained.lock().unwrap().is_empty()

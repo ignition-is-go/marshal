@@ -10,12 +10,14 @@ pub(super) struct Service {
     remembered: HashSet<String>,
     requested: HashSet<String>,
     active: tokio::sync::watch::Sender<HashSet<String>>,
+    idle: tokio::sync::watch::Sender<HashSet<String>>,
 }
 
 impl Service {
     pub(super) fn new(
         args: &BridgeArgs,
         active: tokio::sync::watch::Sender<HashSet<String>>,
+        idle: tokio::sync::watch::Sender<HashSet<String>>,
     ) -> Result<Self> {
         let home = crate::codex_setup::codex_home(None)?;
         let key = Sha256::digest(format!("{}\n{}", args.app_server, args.daemon));
@@ -36,6 +38,7 @@ impl Service {
             remembered,
             requested: args.retain.clone(),
             active,
+            idle,
         })
     }
 
@@ -55,6 +58,7 @@ impl Service {
         loop {
             let result = self.connect(&base).await;
             self.active.send_replace(HashSet::new());
+            self.idle.send_replace(HashSet::new());
             if let Err(error) = result {
                 log::warn!("Codex subscription disconnected, retrying: {error:#}");
             }
@@ -89,6 +93,7 @@ impl Service {
         }
         let mut id = 10;
         let mut subscribed = HashSet::new();
+        let mut idle = HashSet::new();
         let mut pending = HashMap::new();
 
         let mut poll = tokio::time::interval(Duration::from_secs(5));
@@ -104,7 +109,7 @@ impl Service {
                     WebSocketMessage::Close(_) => anyhow::bail!("Codex closed the connection"),
                     WebSocketMessage::Text(text) => {
                         let event: Value = serde_json::from_str(&text)?;
-                        if !matches!(event["method"].as_str(), Some("thread/started" | "thread/closed" | "thread/archived")) {
+                        if !matches!(event["method"].as_str(), Some("thread/started" | "thread/closed" | "thread/archived" | "thread/status/changed" | "turn/started" | "turn/completed")) {
                             continue;
                         }
                         events.push(event);
@@ -124,7 +129,8 @@ impl Service {
                         if subscribed.contains(&thread) { continue; }
                         let result = subscribe(&mut socket, &thread, &mut id, &mut events).await;
                         match result {
-                            Ok(Some(registration)) => {
+                            Ok(Some((registration,is_idle))) => {
+                                if is_idle {idle.insert(thread.clone());}else{idle.remove(&thread);}
                                 log::info!("Retaining Codex thread {thread}");
                                 self.requested.remove(&thread);
                                 dirty |= self.remembered.insert(thread.clone());
@@ -155,6 +161,22 @@ impl Service {
             }
             for event in events {
                 let method = event["method"].as_str();
+                if let Some(id) = event["params"]["threadId"].as_str() {
+                    match method {
+                        Some("thread/status/changed")
+                            if event["params"]["status"]["type"] == "idle" =>
+                        {
+                            idle.insert(id.to_owned());
+                        }
+                        Some("thread/status/changed" | "turn/started") => {
+                            idle.remove(id);
+                        }
+                        Some("turn/completed") => {
+                            idle.insert(id.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
                 if matches!(method, Some("thread/archived" | "thread/closed"))
                     && let Some(thread) = event["params"]["threadId"].as_str()
                 {
@@ -173,6 +195,14 @@ impl Service {
                     poll.reset_immediately();
                 }
             }
+            idle.retain(|thread| subscribed.contains(thread));
+            self.idle.send_if_modified(|current| {
+                if *current == idle {
+                    return false;
+                }
+                current.clone_from(&idle);
+                true
+            });
             self.active.send_if_modified(|current| {
                 if *current == subscribed {
                     return false;
@@ -189,7 +219,7 @@ async fn subscribe<S>(
     thread: &str,
     id: &mut i64,
     events: &mut Vec<Value>,
-) -> Result<Option<ThreadRegistration>>
+) -> Result<Option<(ThreadRegistration, bool)>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -216,7 +246,9 @@ where
                 value["status"]["type"] != "notLoaded",
                 "Codex did not load {thread}"
             );
-            return Ok(thread_value_registration(value));
+            return Ok(
+                thread_value_registration(value).map(|r| (r, value["status"]["type"] == "idle"))
+            );
         }
     }
     unreachable!()

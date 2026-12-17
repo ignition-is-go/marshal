@@ -2,12 +2,11 @@
 //! lifecycle decisions stay with Codex.
 mod presence;
 mod service;
+use crate::link::Reply;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use hyphae::Gettable;
-use marshal_entities::{
-    GetAllMessageReads, GetAllMessages, GetAllSessions, Message, MessageRead, Session, SessionId,
-};
+use marshal_entities::{GetAllSessions, Session, SessionId, SessionIntake};
 use myko::client::{ConnectionStatus, MykoClient};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -299,11 +298,11 @@ pub async fn run(argv: &[String]) -> Result<()> {
     crate::codex_setup::validate_hook_base(&hook_base)?;
 
     let (active, subscriptions) = tokio::sync::watch::channel(HashSet::new());
-    let service = service::Service::new(&args, active)?;
+    let (idle_tx, idle) = tokio::sync::watch::channel(HashSet::new());
+    let service = service::Service::new(&args, active, idle_tx)?;
     let client = Arc::new(MykoClient::new());
     let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
-    let messages = client.watch_query::<GetAllMessages>(GetAllMessages {});
-    let reads = client.watch_query::<GetAllMessageReads>(GetAllMessageReads {});
+    let mut waits = HashMap::<SessionId, tokio::task::JoinHandle<Result<Reply>>>::new();
     client.set_address(Some(args.daemon.clone()));
 
     let ipc = crate::ipc::listen(client.clone(), hook_base.clone()).await?;
@@ -335,7 +334,9 @@ pub async fn run(argv: &[String]) -> Result<()> {
                 let (session_id, result) = delivery.context("Codex delivery worker stopped")?;
                 in_flight.remove(&session_id);
                 if let Err(error) = result {
-                    log::debug!("[marshal-codex] thread={} mail remains unread: {error:#}", session_id.0);
+                    log::warn!("[marshal-codex] thread={} mail remains unread: {error:#}", session_id.0);
+                } else {
+                    cooldowns.remove(&session_id);
                 }
                 continue;
             }
@@ -361,27 +362,72 @@ pub async fn run(argv: &[String]) -> Result<()> {
             }
         }
 
-        let message_snapshot = messages.get();
-        let read_snapshot = reads.get();
-        let candidates = unread_local_codex_sessions(
-            &session_snapshot,
-            &message_snapshot,
-            &read_snapshot,
-            &local_host,
-        );
+        let eligible = {
+            let retained = subscriptions.borrow();
+            session_snapshot
+                .iter()
+                .filter(|session| {
+                    retained.contains(session.id.0.as_ref())
+                        // Registration may leave a transport client ID on a
+                        // managed Codex row. Only a live channel competes with
+                        // the wake path for a thread retained by this server.
+                        && (session.client_id.is_none()
+                            || (session.managed_presence && session.pid == 0 && session.channels_enabled != Some(true)))
+                        && session
+                            .host
+                            .as_ref()
+                            .is_some_and(|host| host.name == local_host)
+                        && !matches!(
+                            session.effective_intake(),
+                            SessionIntake::InboxOnly | SessionIntake::Dnd
+                        )
+                })
+                .map(|s| (s.id.clone(), s))
+                .collect::<HashMap<_, _>>()
+        };
+        waits.retain(|id, task| {
+            if eligible.contains_key(id) && idle.borrow().contains(id.0.as_ref()) {
+                true
+            } else {
+                task.abort();
+                false
+            }
+        });
         retain_active_cooldowns(&mut cooldowns, now);
-
-        for session_id in candidates {
-            if !subscriptions.borrow().contains(session_id.0.as_ref()) {
+        for (session_id, session) in eligible {
+            if in_flight.contains(&session_id) || cooldowns.contains_key(&session_id) {
                 continue;
             }
-            if in_flight.contains(&session_id)
-                || cooldowns.get(&session_id).is_some_and(|until| *until > now)
-            {
+            if !idle.borrow().contains(session_id.0.as_ref()) {
                 continue;
             }
-
-            match start_thread(&args.app_server, &session_id, Some(&hook_base)).await {
+            let batch = if let Some(wait) = waits.get(&session_id) {
+                if !wait.is_finished() {
+                    continue;
+                }
+                match waits.remove(&session_id).unwrap().await? {
+                    Ok(reply) if !reply.ack_ids.is_empty() && !reply.body.trim().is_empty() => {
+                        reply
+                    }
+                    Ok(_) => continue,
+                    Err(error) => {
+                        log::warn!("Marshal wait failed for {}: {error:#}", session_id.0);
+                        cooldowns.insert(session_id, now + RETRY_COOLDOWN);
+                        continue;
+                    }
+                }
+            } else {
+                waits.insert(
+                    session_id.clone(),
+                    tokio::spawn(crate::codex_hook::wait_for_interrupt(
+                        hook_base.clone(),
+                        session_id.0.to_string(),
+                        session.cwd.clone(),
+                    )),
+                );
+                continue;
+            };
+            match start_thread(&args.app_server, &session_id, Some(batch)).await {
                 Ok(Some(Wake {
                     turn_id,
                     completion,
@@ -416,7 +462,7 @@ pub async fn run(argv: &[String]) -> Result<()> {
                     // hooks usually consume the inbox first. Missing threads
                     // are also harmless—this host may have a plain, non-shared
                     // Codex session on its roster.
-                    log::debug!(
+                    log::warn!(
                         "[marshal-codex] thread={} not woken: {error:#}",
                         session_id.0
                     );
@@ -428,7 +474,7 @@ pub async fn run(argv: &[String]) -> Result<()> {
 
     registration_task.abort();
     // Keep the client and watched cells live until the loop exits.
-    drop((reads, messages, sessions, client));
+    drop((sessions, client));
     Ok(())
 }
 
@@ -718,43 +764,6 @@ fn closed_thread_id(message: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// Direct, unread, hook-owned sessions on this host. Hook-owned Codex sessions
-/// have no WS `client_id`; Claude shims do. The app-server itself is the final
-/// authority: a plain Codex thread is not present there and the wake request
-/// simply fails while its durable inbox remains untouched.
-fn unread_local_codex_sessions(
-    sessions: &[Arc<Session>],
-    messages: &[Arc<Message>],
-    reads: &[Arc<MessageRead>],
-    local_host: &str,
-) -> HashSet<SessionId> {
-    let local_hook_sessions: HashSet<SessionId> = sessions
-        .iter()
-        .filter(|session| {
-            session.client_id.is_none()
-                && session
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| host.name == local_host)
-        })
-        .map(|session| session.id.clone())
-        .collect();
-    let read_pairs: HashSet<(&str, &str)> = reads
-        .iter()
-        .map(|read| (read.message_id.0.as_ref(), read.session_id.0.as_ref()))
-        .collect();
-
-    messages
-        .iter()
-        .filter_map(|message| {
-            let recipient = message.to_session_id.as_ref()?;
-            (local_hook_sessions.contains(recipient)
-                && !read_pairs.contains(&(message.id.0.as_ref(), recipient.0.as_ref())))
-            .then(|| recipient.clone())
-        })
-        .collect()
-}
-
 struct Wake {
     turn_id: String,
     completion: futures_util::future::BoxFuture<'static, Result<()>>,
@@ -764,16 +773,14 @@ struct Wake {
 async fn start_thread(
     app_server: &AppServerEndpoint,
     session_id: &SessionId,
-    hook_base: Option<&str>,
+    batch: Option<Reply>,
 ) -> Result<Option<Wake>> {
     match app_server {
         AppServerEndpoint::WebSocket(endpoint) => {
             let websocket = connect_tcp_app_server(endpoint).await?;
-            initialize_and_start(websocket, session_id, hook_base).await
+            initialize_and_start(websocket, session_id, batch).await
         }
-        AppServerEndpoint::Unix(socket) => {
-            start_thread_over_unix(socket, session_id, hook_base).await
-        }
+        AppServerEndpoint::Unix(socket) => start_thread_over_unix(socket, session_id, batch).await,
     }
 }
 
@@ -781,17 +788,17 @@ async fn start_thread(
 async fn start_thread_over_unix(
     socket: &Path,
     session_id: &SessionId,
-    hook_base: Option<&str>,
+    batch: Option<Reply>,
 ) -> Result<Option<Wake>> {
     let websocket = connect_unix_app_server(socket).await?;
-    initialize_and_start(websocket, session_id, hook_base).await
+    initialize_and_start(websocket, session_id, batch).await
 }
 
 #[cfg(not(unix))]
 async fn start_thread_over_unix(
     _socket: &Path,
     _session_id: &SessionId,
-    _hook_base: Option<&str>,
+    _batch: Option<Reply>,
 ) -> Result<Option<Wake>> {
     anyhow::bail!("Unix-domain-socket app-server endpoints are unavailable on this platform")
 }
@@ -799,13 +806,13 @@ async fn start_thread_over_unix(
 async fn initialize_and_start<S>(
     mut websocket: WebSocketStream<S>,
     session_id: &SessionId,
-    hook_base: Option<&str>,
+    batch: Option<Reply>,
 ) -> Result<Option<Wake>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     initialize_app_server(&mut websocket).await?;
-    let (context, message_ids) = if let Some(base) = hook_base {
+    let (context, message_ids) = if let Some(batch) = batch {
         write_rpc(
             &mut websocket,
             &json!({
@@ -822,8 +829,7 @@ where
             return Ok(None);
         }
 
-        let (inbox, ids) =
-            crate::codex_hook::take_inbox(base.to_owned(), session_id.clone()).await?;
+        let (inbox, ids) = (batch.body, batch.ack_ids);
         if inbox.trim().is_empty() || ids.is_empty() {
             return Ok(None);
         }
