@@ -2,7 +2,7 @@
 Description=Marshal live delivery for the current user's Codex app-server
 
 [Service]
-ExecStart=%h/.local/bin/marshal-codex
+ExecStart=%h/.local/bin/marshal-codex serve
 Restart=on-failure
 RestartSec=5
 

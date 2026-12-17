@@ -2443,6 +2443,7 @@ version = "0.69.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "env_logger",
  "futures-util",
  "gethostname",
  "hyphae",
@@ -2450,18 +2451,17 @@ dependencies = [
  "log",
  "marshal-daemon",
  "marshal-entities",
- "marshal-shim",
  "myko",
  "myko-server",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
- "tmux-session",
  "tokio",
  "tokio-tungstenite",
+ "toml_edit",
  "uuid",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2576,6 +2576,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "tempfile",
+ "tmux-session",
  "tokio",
  "tokio-tungstenite",
  "toml_edit",

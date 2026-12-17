@@ -119,9 +119,11 @@ jobs:
           path: ${{ runner.temp }}/native-tmux-processes
           if-no-files-found: ignore
           retention-days: 7
+      - name: Test standalone Codex delivery and reversible setup
+        run: cargo test --locked -p marshal-codex
       - name: Test native embedding-agent registration and reconnect
         run: |
-          cargo build -p marshal-daemon -p marshal-shim -p marshal-codex --bins
+          cargo build -p marshal-daemon -p marshal-shim --bins
           target_dir=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           test -x "$target_dir/debug/marshal-daemon"
           test -x "$target_dir/debug/marshal-shim"
@@ -249,8 +251,10 @@ jobs:
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
           sudo apt-get install -y -o Acquire::Retries=3 build-essential pkg-config mingw-w64
+      - name: Cross-compile the Windows Codex service
+        run: cargo check -p marshal-codex --target x86_64-pc-windows-gnu
       - name: Cross-compile the Windows shim
-        run: cargo check -p marshal-shim -p marshal-codex --target x86_64-pc-windows-gnu
+        run: cargo check -p marshal-shim --target x86_64-pc-windows-gnu
 
       - name: Report runner resources
         if: always()
@@ -305,8 +309,10 @@ jobs:
       - name: Test Windows isolation recipe offline
         shell: pwsh
         run: ./scripts/ci/test_windows_isolation.ps1
+      - name: Test standalone Codex integration on Windows
+        run: cargo test --locked -p marshal-codex
       - name: Run native Windows Codex wake canary
-        run: cargo test -p marshal-shim -p marshal-codex -- --nocapture
+        run: cargo test -p marshal-shim -- --nocapture
 
       - name: Report runner resources
         if: always()

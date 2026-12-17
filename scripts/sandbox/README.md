@@ -25,7 +25,7 @@ into Zoo. Report what changed, what held, and what the run did not exercise.
 Build the version you want to evaluate:
 
 ```sh
-cargo build -p marshal-daemon -p marshal-shim -p marshal-codex
+cargo build -p marshal-daemon -p marshal-shim
 ```
 
 Run from this directory or the repository root. Use the actual binary paths

@@ -169,12 +169,12 @@ pub fn new_agent_id() -> String {
 }
 
 /// The command a harness starts with. It takes no flags: the agent starts in
-/// the harness's default permission mode. Managed Codex launches use the plugin,
+/// the harness's default permission mode. Codex goes through `codex-run`,
 /// which gives an idle Codex thread live wakes.
 pub fn harness_argv(harness: &str) -> Result<Vec<String>> {
     match harness {
         "claude" => Ok(vec!["claude".into()]),
-        "codex" => Ok(vec!["marshal-codex".into(), "managed-run".into()]),
+        "codex" => Ok(vec!["marshal-shim".into(), "codex-run".into()]),
         other => bail!("unknown harness {other:?}: marshal-launch starts claude or codex"),
     }
 }
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(harness_argv("claude").unwrap(), ["claude"]);
         assert_eq!(
             harness_argv("codex").unwrap(),
-            ["marshal-codex", "managed-run"]
+            ["marshal-shim", "codex-run"]
         );
         assert!(harness_argv("bash").is_err());
     }

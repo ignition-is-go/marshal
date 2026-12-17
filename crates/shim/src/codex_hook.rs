@@ -697,7 +697,7 @@ fn wrap_long_lines(text: &str, max: usize) -> String {
 /// context. The long-lived bridge calls this from `thread/started`, before the
 /// first prompt; normal lifecycle hooks remain responsible for context
 /// injection and inbox acknowledgement.
-pub fn register_session(
+pub(crate) fn register_session(
     base: &str,
     session_id: &str,
     cwd: &str,
@@ -722,7 +722,7 @@ pub fn register_session(
 /// Resolve the hook listener used by a bridge that already resolved its daemon
 /// WebSocket address. `MARSHAL_BASE_URL` remains the explicit override for
 /// non-standard hook ports.
-pub fn registration_base(daemon: &str) -> String {
+pub(crate) fn registration_base(daemon: &str) -> String {
     if let Ok(base) = std::env::var("MARSHAL_BASE_URL")
         && !base.is_empty()
     {
@@ -777,7 +777,7 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Option<St
         .map(|reply| reply.body)
 }
 
-pub async fn take_inbox(
+pub(crate) async fn take_inbox(
     base: String,
     session_id: marshal_entities::SessionId,
 ) -> anyhow::Result<(String, Vec<String>)> {
@@ -795,7 +795,7 @@ pub async fn take_inbox(
     .await?
 }
 
-pub async fn acknowledge_inbox(
+pub(crate) async fn acknowledge_inbox(
     base: String,
     session_id: marshal_entities::SessionId,
     message_ids: Vec<String>,
@@ -889,7 +889,7 @@ fn short_host() -> String {
         .unwrap_or_else(|| "codex".to_string())
 }
 
-pub fn operator() -> String {
+pub(crate) fn operator() -> String {
     std::env::var("MARSHAL_OPERATOR")
         .or_else(|_| std::env::var("USER"))
         .or_else(|_| std::env::var("USERNAME"))
@@ -914,26 +914,26 @@ fn url_q(s: &str) -> String {
     out
 }
 
-pub fn agent_id_from_env() -> Option<String> {
+pub(crate) fn agent_id_from_env() -> Option<String> {
     std::env::var("MARSHAL_AGENT_ID").ok().and_then(|value| {
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     })
 }
 
-pub fn intake_from_env() -> Option<marshal_entities::SessionIntake> {
+pub(crate) fn intake_from_env() -> Option<marshal_entities::SessionIntake> {
     std::env::var("MARSHAL_INTAKE")
         .ok()
         .and_then(|value| marshal_entities::SessionIntake::parse(&value))
 }
 
-pub fn session_url_from_env() -> Option<String> {
+pub(crate) fn session_url_from_env() -> Option<String> {
     std::env::var("MARSHAL_SESSION_URL")
         .ok()
         .and_then(|v| marshal_entities::validate_session_url(&v).ok())
 }
 
-pub fn levi_task_from_env() -> Option<String> {
+pub(crate) fn levi_task_from_env() -> Option<String> {
     std::env::var("MARSHAL_LEVI_TASK")
         .ok()
         .and_then(|v| marshal_entities::validate_levi_task(&v).ok())

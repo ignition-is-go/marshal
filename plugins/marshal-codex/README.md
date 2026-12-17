@@ -1,18 +1,40 @@
 # Marshal for Codex
 
-Run one `marshal-codex` process per Codex app-server. The service connects to
+Run one `marshal-codex serve` process per Codex home. The service connects to
 the existing server as another client. Codex owns the server, its frontends
 and Remote Control. You can start or stop delivery independently of them.
 
-Install both binaries from the repository root and wire the hooks and MCP
-server once. Substitute your Marshal daemon address.
+## Installation
+
+Build the standalone binary from the repository root. The crate compiles
+the workspace's shared MCP handlers directly. The shim executable isn't
+required. Substitute the address of your Marshal daemon.
 
 ```sh
-cargo install --locked --path crates/shim --root "$HOME/.local"
 cargo install --locked --path plugins/marshal-codex --root "$HOME/.local"
-~/.local/bin/marshal-client codex-setup --daemon ws://marshal-host:6155
-~/.local/bin/marshal-codex
+~/.local/bin/marshal-codex setup --daemon ws://marshal-host:6155
+~/.local/bin/marshal-codex serve
 ```
+
+Setup records this executable's absolute path in `$CODEX_HOME/config.toml`,
+configures MCP and trusts the five generated hook commands. It leaves
+`AGENTS.md`, shell aliases and installed binaries alone. Start the service
+before opening Codex and reload Codex after changing configuration.
+Use `marshal-codex doctor` to check local service connectivity. This probe
+doesn't check either upstream connection.
+
+### Switching an existing installation
+
+The Codex commands in `marshal-shim` are deprecated. Setup refuses to
+replace a shim-managed block unless you run `marshal-codex setup --replace-shim`.
+This inherits the daemon address and saves the previous block inside the
+new one. Unmanaged conflicts cause setup to stop without writing.
+Disable the legacy Codex bridge or shell wrapper for this home before
+starting the service. Keep other harnesses and installations as they are.
+To roll back, stop the service, run `marshal-codex uninstall` and re-enable
+any wrapper you disabled. Uninstall restores the saved block.
+
+### Running as a user service
 
 For a Linux user service, replace the last command with the following steps.
 
@@ -35,12 +57,21 @@ an explicitly exposed server. Authenticated servers can supply
 `MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE` with an endpoint and token.
 On Windows the service also checks the Remote Control connection file.
 
-Remove shell wrappers that force `codex --remote` or start a separate server.
-Open Codex normally. A direct message to an idle loaded thread should start
-one turn in that same conversation. A frontend with a private in-process
-backend has no attachable socket and still receives mail through hooks.
-See the [delivery protocol](../../docs/codex-live-delivery.md) for managed
-tmux launches and diagnostics.
+## Message routing
+
+Codex starts `marshal-codex mcp` for stdio and `marshal-codex hook EVENT`
+at session, prompt and tool boundaries. Both forward to the service through
+a local Unix socket or Windows named pipe. The service handles tool calls
+and resource reads using the calling thread's metadata, falling back to
+`asSession`. Hooks confirm output before the service acknowledges mail.
+If the service is down, hooks skip delivery and MCP is unavailable.
+
+The service watches Marshal sessions, messages and read receipts. It checks
+unread direct mail against its retained local threads. For an idle match it
+fetches the inbox, sends `turn/start` with untrusted context to that thread,
+and acknowledges the batch after successful completion. Busy threads can
+pick up mail through hooks. A private in-process backend with no attachable
+endpoint can only receive mail through hooks.
 
 ## Running without a TUI
 
@@ -51,7 +82,7 @@ To also attach a saved thread that is already unloaded, start the service
 with its thread ID. Repeat the flag for additional threads.
 
 ```sh
-marshal-codex --retain THREAD_ID
+marshal-codex serve --retain THREAD_ID
 ```
 
 The service remembers successfully subscribed IDs in

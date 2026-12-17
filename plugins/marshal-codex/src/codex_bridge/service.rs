@@ -90,7 +90,7 @@ impl Service {
         let mut id = 10;
         let mut subscribed = HashSet::new();
         let mut pending = HashMap::new();
-        let mut decorations = HashMap::new();
+
         let mut poll = tokio::time::interval(Duration::from_secs(5));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -144,7 +144,12 @@ impl Service {
                     }
                     if dirty { self.persist()?; }
                     for thread in pending.keys().cloned().collect::<Vec<_>>() {
-                        try_pending_registration(base, &mut pending, &mut decorations, &thread, &None).await;
+                        let registration = pending[&thread].clone();
+                        let url = base.to_owned();
+                        let registered = tokio::task::spawn_blocking(move || {
+                            crate::codex_hook::register_session(&url, &registration.thread_id, &registration.cwd, None)
+                        }).await?;
+                        if registered.is_some() { pending.remove(&thread); }
                     }
                 }
             }

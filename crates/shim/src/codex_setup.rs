@@ -58,7 +58,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             daemon.is_none() && !no_install,
             "--reload-mcp only accepts --codex-home"
         );
-        if reload_mcp_for_home(&home)? {
+        if crate::codex_bridge::reload_mcp_for_home(&home)? {
             println!("Requested MCP refresh on the running Codex app-server.");
         } else {
             println!("No supported shared Codex app-server is running for this home.");
@@ -113,7 +113,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // SessionEnd removes the roster row; the other three surface the inbox —
     // UserPromptSubmit on a user prompt, and
     // the two tool-use hooks between tool calls so an actively-working agent picks
-    // up peer messages mid-task. `marshal-codex` adds true idle-turn wakeups through
+    // up peer messages mid-task. `codex-run` adds true idle-turn wakeups through
     // the shared app-server; these hooks remain the durable injection/ack path.
     let hooks = hook_commands(exe, &hook_base, cfg!(windows));
     let block =
@@ -138,7 +138,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     println!();
     if mcp_changed {
         use anyhow::Context;
-        if reload_mcp_for_home(&home).context(
+        if crate::codex_bridge::reload_mcp_for_home(&home).context(
             "Codex configuration was saved, but MCP reload failed. Retry with codex-setup --reload-mcp",
         )? {
             println!("Requested MCP refresh on the running Codex app-server.");
@@ -148,7 +148,19 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     if !no_install {
         println!("Open a new PowerShell window to pick up the updated PATH.");
     }
-    println!("Run marshal-codex once per app-server for idle delivery, then use Codex normally.");
+    let launcher = if cfg!(windows) {
+        format!("& '{}'", exe.replace('\'', "''"))
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    println!("Launch Codex through Marshal to receive messages while idle.");
+    println!("  {launcher} codex-run");
+    println!(
+        "To resume your most recent conversation, exit its current TUI and run the following command."
+    );
+    println!("  {launcher} codex-run resume --last");
+    println!();
+    println!("Plain `codex` receives messages at prompt and tool boundaries.");
     println!(
         "Setup pre-trusts the Marshal hooks. If Codex reports them as untrusted,\n\
          rerun codex-setup or trust the Marshal hooks in Codex's hook settings."
@@ -156,30 +168,132 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) use marshal_shim::codex_config::*;
-
-fn reload_mcp_for_home(home: &Path) -> anyhow::Result<bool> {
-    #[cfg(unix)]
-    if !home
-        .join("app-server-control/app-server-control.sock")
-        .try_exists()?
-    {
-        return Ok(false);
+/// `$CODEX_HOME`, else the platform default (`~/.codex`, `%USERPROFILE%\.codex`).
+pub(crate) fn codex_home(override_: Option<String>) -> anyhow::Result<PathBuf> {
+    if let Some(h) = override_ {
+        return Ok(PathBuf::from(h));
     }
-    let result = crate::codex_plugin()?.arg("reload-mcp").arg(home).output();
-    let output = match result {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("Install marshal-codex for live MCP reload or restart Codex.");
-            return Ok(false);
-        }
-        result => result?,
+    if let Some(h) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(h));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("cannot locate home dir (set HOME or --codex-home)"))?;
+    Ok(PathBuf::from(home).join(".codex"))
+}
+
+pub(crate) fn validate_hook_base(base: &str) -> anyhow::Result<()> {
+    let valid = base.strip_prefix("http://").is_some_and(|authority| {
+        !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_:[]".contains(&byte))
+    });
+    anyhow::ensure!(valid, "the Marshal hook URL must be http://HOST[:PORT]");
+    Ok(())
+}
+
+pub(crate) fn configured_daemon() -> anyhow::Result<Option<String>> {
+    daemon_from_codex_config(&codex_home(None)?.join("config.toml"))
+}
+
+fn daemon_from_codex_config(path: &Path) -> anyhow::Result<Option<String>> {
+    let config = match std::fs::read_to_string(path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
+    let wiring = parse_wiring(&config)?;
+    Ok(wiring.mcp_servers["marshal"]["env"][crate::ADDRESS_ENV]
+        .as_str()
+        .filter(|address| !address.trim().is_empty())
+        .map(str::to_owned))
+}
+
+pub(crate) fn check_launch_wiring(daemon: &str, hook_base: &str) -> anyhow::Result<()> {
+    validate_hook_base(hook_base)?;
+    let path = codex_home(None)?.join("config.toml");
+    let config = std::fs::read_to_string(&path)?;
+    check_managed_wiring(&config, daemon, hook_base).map_err(|error| {
+        anyhow::anyhow!(
+            "{error} in {}; rerun marshal-shim codex-setup for this daemon before launching Codex",
+            path.display()
+        )
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct Wiring {
+    #[serde(default)]
+    mcp_servers: serde_json::Value,
+    #[serde(default)]
+    hooks: serde_json::Value,
+}
+
+fn parse_wiring(config: &str) -> anyhow::Result<Wiring> {
+    toml_edit::de::from_str(config)
+        .map_err(|error| anyhow::anyhow!("invalid Codex configuration: {error}"))
+}
+
+fn check_managed_wiring(config: &str, daemon: &str, hook_base: &str) -> anyhow::Result<()> {
+    let wiring = parse_wiring(config)?;
+    let mcp = &wiring.mcp_servers["marshal"];
     anyhow::ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        mcp["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            && mcp["enabled"].as_bool() != Some(false),
+        "missing or disabled Marshal MCP server"
     );
-    Ok(output.stdout == b"reloaded\n")
+    let configured_daemon = mcp["env"]["MARSHAL_DAEMON_ADDRESS"].as_str();
+    anyhow::ensure!(
+        configured_daemon.map(|address| address.trim_end_matches('/'))
+            == Some(daemon.trim_end_matches('/')),
+        "the Marshal MCP server is configured for a different WebSocket endpoint"
+    );
+
+    let events = [
+        ("SessionStart", "session-start"),
+        ("SessionEnd", "session-end"),
+        ("UserPromptSubmit", "prompt-submit"),
+        ("PreToolUse", "pre-tool-use"),
+        ("PostToolUse", "post-tool-use"),
+    ];
+    for (section, event) in events {
+        let mut present = false;
+        for rule in wiring.hooks[section].as_array().into_iter().flatten() {
+            for hook in rule["hooks"].as_array().into_iter().flatten() {
+                if hook["type"].as_str() != Some("command") {
+                    continue;
+                }
+                let command = if cfg!(windows) {
+                    hook["command_windows"]
+                        .as_str()
+                        .or(hook["command"].as_str())
+                } else {
+                    hook["command"].as_str()
+                };
+                let Some((_, invocation)) = command.and_then(|s| s.rsplit_once(" codex-hook "))
+                else {
+                    continue;
+                };
+                let (configured_event, endpoint) =
+                    invocation.split_once(' ').unwrap_or((invocation, ""));
+                if configured_event != event {
+                    continue;
+                }
+                let endpoint = endpoint.trim_matches(['\'', '"']).trim_end_matches('/');
+                anyhow::ensure!(
+                    endpoint == hook_base.trim_end_matches('/'),
+                    "the Codex {event} hook is configured for a different endpoint"
+                );
+                present = true;
+            }
+        }
+        anyhow::ensure!(present, "missing the Codex {event} hook");
+    }
+    Ok(())
 }
 
 pub(crate) struct InstalledShim {

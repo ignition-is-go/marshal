@@ -94,7 +94,7 @@ information. Reading, agreeing to, and acting on a message are separate events.
 
 ## Idle wake
 
-For a thread loaded on a server observed by `marshal-codex`, the bridge can start a
+For a thread connected through `marshal-shim codex-run`, the bridge can start a
 turn while the recipient is idle. The Codex app-server request uses
 `turn/start` with `turnTrigger: "marshal_wakeup"`, an empty `input` array, and
 two entries in `additionalContext`. The `marshal-wakeup` entry is application
@@ -135,7 +135,7 @@ Keep displayed wording aligned with the
 [hook output](../crates/shim/src/codex_hook.rs), and
 [MCP tool result](../crates/shim/src/tools.rs). The
 [server hook tests](../crates/daemon/src/hooks.rs) cover inbox rendering and
-escaping. The [bridge integration tests](../plugins/marshal-codex/tests/codex_bridge_e2e.rs)
+escaping. The [bridge integration tests](../crates/shim/tests/codex_bridge_e2e.rs)
 cover idle wake and acknowledgement.
 
 [Receipt fields and harness support](dm-receipts.md) ·

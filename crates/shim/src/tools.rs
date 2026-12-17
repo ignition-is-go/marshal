@@ -15,7 +15,7 @@ use crate::mcp::{
     Handler, METHOD_NOT_FOUND, Notifier, ResourceContent, ResourceDef, ResourceError,
     ResourceFuture, ToolDef, ToolError, ToolFuture, ToolOutcome,
 };
-use hyphae::{Cell, CellImmutable, Gettable};
+use hyphae::{Cell, CellImmutable, Gettable, Signal, Watchable};
 use marshal_entities::{
     AckMessages, AckMessagesResult, BroadcastMessage, BroadcastMessageResult, DeliveryMode,
     IntakeContext, IntakeDecision, JoinRoom, JoinRoomResult, LeaveRoom, LeaveRoomResult,
@@ -1171,7 +1171,39 @@ fn url_decode(s: &str) -> std::borrow::Cow<'_, str> {
         .unwrap_or(std::borrow::Cow::Borrowed(s))
 }
 
-use marshal_shim::await_command;
+/// Wait for a `send_command` Cell to settle.
+pub(crate) async fn await_command<R>(
+    cell: Cell<Option<Result<R, String>>, CellImmutable>,
+    timeout: Duration,
+) -> Result<R, String>
+where
+    R: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
+    if let Some(result) = cell.get() {
+        return result;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<R, String>>();
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+    let tx_for_sub = Arc::clone(&tx_slot);
+    let guard = cell.subscribe(move |signal| {
+        if let Signal::Value(opt) = signal
+            && let Some(result) = (**opt).clone()
+            && let Ok(mut slot) = tx_for_sub.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(result);
+        }
+    });
+    cell.own(guard);
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("command response handler dropped".to_string()),
+        Err(_) => Err(format!(
+            "command timed out after {} ms (daemon unresponsive?)",
+            timeout.as_millis()
+        )),
+    }
+}
 
 #[cfg(test)]
 mod tests {

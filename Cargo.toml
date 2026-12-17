@@ -38,5 +38,4 @@ hyphae = "3.1.2"
 # alias). Source code uses `use marshal_entities::...` — the auto
 # dash→underscore conversion Rust applies to crate names.
 marshal-entities = { path = "crates/entities", version = "0.69.0" }
-marshal-shim = { path = "crates/shim", version = "0.69.0" }
 marshal-launch = { path = "crates/launch", version = "0.69.0" }

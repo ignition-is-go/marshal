@@ -24,7 +24,7 @@ pub(super) async fn run(_args: &[String]) -> Result<()> {
 pub(super) async fn run(args: &[String]) -> Result<()> {
     if args == ["--help"] {
         println!(
-            "usage: marshal-codex codex-presence-observer --daemon WS_URL (--socket PATH | --endpoint LOOPBACK_WS_URL) --thread-id ID --bridge-pid PID --bridge-start-ticks TICKS --backend-pid PID --backend-start-ticks TICKS --launcher-state-file PATH --generation N"
+            "usage: marshal-shim codex-presence-observer --daemon WS_URL (--socket PATH | --endpoint LOOPBACK_WS_URL) --thread-id ID --bridge-pid PID --bridge-start-ticks TICKS --backend-pid PID --backend-start-ticks TICKS --launcher-state-file PATH --generation N"
         );
         return Ok(());
     }
@@ -104,7 +104,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
     let launcher = Arc::new(tokio::sync::Mutex::new(writer));
     evidence.validate()?;
     tokio::select! {
-        _ = presence::run(endpoint, required("--daemon")?.into(), presence::Source::Launcher(launcher), Some(evidence)) => anyhow::bail!("adopted runtime evidence changed; observer stopped"),
+        _ = presence::run(endpoint, required("--daemon")?.into(), launcher, Some(evidence)) => anyhow::bail!("adopted runtime evidence changed; observer stopped"),
         signal = tokio::signal::ctrl_c() => { signal?; Ok(()) },
     }
 }

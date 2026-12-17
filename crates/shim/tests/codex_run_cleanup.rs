@@ -255,8 +255,8 @@ fn start_launcher_with_args(exit_tui: bool, args: &[&str]) -> RunningLauncher {
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))
         .expect("make fake Codex executable");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_marshal-codex"))
-        .arg("managed-run")
+    let child = Command::new(env!("CARGO_BIN_EXE_marshal-shim"))
+        .arg("codex-run")
         .args(args)
         .env("MARSHAL_CODEX_BIN", &codex)
         .env("FAKE_CODEX_MARKER", &marker)

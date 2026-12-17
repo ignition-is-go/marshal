@@ -290,7 +290,7 @@ class Run:
         await self.rpc.request('initialize', {'clientInfo': {'name': 'marshal_sandbox', 'version': '0.1.0'}, 'capabilities': {'experimentalApi': True}})
         await self.rpc.notify('initialized', {})
         ready = self.output / 'bridge.ready'
-        await self.spawn('bridge', [self.args.shim.with_name('marshal-codex'), '--daemon', daemon, '--endpoint', endpoint, '--ready-file', ready], env, self.output)
+        await self.spawn('bridge', [self.args.shim, 'codex-bridge', '--daemon', daemon, '--endpoint', endpoint, '--ready-file', ready], env, self.output)
         await wait_file(ready)
         observer = await self.spawn('observer', [self.args.shim], env, self.output, pipes=True)
         async def send(line):
