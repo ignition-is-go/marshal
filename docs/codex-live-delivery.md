@@ -1,5 +1,9 @@
 # Codex live delivery
 
+> **Deprecated** — This guide describes the legacy Codex integration in
+> `marshal-shim`. See [marshal-codex](../plugins/marshal-codex/README.md) for
+> the standalone service and incremental migration.
+
 Codex command hooks can add context to a turn, but they cannot create a turn.
 That is why a direct Marshal message sent to an idle, normally launched Codex
 session remains unread until the user submits another prompt.

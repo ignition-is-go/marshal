@@ -28,6 +28,7 @@ peer messages.
 | Component | Where it runs | What it does |
 | --- | --- | --- |
 | `marshal-server` | On the machine hosting the shared Marshal service, which can also run agents | Keeps the roster, routes messages, and serves the launch API. Its lifetime is independent of agent sessions. |
+| `marshal-codex` | On the Codex host | Attaches to an existing app-server and delivers mail even after the last TUI closes. |
 | `marshal-client` | On an agent host, alongside the harness | Connects an agent session to the server. The harness integration runs the client as an MCP subprocess, hook command, or bridge, depending on the harness. |
 | `marshal launch` | On the machine making the launch request | Calls the server's launch API to start, inspect, or stop a worker. It also resolves how to attach to a worker's terminal. |
 | `marshal-launch-ssh` | On the server host and the SSH worker host | The server-side adapter connects over SSH. On the worker host, SSH invokes the same binary as a helper to manage the worker process. |
@@ -249,7 +250,19 @@ marshal-shim watch <session id>
 Each line that command prints starts a turn. `marshal-shim watch <session id> --once`,
 started as a background command, wakes on the next message and then exits.
 
+### Codex with a shared app-server
+
+Use [marshal-codex](plugins/marshal-codex/README.md) for new installations.
+One binary provides the background service, MCP server adapter and hooks.
+Codex owns the app-server and Remote Control. The service can retain and wake
+saved conversations without a TUI.
+
 ### Codex: local setup without Ansible
+
+> **Deprecated** — The instructions below cover the Codex-specific behavior
+> of `marshal-shim` and its `marshal-client` alias. Existing installations
+> continue to work as before. Switching requires an explicit opt-in.
+> Other harnesses are unaffected.
 
 These steps give a laptop, workstation, or manually managed VM the same
 Marshal behavior as an infrastructure-managed host. You need a reachable
