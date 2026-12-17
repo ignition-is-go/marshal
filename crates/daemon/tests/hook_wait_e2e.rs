@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use marshal_entities::{
-    DeliveryMode, GetAllWakeWatchers, SendMessage, Session, SessionId, WakeWatcher,
+    DeliveryMode, GetAllWakeWatchers, QueuedWake, SendMessage, Session, SessionId,
+    SetSessionQueuedWake, WakeWatcher,
 };
 use myko::{
     command::{CommandContext, CommandHandler},
@@ -369,38 +370,116 @@ fn a_wait_that_registers_a_session_does_not_mark_it_active() {
     assert_eq!(row.last_activity_at, None);
 }
 
-#[test]
-fn wait_skips_queued_messages_and_inbox_only_sessions() {
-    let (ctx, addr) = start();
-
+fn send_queued(ctx: &MykoServerContext, to: &str, body: &str) {
     SendMessage {
         response_required: false,
         delivery: DeliveryMode::Queue,
         thread_id: None,
         reply_to: None,
-        to_session_id: SessionId(Arc::from("recipient")),
-        body: "WAIT-QUEUED-MARKER".into(),
+        to_session_id: SessionId(Arc::from(to)),
+        body: body.into(),
         as_session: None,
     }
-    .execute(cmd_ctx(&ctx))
+    .execute(cmd_ctx(ctx))
     .expect("send queued message");
+}
 
-    let wait_body = http_post(addr, "/hook/wait?harness=claude&timeout=1", RECIPIENT);
+/// A Claude session with its own id, started and so at its first prompt.
+fn idle_session(addr: SocketAddr, sid: &str) -> String {
+    let body = format!(r#"{{"session_id":"{sid}","cwd":"/work/repo"}}"#);
+    http_post(addr, "/hook/session-start?harness=claude", &body);
+    body
+}
+
+#[test]
+fn queued_mail_waits_while_a_turn_is_in_progress() {
+    let (ctx, addr) = start();
+    let busy = idle_session(addr, "queued-busy");
+    http_post(addr, "/hook/prompt-submit", &busy);
+
+    send_queued(&ctx, "queued-busy", "QUEUED-BUSY-MARKER");
+    let wait = http_post(addr, "/hook/wait?harness=claude&timeout=1", &busy);
     assert_eq!(
-        wait_body, "",
-        "queued mail must not wake /hook/wait; got: {wait_body:?}"
+        wait, "",
+        "queued mail must not interrupt a turn; got: {wait:?}"
     );
 
-    let prompt_body = http_post(addr, "/hook/prompt-submit", RECIPIENT);
+    let tool = http_post(addr, "/hook/prompt-submit?boundary=tool", &busy);
     assert!(
-        prompt_body.contains("WAIT-QUEUED-MARKER"),
-        "queued mail must remain unread for prompt-submit; got: {prompt_body:?}"
+        !tool.contains("QUEUED-BUSY-MARKER"),
+        "queued mail must not land mid-turn; got: {tool:?}"
     );
+}
+
+#[test]
+fn queued_mail_wakes_a_held_wait_once_the_turn_ends() {
+    let (ctx, addr) = start();
+    let session = idle_session(addr, "queued-stop");
+    http_post(addr, "/hook/prompt-submit", &session);
+    send_queued(&ctx, "queued-stop", "QUEUED-STOP-MARKER");
+
+    let waiting = session.clone();
+    let waiter =
+        thread::spawn(move || http_post(addr, "/hook/wait?harness=claude&timeout=10", &waiting));
+    thread::sleep(Duration::from_millis(700));
+    http_post(addr, "/hook/stop?harness=claude", &session);
+
+    let body = waiter.join().expect("waiter thread");
+    assert!(
+        body.contains("QUEUED-STOP-MARKER"),
+        "the held wait must deliver queued mail once the turn ends; got: {body:?}"
+    );
+}
+
+#[test]
+fn queued_mail_wakes_a_session_that_is_already_idle() {
+    let (ctx, addr) = start();
+    let session = idle_session(addr, "queued-idle");
+
+    let waiting = session.clone();
+    let waiter = thread::spawn(move || {
+        let started = Instant::now();
+        let body = http_post(addr, "/hook/wait?harness=claude&timeout=10", &waiting);
+        (body, started.elapsed())
+    });
+    thread::sleep(Duration::from_millis(300));
+    send_queued(&ctx, "queued-idle", "QUEUED-IDLE-MARKER");
+
+    let (body, elapsed) = waiter.join().expect("waiter thread");
+    assert!(body.contains("QUEUED-IDLE-MARKER"), "got: {body:?}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+#[test]
+fn next_prompt_sessions_keep_queued_mail_for_the_operator() {
+    let (ctx, addr) = start();
+    let session = idle_session(addr, "queued-next-prompt");
+    SetSessionQueuedWake {
+        id: SessionId(Arc::from("queued-next-prompt")),
+        queued_wake: Some(QueuedWake::NextPrompt),
+    }
+    .execute(cmd_ctx(&ctx))
+    .expect("set queued_wake");
+
+    send_queued(&ctx, "queued-next-prompt", "QUEUED-NEXT-PROMPT-MARKER");
+    let wait = http_post(addr, "/hook/wait?harness=claude&timeout=1", &session);
+    assert_eq!(wait, "", "next_prompt must not wake; got: {wait:?}");
+
+    let prompt = http_post(addr, "/hook/prompt-submit", &session);
+    assert!(
+        prompt.contains("QUEUED-NEXT-PROMPT-MARKER"),
+        "queued mail must reach the next prompt; got: {prompt:?}"
+    );
+}
+
+#[test]
+fn wait_skips_inbox_only_sessions_and_sessions_of_unknown_turn() {
+    let (ctx, addr) = start();
 
     let inbox_only = r#"{"session_id":"inbox-only-waiter","cwd":"/work/repo"}"#;
     http_post(
         addr,
-        "/hook/session-register?harness=claude&intake=inbox_only",
+        "/hook/session-start?harness=claude&intake=inbox_only",
         inbox_only,
     );
     SendMessage {
@@ -426,7 +505,8 @@ fn wait_skips_queued_messages_and_inbox_only_sessions() {
         "inbox_only mail must remain unread for prompt notice; got: {notice:?}"
     );
 
-    // Default Auto session with out-of-scope sender defers to Queue and never wakes /hook/wait
+    // An out-of-scope DM to an Auto session is queued. This session never
+    // reported a turn boundary, so it counts as busy and is not woken.
     let auto_waiter = r#"{"session_id":"auto-waiter","cwd":"/work/other-project"}"#;
     http_post(addr, "/hook/session-register?harness=claude", auto_waiter);
     SendMessage {
