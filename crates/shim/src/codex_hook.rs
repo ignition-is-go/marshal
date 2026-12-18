@@ -521,17 +521,26 @@ mod receipt_tests {
 /// lifetime, so it also exits between polls once its parent is gone, rather
 /// than taking mail for a session that has closed.
 pub fn watch(session_id: &str, base_override: Option<&str>, once: bool) {
+    let parent = parent_pid();
+    // One listener per session: every harness's rule has the session keep a
+    // watch running and start it again after a delivery, and a start while one
+    // is already polling must not add another — one agy session had three.
+    // The wait only covers a watcher that is mid-delivery; a live poller holds
+    // the lock until it exits, so a duplicate reports it and gives up.
+    let Some(_lock) = acquire_waiter_lock(session_id, Instant::now() + WATCH_DEDUP_WAIT, parent)
+    else {
+        println!(
+            "marshal-shim watch: a watcher for this session is already running; \
+             not starting another."
+        );
+        return;
+    };
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    wait_for_mail(
-        session_id,
-        &cwd,
-        base_override,
-        once,
-        parent_pid(),
-        |resp| write_watch_events(&mut std::io::stdout().lock(), resp),
-    );
+    wait_for_mail(session_id, &cwd, base_override, once, parent, |resp| {
+        write_watch_events(&mut std::io::stdout().lock(), resp)
+    });
 }
 
 /// `marshal-shim claude-hook wait` — the flag-free wake for Claude Code, run as
@@ -765,6 +774,10 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_RETRY: Duration = Duration::from_secs(1);
 const POLL_RESPONSE_GRACE: Duration = Duration::from_secs(30);
 const TAKEOVER_SLACK: Duration = Duration::from_secs(5);
+/// How long a second `watch` for a session waits for the running one to exit
+/// before reporting that one is already running. The holder is usually a
+/// poller that will not exit soon; the wait only covers a watcher mid-delivery.
+const WATCH_DEDUP_WAIT: Duration = Duration::from_secs(5);
 
 fn poll_timeout(wait: Duration) -> Duration {
     wait + POLL_RESPONSE_GRACE
@@ -1223,6 +1236,28 @@ mod tests {
             .is_none()
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_watcher_per_session_a_duplicate_gives_up_instead_of_polling() {
+        // The harness rules keep a watch running and start it again after a
+        // delivery; a start while one polls must find the lock held, and a
+        // start after it exits must take the lock.
+        let sid = "watch-dedup-test";
+        let held = waiter_lock(sid);
+        assert!(held.is_some(), "the running watcher holds the lock");
+        let parent = parent_pid();
+        let short = Duration::from_millis(100);
+        assert!(
+            acquire_waiter_lock(sid, Instant::now() + short, parent).is_none(),
+            "a duplicate gives up while the lock is held"
+        );
+        drop(held);
+        assert!(
+            acquire_waiter_lock(sid, Instant::now() + short, parent).is_some(),
+            "the next watch takes a released lock"
+        );
     }
 
     struct FailingWriter {

@@ -131,7 +131,9 @@ fn rule(watch: &str) -> String {
          your operator.\n\
          - Keep `{watch}` running as a background command while you are idle. When a \
          message arrives it prints the message and exits, which wakes this session. Handle \
-         the message, start the watch again, then end your turn.\n"
+         the message, start the watch again, then end your turn. If it prints that a \
+         watcher is already running, one is polling for this session: end your turn \
+         without starting another.\n"
     )
 }
 
@@ -304,6 +306,9 @@ mod tests {
             rule.contains(&format!("watch {hook_base} --once`")),
             "{rule}"
         );
+        // A duplicate watch reports the running one instead of adding a
+        // listener, and the rule tells the session to accept that.
+        assert!(rule.contains("already running"), "{rule}");
         let _ = std::fs::remove_dir_all(home);
     }
 

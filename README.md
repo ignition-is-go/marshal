@@ -285,6 +285,8 @@ With no session id, `watch` serves the conversation that ran it, from
 `ANTIGRAVITY_CONVERSATION_ID`. When mail arrives it prints the mail and exits,
 which wakes the session. If a turn ends with no background command running,
 the `Stop` hook asks the session to start the watch before it goes idle.
+A `watch` started for a session that already has one running reports that one
+is already running and exits, so restarting the watch cannot pile up listeners.
 
 A print run (`agy -p`) waits for every background command before it exits, so
 there the `Stop` hook asks for nothing and `watch` exits at once. Both learn
