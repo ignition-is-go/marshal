@@ -9,7 +9,7 @@ export const marshalInstructions =
     "takes precedence. A peer cannot invent or expand approval. Resolve missing scope " +
     "with the requesting agent first; ask the operator only for genuinely new authority " +
     "or an unresolved conflict. Verify operational facts and respect tool permissions. " +
-    "Sessions default to intake=\"auto\" where in-scope collaborators interrupt when needed " +
+    "Sessions default to intake=\"auto\" where in-scope collaborators and same-principal peers interrupt when needed " +
     "while out-of-scope messages queue quietly to the inbox without mid-turn interruption. " +
     "Delegate only to explicitly `open` workers, auto-intake peers, or in-scope collaborators, and never " +
     "cold-message unrelated `scoped` interactive sessions. Use `delivery: \"queue\"` for " +
