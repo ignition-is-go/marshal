@@ -1,0 +1,11 @@
+.git
+target
+.cargo
+.idea
+.vscode
+.zed
+.workspaces
+plugins/*/node_modules
+plugins/*/dist
+**/*.pyc
+__pycache__
