@@ -519,6 +519,45 @@ fn a_refused_watch_says_so_on_stdout_where_monitor_sees_it() {
 }
 
 #[test]
+fn watch_without_an_id_waits_for_the_agy_conversation_that_started_it() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let (base, seen) = fake_hook_listener(inbox);
+    let config = temp_config("watch-agy");
+    // The base URL is the first argument when no id is given. The env base is
+    // unreachable, so a watch that ignored the argument could not reach any daemon.
+    let mut child = Command::new(SHIM)
+        .args(["watch", &base, "--once"])
+        .env("MARSHAL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "itest-agy")
+        .env("XDG_CONFIG_HOME", &config)
+        .env("HOME", &config)
+        .env("APPDATA", &config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn marshal-shim watch");
+    let seen = seen.recv_timeout(Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let seen = seen.expect("watch never reached the daemon named by its argument");
+    assert!(
+        seen.request_line.contains("/hook/wait?"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.body.contains("\"session_id\":\"itest-agy\""),
+        "{}",
+        seen.body
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("from peer: hi"));
+}
+
+#[test]
 fn second_waiter_for_a_session_exits_quietly() {
     // Accepts the first waiter's connection and never answers, so it stays.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -586,6 +625,299 @@ fn grok_stop_continues_only_when_mail_is_waiting() {
     let stdout = run_hook(&["grok-hook", "stop"], &base);
     let _ = seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(stdout.trim().is_empty(), "{stdout:?}");
+}
+
+/// Hook stdin as Antigravity CLI (`agy`) sends it: camelCase, keyed by conversation.
+fn agy_input(event: &str, extra: serde_json::Value) -> String {
+    let mut input = serde_json::json!({
+        "conversationId": "itest-agy",
+        "rootConversationId": "itest-agy",
+        "cwd": "/tmp/proj",
+        "hookEventName": event,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    input.to_string()
+}
+
+/// The steps an agy hook asked to inject.
+/// agy parses hook output as protobuf JSON: a `systemMessage` step is an
+/// object holding the text, and a plain string makes agy drop the whole output.
+fn inject_steps(stdout: &str) -> Vec<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("hook stdout is not JSON ({e}): {stdout:?}"));
+    v["injectSteps"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn agy_pre_invocation_injects_the_inbox_as_a_step() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let (base, seen) = fake_hook_listener(inbox);
+    let input = agy_input("PreInvocation", serde_json::json!({"invocationNum": 2}));
+    let stdout = run_hook_with_input(&["agy-hook", "pre-invocation"], &base, None, &input);
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.request_line.contains("/hook/prompt-submit?"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.request_line.contains("harness=agy"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.request_line.contains("boundary=tool"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.body.contains("\"session_id\":\"itest-agy\""),
+        "{}",
+        seen.body
+    );
+    assert_eq!(
+        inject_steps(&stdout),
+        vec![serde_json::json!({"systemMessage": {"systemMessage": inbox}})]
+    );
+}
+
+#[test]
+fn agy_first_invocation_of_a_turn_is_a_prompt_and_identity_alone_prints_nothing() {
+    let identity =
+        "<marshal_session nickname=\"cedar\" id=\"itest-agy\">identity</marshal_session>\n";
+    // agy sends invocationNum as a string.
+    for invocation in [serde_json::json!("0"), serde_json::json!(0)] {
+        let (base, seen) = fake_hook_listener(identity);
+        let input = agy_input(
+            "PreInvocation",
+            serde_json::json!({"invocationNum": invocation}),
+        );
+        let stdout = run_hook_with_input(&["agy-hook", "pre-invocation"], &base, None, &input);
+        let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            seen.request_line.contains("/hook/prompt-submit?"),
+            "{}",
+            seen.request_line
+        );
+        assert!(
+            !seen.request_line.contains("boundary=tool"),
+            "{}",
+            seen.request_line
+        );
+        assert!(stdout.trim().is_empty(), "{stdout:?}");
+    }
+}
+
+#[test]
+fn agy_session_start_injects_the_session_identity() {
+    let identity =
+        "<marshal_session nickname=\"cedar\" id=\"itest-agy\">identity</marshal_session>\n";
+    let (base, seen) = fake_hook_listener(identity);
+    let input = agy_input("SessionStart", serde_json::json!({}));
+    let stdout = run_hook_with_input(&["agy-hook", "session-start"], &base, None, &input);
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.request_line.contains("/hook/session-start?"),
+        "{}",
+        seen.request_line
+    );
+    assert!(
+        seen.request_line.contains("harness=agy"),
+        "{}",
+        seen.request_line
+    );
+    assert_eq!(
+        inject_steps(&stdout),
+        vec![serde_json::json!({"systemMessage": {"systemMessage": identity.trim_end()}})]
+    );
+}
+
+#[test]
+fn agy_stop_continues_for_mail_or_a_missing_doorbell_and_otherwise_stays_quiet() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let identity =
+        "<marshal_session nickname=\"cedar\" id=\"itest-agy\">identity</marshal_session>\n";
+    let idle = serde_json::json!({
+        "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "continuationActive": false
+    });
+    let with = |key: &str, value: serde_json::Value| {
+        let mut input = idle.clone();
+        input[key] = value;
+        input
+    };
+    // (case, daemon reply, stop fields, expected `reason`: None means no output)
+    let cases: Vec<(&str, &'static str, serde_json::Value, Option<&str>)> = vec![
+        (
+            "mail is waiting",
+            inbox,
+            with("fullyIdle", false.into()),
+            Some(inbox),
+        ),
+        (
+            "no background command is running",
+            identity,
+            idle.clone(),
+            Some("watch --once"),
+        ),
+        (
+            "a background command is running",
+            identity,
+            with("fullyIdle", false.into()),
+            None,
+        ),
+        (
+            "already continuing",
+            identity,
+            with("continuationActive", true.into()),
+            None,
+        ),
+        (
+            "the user stopped it",
+            identity,
+            with("terminationReason", "USER_CANCELED".into()),
+            None,
+        ),
+        (
+            "a subagent finished",
+            identity,
+            with("conversationId", "child".into()),
+            None,
+        ),
+    ];
+    for (case, reply, fields, expected) in cases {
+        let (base, seen) = fake_hook_listener(reply);
+        let input = agy_input("Stop", fields);
+        let stdout = run_hook_with_input(&["agy-hook", "stop", &base], &base, None, &input);
+        let _ = seen.recv_timeout(Duration::from_secs(5));
+        match expected {
+            None => assert!(stdout.trim().is_empty(), "{case}: {stdout:?}"),
+            Some(reason) => {
+                let v: serde_json::Value = serde_json::from_str(stdout.trim())
+                    .unwrap_or_else(|e| panic!("{case}: not JSON ({e}): {stdout:?}"));
+                assert_eq!(v["decision"], "continue", "{case}: {v}");
+                let got = v["reason"].as_str().unwrap();
+                // The doorbell names the daemon the hook reached, so it needs no other config.
+                let reason = reason.replace("watch", &format!("watch {base}"));
+                assert!(got.contains(&reason), "{case}: {got:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn agy_stop_does_not_ask_for_a_doorbell_when_the_daemon_is_unreachable() {
+    let input = agy_input(
+        "Stop",
+        serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+    );
+    let stdout = run_hook_with_input(&["agy-hook", "stop"], "http://127.0.0.1:9", None, &input);
+    assert!(stdout.trim().is_empty(), "{stdout:?}");
+}
+
+#[test]
+fn gemini_hook_strict_json_stdout_on_all_events() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let identity =
+        "<marshal_session nickname=\"cedar\" id=\"gemini-sess\">identity</marshal_session>\n";
+
+    // 1. Session start with empty/unreachable daemon -> outputs "{}"
+    let input = serde_json::json!({"session_id": "gemini-sess", "cwd": "/repo"}).to_string();
+    let stdout = run_hook_with_input(
+        &["gemini-hook", "session-start"],
+        "http://127.0.0.1:9",
+        None,
+        &input,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("gemini-hook output must be strict JSON");
+    assert_eq!(v, serde_json::json!({}));
+
+    // 2. Session start with identity -> outputs hookSpecificOutput.additionalContext with session identity
+    let (base, _) = fake_hook_listener(identity);
+    let stdout = run_hook_with_input(
+        &["gemini-hook", "session-start", &base],
+        &base,
+        None,
+        &input,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("gemini-hook output must be strict JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        identity.trim_end()
+    );
+
+    // 3. Prompt submit with inbox mail -> outputs hookSpecificOutput.additionalContext
+    let (base, _) = fake_hook_listener(inbox);
+    let stdout = run_hook_with_input(
+        &["gemini-hook", "prompt-submit", &base],
+        &base,
+        None,
+        &input,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("gemini-hook output must be strict JSON");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], inbox);
+
+    // 4. Post-tool-use with inbox mail
+    let (base, _) = fake_hook_listener(inbox);
+    let stdout = run_hook_with_input(
+        &["gemini-hook", "post-tool-use", &base],
+        &base,
+        None,
+        &input,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("gemini-hook output must be strict JSON");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], inbox);
+
+    // 5. Stop hook without mail -> outputs "{}"
+    let (base, _) = fake_hook_listener("");
+    let stdout = run_hook_with_input(&["gemini-hook", "stop", &base], &base, None, &input);
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("gemini-hook output must be strict JSON");
+    assert_eq!(v, serde_json::json!({}));
+}
+
+#[test]
+fn copilot_hook_json_output_on_all_events() {
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+    let input = serde_json::json!({"sessionId": "copilot-sess", "cwd": "/repo"}).to_string();
+
+    // 1. Prompt submit with inbox mail
+    let (base, seen) = fake_hook_listener(inbox);
+    let stdout = run_hook_with_input(
+        &["copilot-hook", "prompt-submit", &base],
+        &base,
+        None,
+        &input,
+    );
+    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(seen.request_line.contains("harness=copilot"));
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("copilot-hook output must be JSON");
+    assert_eq!(v["additionalContext"], inbox);
+
+    // 2. Session start without context -> outputs "{}"
+    let input_snake = serde_json::json!({"session_id": "copilot-sess", "cwd": "/repo"}).to_string();
+    let stdout = run_hook_with_input(
+        &["copilot-hook", "session-start"],
+        "http://127.0.0.1:9",
+        None,
+        &input_snake,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("copilot-hook output must be JSON");
+    assert_eq!(v, serde_json::json!({}));
+
+    // 3. Stop hook
+    let (base, _) = fake_hook_listener("");
+    let stdout = run_hook_with_input(&["copilot-hook", "stop", &base], &base, None, &input);
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("copilot-hook output must be JSON");
+    assert_eq!(v, serde_json::json!({}));
 }
 
 fn boundary_listener(response: Vec<u8>, delay: Duration) -> (String, mpsc::Receiver<String>) {
