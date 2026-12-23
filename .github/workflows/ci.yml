@@ -85,6 +85,9 @@ jobs:
       - name: Discard failed ROSE snapshot before a cold build
         if: steps.compiler-snapshot.outcome == 'failure'
         run: python3 scripts/ci/clean_failed_restore.py
+      - name: Prune stale workspace crate artifacts from restored ROSE snapshot
+        if: env.CI_NATIVE_CACHE_CONFIGURED == 'true'
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -140,6 +143,9 @@ jobs:
         timeout-minutes: 1
         run: python3 scripts/ci/report_resources.py
 
+      - name: Prune workspace crate artifacts before saving ROSE snapshot
+        if: success() && steps.compiler-snapshot.outputs.state != ''
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - name: Save ROSE snapshot and clean local Cargo targets
         if: success() && steps.compiler-snapshot.outputs.state != ''
         uses: ignition-is-go/pulse-actions/actions/flux-target-cache@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
@@ -185,6 +191,9 @@ jobs:
       - name: Discard failed ROSE snapshot before a cold build
         if: steps.compiler-snapshot.outcome == 'failure'
         run: python3 scripts/ci/clean_failed_restore.py
+      - name: Prune stale workspace crate artifacts from restored ROSE snapshot
+        if: env.CI_NATIVE_CACHE_CONFIGURED == 'true'
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - name: Test Myko ingress and reconnect contracts
         run: cargo test --locked -p marshal-daemon --test authenticated_ingress --test ws_reconnect_subscription
 
@@ -195,6 +204,9 @@ jobs:
   # weeks because nothing in CI ever cross-compiled it. This job does, on
   # every PR, so a Windows-only break fails the check instead of the next
   # manual cross-build.
+      - name: Prune workspace crate artifacts before saving ROSE snapshot
+        if: success() && steps.compiler-snapshot.outputs.state != ''
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - name: Save ROSE snapshot and clean local Cargo targets
         if: success() && steps.compiler-snapshot.outputs.state != ''
         uses: ignition-is-go/pulse-actions/actions/flux-target-cache@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
@@ -241,6 +253,9 @@ jobs:
       - name: Discard failed ROSE snapshot before a cold build
         if: steps.compiler-snapshot.outcome == 'failure'
         run: python3 scripts/ci/clean_failed_restore.py
+      - name: Prune stale workspace crate artifacts from restored ROSE snapshot
+        if: env.CI_NATIVE_CACHE_CONFIGURED == 'true'
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - name: Install mingw-w64 cross linker
         # Bound apt's network waits (Acquire timeouts + retries) so a flaky
         # azure.archive.ubuntu.com mirror can't hang the job indefinitely —
@@ -266,6 +281,9 @@ jobs:
   # the launcher/bridge behavior. Run the real multi-process wake canary on a
   # native Windows host as well: Windows Codex TUIs own isolated loopback
   # app-servers, so each bridge must wake only the thread its endpoint owns.
+      - name: Prune workspace crate artifacts before saving ROSE snapshot
+        if: success() && steps.compiler-snapshot.outputs.state != ''
+        run: rm -rf target/debug/build/marshal-* target/*/debug/build/marshal-*
       - name: Save ROSE snapshot and clean local Cargo targets
         if: success() && steps.compiler-snapshot.outputs.state != ''
         uses: ignition-is-go/pulse-actions/actions/flux-target-cache@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
