@@ -322,6 +322,23 @@ fn session_identity(query: &str, cmd_ctx: &CommandContext, sid: &str) -> String 
              While idle, a Grok monitor on `marshal-shim watch {sid}` wakes this session \
              when mail arrives.</marshal_session>\n"
         )
+    } else if q.get("harness").map(String::as_str) == Some("agy") {
+        format!(
+            "<marshal_session nickname=\"{nick}\" id=\"{sid}\">Current session identity. \
+             Marshal tools act as this conversation on their own; use id as \
+             ?asSession= on caller-relative reads. While idle, keep the watch command \
+             your Marshal rule names running as a background command: it exits with the \
+             mail when a message arrives, which wakes this session. Start it again after \
+             each delivery.</marshal_session>\n"
+        )
+    } else if matches!(
+        q.get("harness").map(String::as_str),
+        Some("gemini" | "copilot")
+    ) {
+        format!(
+            "<marshal_session nickname=\"{nick}\" id=\"{sid}\">Current session identity. \
+             Use id as asSession on writes and ?asSession= on caller-relative reads.</marshal_session>\n"
+        )
     } else {
         format!(
             "<marshal_session nickname=\"{nick}\" id=\"{sid}\">Marshal tools attach this \
@@ -473,7 +490,10 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         SurfaceBoundary::Prompt
     };
     let (inbox, ids, receipts) = surface_unread(&cmd_ctx, &sid, boundary);
-    let mut context = if matches!(q.get("harness").map(String::as_str), Some("codex" | "grok")) {
+    let mut context = if matches!(
+        q.get("harness").map(String::as_str),
+        Some("codex" | "grok" | "agy" | "gemini" | "copilot")
+    ) {
         session_identity(query, &cmd_ctx, &sid)
     } else {
         String::new()
@@ -1189,6 +1209,30 @@ mod tests {
         assert!(outcome.body.contains("id=\"grok-session\""));
         assert!(outcome.body.contains("asSession"));
         assert!(outcome.body.contains("marshal-shim watch grok-session"));
+    }
+
+    #[test]
+    fn agy_prompt_submit_carries_the_session_id_and_the_doorbell() {
+        use myko_server::MykoServer;
+
+        marshal_entities::link();
+        let server = MykoServer::builder().build();
+        let ctx = Arc::new(server.ctx());
+        let query = "host=fixture&operator=fixture&harness=agy&ack=client&format=json-v1";
+        let body = br#"{"session_id":"agy-session","cwd":"/repo"}"#;
+        let outcome = handle_prompt_submit(query, body, &ctx);
+        assert!(outcome.receipts.is_empty());
+        assert!(outcome.body.contains("id=\"agy-session\""));
+        assert!(outcome.body.contains("asSession"));
+        // The daemon cannot know the shim's path or the hook address the session
+        // reaches, so it points at the rule that names the watch, not at a
+        // bare command that would fall back to a default daemon.
+        assert!(outcome.body.contains("Marshal rule"), "{}", outcome.body);
+        assert!(
+            !outcome.body.contains("marshal-shim watch"),
+            "{}",
+            outcome.body
+        );
     }
 
     #[test]

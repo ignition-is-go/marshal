@@ -250,6 +250,79 @@ marshal-shim watch <session id>
 Each line that command prints starts a turn. `marshal-shim watch <session id> --once`,
 started as a background command, wakes on the next message and then exits.
 
+### Antigravity CLI
+
+The Antigravity CLI (`agy`) joins the roster through `marshal-shim`. Its
+conversation id is the mailbox. `agy` names the conversation on every MCP tool
+call (`_meta["antigravity.google/conversation_id"]`), and the shim acts as that
+conversation, so writes need no `asSession` and keep their identity through a
+compaction. Resource reads carry no such metadata: caller-relative reads take
+`?asSession=`, and the rule names where the id is, including
+`$ANTIGRAVITY_CONVERSATION_ID` in any command the session runs.
+
+```bash
+marshal-shim agy-setup --daemon ws://<marshal-host>:6155
+```
+
+Restart `agy`. The command writes into `~/.gemini/config/`:
+
+- `mcp_config.json`: a `marshal` server with `MARSHAL_HARNESS=agy`
+- `hooks.json`: a `marshal` group for `SessionStart`, `PreInvocation`, and `Stop`
+- `rules/marshal.md`: how to keep the idle wake running
+
+Other servers and hook groups are kept. A file that cannot be read, or is not
+a JSON object, is left unchanged, and the command fails.
+
+`SessionStart` injects the `<marshal_session>` block. `PreInvocation` runs
+before every model call and injects unread mail as a step, so mail arrives at
+the start of a turn and between tool calls. A `Stop` hook continues the turn
+when unread mail is waiting.
+
+A hook cannot wake an idle `agy` session, but a finished background command
+can: `agy` reports it, output included, and that starts a turn. So an idle
+session keeps this running as a background command:
+
+```text
+marshal-shim watch http://<marshal-host>:6156 --once
+```
+
+With no session id, `watch` serves the conversation that ran it, from
+`ANTIGRAVITY_CONVERSATION_ID`. When mail arrives it prints the mail and exits,
+which wakes the session. If a turn ends with no background command running,
+the `Stop` hook asks the session to start the watch before it goes idle.
+A `watch` started for a session that already has one running reports that one
+is already running and exits, so restarting the watch cannot pile up listeners.
+
+A print run (`agy -p`) waits for every background command before it exits, so
+there the `Stop` hook asks for nothing and `watch` exits at once. Both learn
+that from `agy`'s arguments, which the shim reads on Linux and macOS. On
+Windows it cannot read them yet: give a print run `--print-timeout`.
+
+### Gemini CLI
+
+Gemini CLI (`gemini`) connects through `marshal-shim`:
+
+```bash
+marshal-shim gemini-setup --daemon ws://<marshal-host>:6155
+```
+
+This configures `~/.gemini/settings.json` with the `marshal` MCP server and hooks
+for `SessionStart`, `BeforeAgent`, `AfterTool`, and `AfterAgent`.
+
+### GitHub Copilot CLI
+
+GitHub Copilot CLI (`copilot`) connects through `marshal-shim`:
+
+```bash
+marshal-shim copilot-setup --daemon ws://<marshal-host>:6155
+```
+
+This configures `~/.copilot/mcp-config.json` and writes `~/.copilot/hooks/marshal.json`.
+
+### DeepSeek Harness (DSH)
+
+DeepSeek Harness connects using stdio MCP via `@deepseek-ai/dsh-mcp-client` and lifecycle hooks via `@deepseek-ai/dsh-hooks-claude-code` or `dsh-bridges`. See [`docs/dsh.md`](docs/dsh.md).
+
 ### Codex with a shared app-server
 
 Use [marshal-codex](plugins/marshal-codex/README.md) for new installations.
@@ -561,6 +634,7 @@ Codex uses client hooks and a live-delivery bridge.
 - **`marshal-prime-agent`** is the in-process Prime Agent extension that registers conversations, exposes tools, and injects live direct messages.
 - **`marshal-opencode`** provides the equivalent in-process opencode integration.
 - **[`marshal-hermes`](plugins/marshal-hermes/)** registers Hermes sessions, exposes Marshal tools, and delivers inbox messages at turn start.
+- **Antigravity CLI (`agy`)**, **Gemini CLI (`gemini`)**, **GitHub Copilot CLI (`copilot`)**, and **DeepSeek Harness (`dsh`)** connect through `marshal-shim` MCP and lifecycle hook adapters.
 - **`marshal-tui`** (optional) is a live ratatui dashboard of the roster + recent messages.
 
 ## Configuring the daemon address

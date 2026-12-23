@@ -564,16 +564,19 @@ fn bind_codex_caller(is_codex: bool, args: &Value, meta: &Value) -> Result<Value
     Ok(args)
 }
 
+/// The calling thread the host names in params._meta: Codex's `threadId`, or
+/// the Antigravity CLI's conversation id (the agy session's mailbox).
 fn codex_thread_id(is_codex: bool, meta: &Value) -> Result<Option<&str>, ToolError> {
     if !is_codex {
         return Ok(None);
     }
     meta.get("threadId")
+        .or_else(|| meta.get("antigravity.google/conversation_id"))
         .map(|id| {
             id.as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ToolError::invalid_params("invalid Codex request metadata threadId"))
+                .ok_or_else(|| ToolError::invalid_params("invalid request metadata session id (Codex threadId or antigravity.google/conversation_id)"))
         })
         .transpose()
 }
@@ -1278,6 +1281,24 @@ mod tests {
         }
         let omitted = bind_codex_caller(true, &json!({}), &json!({"threadId": "fork"})).unwrap();
         assert_eq!(caller(&host, &omitted).unwrap().unwrap().0.as_ref(), "fork");
+        // agy names the conversation on every request, so a session whose
+        // context lost its <marshal_session> block (a compaction) still acts
+        // as itself, and a stale or missing asSession cannot misattribute it.
+        let agy = |id: &str| {
+            json!({"antigravity.google/conversation_id": id,
+            "antigravity.google/root_conversation_id": "root"})
+        };
+        for args in [
+            json!({"asSession": "stale", "body": "b"}),
+            json!({"body": "b"}),
+        ] {
+            let bound = bind_codex_caller(true, &args, &agy("conv-1")).unwrap();
+            assert_eq!(caller(&host, &bound).unwrap().unwrap().0.as_ref(), "conv-1");
+        }
+        assert!(bind_codex_caller(true, &inherited, &agy("  ")).is_err());
+        let both = json!({"threadId": "fork", "antigravity.google/conversation_id": "conv-1"});
+        let bound = bind_codex_caller(true, &inherited, &both).unwrap();
+        assert_eq!(caller(&host, &bound).unwrap().unwrap().0.as_ref(), "fork");
         let handler = CoordHandler {
             host: Arc::new(host),
         };
