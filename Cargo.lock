@@ -2439,7 +2439,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "marshal-codex"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-daemon"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-entities"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "chrono",
  "log",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-infinitary"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-launch"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "agent-attachment-protocol",
  "anyhow",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-launch-ssh"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "marshal-launch",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-shim"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-tui"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "anyhow",
  "chrono",
