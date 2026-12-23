@@ -772,6 +772,40 @@ fn cross_project_and_cross_operator_cold_dm_to_default_auto_session_succeeds_as_
 }
 
 #[test]
+fn same_verified_principal_cross_project_dm_to_default_auto_session_delivers_live() {
+    let ctx = setup();
+    let mut sender = session("sender", Some("c-sender"));
+    sender.cwd = "/work/alpha".into();
+    sender.operator = Some("max@lucid.rocks".into());
+
+    let mut recipient = session("recipient", Some("c-recipient"));
+    recipient.cwd = "/work/beta".into();
+    recipient.operator = Some("MAX@lucid.rocks".into());
+    assert_eq!(recipient.effective_intake(), SessionIntake::Auto);
+
+    set_session(&ctx, &sender);
+    set_session(&ctx, &recipient);
+
+    let res = SendMessage {
+        response_required: false,
+        delivery: DeliveryMode::Interrupt,
+        thread_id: None,
+        reply_to: None,
+        to_session_id: SessionId(Arc::from("recipient")),
+        body: "same principal live wake".into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(&ctx, Some("c-sender")))
+    .expect("same verified email principal across projects must deliver live under auto");
+
+    assert_ne!(res.live_push, LivePushStatus::Deferred);
+    assert_eq!(message_count(&ctx), 1);
+    let msg = only_message(&ctx);
+    assert_eq!(msg.delivery, DeliveryMode::Interrupt);
+    assert_eq!(msg.body, "same principal live wake");
+}
+
+#[test]
 fn in_scope_dm_to_default_auto_session_delivers_live() {
     let ctx = setup();
     let mut sender = session("sender", Some("c-sender"));

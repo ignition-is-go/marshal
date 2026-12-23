@@ -91,6 +91,35 @@ pub fn default_intake_for(_kind: Option<&str>, _agent_id: Option<&str>) -> Sessi
     SessionIntake::Auto
 }
 
+pub fn is_explicit_email_principal(principal: &str) -> bool {
+    let trimmed = principal.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = trimmed.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => !local.is_empty() && !domain.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn same_verified_principal(sender: &Session, recipient: &Session) -> bool {
+    let s_op = sender
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_explicit_email_principal(s));
+    let r_op = recipient
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| is_explicit_email_principal(r));
+    match (s_op, r_op) {
+        (Some(s), Some(r)) => s.eq_ignore_ascii_case(r),
+        _ => false,
+    }
+}
+
 pub fn same_operator_or_unset(sender: &Session, recipient: &Session) -> bool {
     let s_op = sender
         .operator
@@ -244,7 +273,9 @@ pub fn evaluate_intake(
         }
         SessionIntake::Open => allow(),
         SessionIntake::Auto => {
-            if in_scope(sender, recipient, to_operator, ctx) && delivery == DeliveryMode::Interrupt
+            if (in_scope(sender, recipient, to_operator, ctx)
+                || same_verified_principal(sender, recipient))
+                && delivery == DeliveryMode::Interrupt
             {
                 IntakeDecision::DeliverLive
             } else {
@@ -889,6 +920,150 @@ mod tests {
         );
 
         // Explicit Scoped rejects out-of-scope messages
+        recipient.intake = Some(SessionIntake::Scoped);
+        assert!(matches!(
+            evaluate_intake(
+                &sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::Reject { .. }
+        ));
+    }
+
+    #[test]
+    fn same_verified_principal_validation() {
+        let mut s1 = make_session("s1", "/work/alpha");
+        let mut s2 = make_session("s2", "/work/beta");
+
+        // Bare OS usernames or None
+        assert!(!same_verified_principal(&s1, &s2));
+        s1.operator = Some("root".into());
+        s2.operator = Some("root".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        s1.operator = Some("agent".into());
+        s2.operator = Some("agent".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        s1.operator = Some("Administrator".into());
+        s2.operator = Some("Administrator".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        // Invalid emails
+        s1.operator = Some("@domain.com".into());
+        s2.operator = Some("@domain.com".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        s1.operator = Some("user@".into());
+        s2.operator = Some("user@".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        s1.operator = Some("user@dom@ain.com".into());
+        s2.operator = Some("user@dom@ain.com".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        s1.operator = Some("user @domain.com".into());
+        s2.operator = Some("user @domain.com".into());
+        assert!(!same_verified_principal(&s1, &s2));
+
+        // Valid email, case insensitive
+        s1.operator = Some("Max@Lucid.Rocks".into());
+        s2.operator = Some("max@lucid.rocks".into());
+        assert!(same_verified_principal(&s1, &s2));
+
+        s2.operator = Some("trevor@lucid.rocks".into());
+        assert!(!same_verified_principal(&s1, &s2));
+    }
+
+    #[test]
+    fn auto_wake_for_same_verified_principal() {
+        let mut sender = make_session("sender", "/work/alpha");
+        sender.host = Some(host("host-a"));
+        let mut recipient = make_session("recipient", "/work/beta");
+        recipient.host = Some(host("host-b"));
+
+        let sessions = vec![Arc::new(sender.clone()), Arc::new(recipient.clone())];
+        let ctx = IntakeContext::from_messages(&sessions, &[], &[], &sender.id, &[]);
+
+        // 1. Same email principal across different projects/hosts delivers live under Auto and None default when DeliveryMode::Interrupt
+        sender.operator = Some("Max@Lucid.Rocks".into());
+        recipient.operator = Some("max@lucid.rocks".into());
+
+        for mode in [None, Some(SessionIntake::Auto)] {
+            recipient.intake = mode;
+            assert_eq!(
+                evaluate_intake(
+                    &sender,
+                    &recipient,
+                    DeliveryMode::Interrupt,
+                    None,
+                    &ctx,
+                    |id| id.0.to_string(),
+                ),
+                IntakeDecision::DeliverLive
+            );
+
+            // 2. Same email principal with DeliveryMode::Queue still returns IntakeDecision::Queue
+            assert_eq!(
+                evaluate_intake(&sender, &recipient, DeliveryMode::Queue, None, &ctx, |id| {
+                    id.0.to_string()
+                },),
+                IntakeDecision::Queue
+            );
+        }
+
+        // 3. Same bare OS username across different projects still returns Queue under Auto (NOT live wake!)
+        sender.operator = Some("root".into());
+        recipient.operator = Some("root".into());
+        recipient.intake = Some(SessionIntake::Auto);
+        assert_eq!(
+            evaluate_intake(
+                &sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::Queue
+        );
+
+        sender.operator = None;
+        recipient.operator = None;
+        assert_eq!(
+            evaluate_intake(
+                &sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::Queue
+        );
+
+        // 4. Different email principals across different projects still return IntakeDecision::Queue under Auto
+        sender.operator = Some("max@lucid.rocks".into());
+        recipient.operator = Some("trevor@lucid.rocks".into());
+        assert_eq!(
+            evaluate_intake(
+                &sender,
+                &recipient,
+                DeliveryMode::Interrupt,
+                None,
+                &ctx,
+                |id| id.0.to_string(),
+            ),
+            IntakeDecision::Queue
+        );
+
+        // 5. Explicit SessionIntake::Scoped still rejects same email principal across different projects
+        sender.operator = Some("max@lucid.rocks".into());
+        recipient.operator = Some("max@lucid.rocks".into());
         recipient.intake = Some(SessionIntake::Scoped);
         assert!(matches!(
             evaluate_intake(

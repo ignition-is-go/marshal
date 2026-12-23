@@ -8,6 +8,7 @@ import { marshalInstructions } from "../src/instructions.js";
 import { PushDeliveryController } from "../src/push.js";
 import { SessionTitles } from "../src/titles.js";
 import { marshalTools } from "../src/tools.js";
+import { resolveNotifyTargetSession, type SessionID } from "../src/v2-session.js";
 
 const run = promisify(execFile);
 
@@ -27,7 +28,7 @@ export default {
       log,
     });
     const pushController = new PushDeliveryController();
-    const sessions = new Map<string, Parameters<typeof ctx.session.get>[0]["sessionID"]>();
+    const sessions = new Map<string, SessionID>();
     const titles = new SessionTitles(
       (id) => daemon.assignedNickname(id),
       async (sessionID, title) => { await ctx.session.update({ sessionID, title }); },
@@ -43,7 +44,8 @@ export default {
 
     daemon.onNicknamesChanged(() => titles.refresh());
     daemon.onNotify(async (meta) => {
-      const sessionID = sessions.get(meta.to_session ?? "");
+      const sid = meta.to_session ?? "";
+      const sessionID = await resolveNotifyTargetSession(sid, sessions, cwd, ctx, daemon, titles);
       if (!sessionID) return;
       daemon.recordCommunication(sessionID, meta.from_session);
       await pushController.handleNotify(meta, {
