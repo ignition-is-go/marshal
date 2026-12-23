@@ -40,7 +40,7 @@ Tools (`tools/call`):
 Peer messages reach the session these ways:
 
 - **Hook inbox (no flag needed).** The plugin's `hooks/hooks.json` runs `marshal-shim claude-hook …` at session start, before each prompt, and after each tool call. Each run pulls this session's unread direct messages from the daemon's hook listener (port **6156**) into the turn as a `<marshal_inbox>` block.
-- **Idle wake (no flag needed).** `marshal-shim claude-hook wait` runs as an `asyncRewake` hook at session start and after every turn. It holds a `/hook/wait` request open and exits with code 2 when a message arrives, which starts a turn even in a session nobody has typed to. It uses no model turns while waiting, and acks the mail only after printing it.
+- **Idle wake (no flag needed).** `marshal-shim claude-hook wait` runs as an `asyncRewake` hook at session start and after every turn. It holds a `/hook/wait` request open and exits with code 2 when a message arrives, which starts a turn even in a session nobody has typed to. It uses no model turns while waiting, and acks the mail only after printing it. Mail sent with `delivery="interrupt"` wakes the session at any time. Mail sent with `delivery="queue"` never interrupts a turn: it waits until `marshal-shim claude-hook stop` reports that the turn ended, then wakes the session. To keep queued mail for your next prompt instead, call `set_intake` with `queued_wake: "next_prompt"`.
 - **Live channel (optional).** `notifications/claude/channel` events that surface in your transcript as `<channel>` blocks. This needs Claude Code launched with `--dangerously-load-development-channels plugin:marshal-shim@marshal`. A message the live channel showed is marked read, so the hooks don't repeat it.
 
 The plugin turns the hooks on. To run without them, wire the MCP server directly instead of installing the plugin (below): that loads no hooks unless you add them.
@@ -110,7 +110,10 @@ For the hook inbox and idle wake without the plugin, add its hooks to the same f
       ] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }] }
+      { "hooks": [
+        { "type": "command", "command": "marshal-shim claude-hook stop", "timeout": 10 },
+        { "type": "command", "command": "marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }
+      ] }
     ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "marshal-shim claude-hook prompt-submit", "timeout": 10 }] }

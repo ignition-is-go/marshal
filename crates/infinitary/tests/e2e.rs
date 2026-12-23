@@ -156,6 +156,7 @@ fn peer_row(id: &str, operator: &str) -> Session {
         project: Some("api".into()),
         channels_enabled: Some(true),
         acks_pushes: None,
+        queued_wake: None,
         session_url: None,
         levi_task: None,
     }

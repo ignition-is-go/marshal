@@ -19,10 +19,10 @@ use hyphae::{Cell, CellImmutable, Gettable, Signal, Watchable};
 use marshal_entities::{
     AckMessages, AckMessagesResult, BroadcastMessage, BroadcastMessageResult, DeliveryMode,
     IntakeContext, IntakeDecision, JoinRoom, JoinRoomResult, LeaveRoom, LeaveRoomResult,
-    LivePushStatus, MessageId, MessageView, ReadMessages, ReadMessagesResult, Room, RoomId,
-    RoomMember, SendMessage, SendMessageResult, Session, SessionId, SessionIntake,
-    SetSessionCurrentTask, SetSessionIntake, evaluate_intake, render_room_description,
-    render_room_name,
+    LivePushStatus, MessageId, MessageView, QueuedWake, ReadMessages, ReadMessagesResult, Room,
+    RoomId, RoomMember, SendMessage, SendMessageResult, Session, SessionId, SessionIntake,
+    SetSessionCurrentTask, SetSessionIntake, SetSessionQueuedWake, evaluate_intake,
+    render_room_description, render_room_name,
 };
 use myko::client::MykoClient;
 use serde_json::{Value, json};
@@ -118,6 +118,7 @@ impl Handler for CoordHandler {
             match name.as_str() {
                 "set_status" => set_status(&host, &args).await,
                 "set_intake" => set_intake(&host, &args).await,
+                "set_queued_wake" => set_queued_wake(&host, &args).await,
                 "send_message" => send_message(&host, &args).await,
                 "broadcast" => broadcast(&host, &args).await,
                 "join_room" => join_room(&host, &args).await,
@@ -656,6 +657,40 @@ async fn set_intake(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolEr
     })))
 }
 
+fn parse_queued_wake(args: &Value) -> Result<QueuedWake, ToolError> {
+    let raw = arg_str(
+        args,
+        "queued_wake",
+        "set_queued_wake: missing `queued_wake` (expected when_idle or next_prompt)",
+    )?;
+    QueuedWake::parse(&raw).ok_or_else(|| {
+        ToolError::invalid_params(format!(
+            "set_queued_wake: invalid `queued_wake` '{raw}' (expected when_idle or next_prompt)"
+        ))
+    })
+}
+
+async fn set_queued_wake(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolError> {
+    let parsed = parse_queued_wake(args)?;
+    let id = caller(host, args)?.unwrap_or_else(|| host.session.lock().unwrap().id.clone());
+    let cell = host
+        .client
+        .send_command::<SetSessionQueuedWake, ()>(&SetSessionQueuedWake {
+            id,
+            queued_wake: Some(parsed),
+        });
+    await_command(cell, REQUEST_TIMEOUT)
+        .await
+        .map_err(ToolError::invalid_params)?;
+    if !host.is_codex {
+        host.session.lock().unwrap().queued_wake = Some(parsed);
+    }
+    Ok(ToolOutcome::Json(json!({
+        "ok": true,
+        "queued_wake": parsed.as_str(),
+    })))
+}
+
 fn response_required(args: &Value) -> Result<bool, ToolError> {
     match args.get("response_required") {
         None => Ok(false),
@@ -928,15 +963,29 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
                     "intake": {
                         "type": "string",
                         "enum": ["auto", "open", "inbox_only", "scoped", "dnd"],
-                        "description": "Intake policy: `auto` (default) accepts all peers, delivering live for in-scope collaborators and deferring cold out-of-scope messages to the durable inbox without live push or wake; `open` accepts any peer with live push/wake; `inbox_only` accepts all peers and persists to durable inbox without live push, idle wake, or mid-turn interrupts; `scoped` rejects out-of-scope peers; `dnd` rejects all peer DMs/@mentions (self-send and verified operator consoles still pass)."
+                        "description": "Intake policy: `auto` (default) accepts all peers, delivering live for in-scope collaborators and deferring cold out-of-scope messages to the durable inbox like delivery='queue'; `open` accepts any peer with live push/wake; `inbox_only` accepts all peers and persists to durable inbox without live push, idle wake, or mid-turn interrupts; `scoped` rejects out-of-scope peers; `dnd` rejects all peer DMs/@mentions (self-send and verified operator consoles still pass)."
                     }
                 }),
                 &["intake"],
             ),
         },
         ToolDef {
+            name: "set_queued_wake".into(),
+            description: "Set whether mail sent to this session with delivery='queue' wakes it once its current turn ends (`when_idle`, the default) or waits for the next prompt the operator types (`next_prompt`). Queued mail never interrupts a turn in progress either way.".into(),
+            input_schema: write_schema(is_codex,
+                json!({
+                    "queued_wake": {
+                        "type": "string",
+                        "enum": ["when_idle", "next_prompt"],
+                        "description": "`when_idle` (default) wakes an idle session for queued mail; `next_prompt` leaves it for the next prompt."
+                    }
+                }),
+                &["queued_wake"],
+            ),
+        },
+        ToolDef {
             name: "send_message".into(),
-            description: "Direct messages consume transcript context and, with delivery='interrupt' (default), interrupt one recipient via live push, idle wake, or mid-turn tool hook. Use delivery='interrupt' for blockers or time-sensitive coordination; use delivery='queue' to persist to the recipient's durable inbox without live push, idle wake, or mid-turn tool-hook interrupt. Scoped interactive sessions reject cold unrelated DMs (same project, shared ad-hoc room, prior DM from the recipient, or operator email required). Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage; `live_push` covers synchronous delivery; `wake` may remain `unobserved` because wake happens asynchronously.".into(),
+            description: "Direct messages consume transcript context and, with delivery='interrupt' (default), interrupt one recipient via live push, idle wake, or mid-turn tool hook. Use delivery='interrupt' for blockers or time-sensitive coordination; use delivery='queue' to persist to the recipient's durable inbox without live push or mid-turn interrupt; it reaches the recipient at its next prompt, or wakes it once its turn ends unless it set queued_wake=next_prompt. Scoped interactive sessions reject cold unrelated DMs (same project, shared ad-hoc room, prior DM from the recipient, or operator email required). Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage; `live_push` covers synchronous delivery; `wake` may remain `unobserved` because wake happens asynchronously.".into(),
             input_schema: write_schema(is_codex,
                 json!({
                     "to":   { "type": "string", "description": "Nickname, session id/prefix, or operator email from the roster." },
@@ -1386,6 +1435,7 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            queued_wake: None,
             session_url: None,
             levi_task: None,
         })
@@ -1539,6 +1589,32 @@ mod tests {
             json!({"delivery": null}),
         ] {
             let err = delivery_mode(&bad).unwrap_err();
+            assert_eq!(err.code, crate::mcp::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    #[test]
+    fn set_queued_wake_accepts_only_the_server_modes() {
+        let tools = tools_def(false);
+        let def = tools
+            .iter()
+            .find(|t| t.name == "set_queued_wake")
+            .expect("set_queued_wake tool present");
+        assert_eq!(
+            def.input_schema["properties"]["queued_wake"]["enum"],
+            json!(["when_idle", "next_prompt"])
+        );
+        for (raw, expected) in [
+            ("when_idle", QueuedWake::WhenIdle),
+            ("next-prompt", QueuedWake::NextPrompt),
+        ] {
+            assert_eq!(
+                parse_queued_wake(&json!({ "queued_wake": raw })).unwrap(),
+                expected
+            );
+        }
+        for bad in [json!({}), json!({ "queued_wake": "never" })] {
+            let err = parse_queued_wake(&bad).unwrap_err();
             assert_eq!(err.code, crate::mcp::INVALID_PARAMS, "{bad}");
         }
     }

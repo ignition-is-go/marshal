@@ -119,6 +119,7 @@ fn session_set_event(id: &str) -> MEvent {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        queued_wake: None,
         session_url: None,
         levi_task: None,
     };

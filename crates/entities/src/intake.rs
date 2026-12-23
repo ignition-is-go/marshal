@@ -14,7 +14,7 @@ use crate::{
 pub enum SessionIntake {
     /// Accepts direct messages and `@mentions` from any session, with live push/wake.
     Open,
-    /// Non-blocking default: in-scope peers deliver live (or queue if delivery=queue); out-of-scope peers queue to durable inbox without live push/wake.
+    /// Non-blocking default: in-scope peers deliver live (or queue if delivery=queue); out-of-scope peers queue to durable inbox without live push or mid-turn interruption.
     #[default]
     Auto,
     /// Same contact scope as Open, always persisted to durable inbox without live push/wake.
@@ -50,6 +50,38 @@ impl SessionIntake {
     }
 }
 
+/// When mail sent with `delivery=queue` may start a turn in an idle session.
+/// It never interrupts a turn in progress either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts-export", derive(myko::TS), ts(export))]
+pub enum QueuedWake {
+    /// Queued mail wakes the session once its current turn has ended.
+    #[default]
+    WhenIdle,
+    /// Queued mail waits for the next prompt the operator types.
+    NextPrompt,
+}
+
+myko::impl_filterable_opaque!(QueuedWake);
+
+impl QueuedWake {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WhenIdle => "when_idle",
+            Self::NextPrompt => "next_prompt",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "when_idle" => Some(Self::WhenIdle),
+            "next_prompt" => Some(Self::NextPrompt),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ts-export", derive(myko::TS), ts(export))]
@@ -57,7 +89,8 @@ pub enum DeliveryMode {
     /// Attempt live push / wake / mid-turn tool hook delivery when recipient intake permits it.
     #[default]
     Interrupt,
-    /// Persist to durable inbox without live push, idle wake, or mid-turn tool-hook injection.
+    /// Persist to durable inbox without live push or mid-turn tool-hook injection; it wakes an idle
+    /// session only when the recipient's `QueuedWake` allows it.
     Queue,
 }
 
@@ -361,6 +394,7 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            queued_wake: None,
             session_url: None,
             levi_task: None,
         }

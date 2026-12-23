@@ -14,9 +14,10 @@
 //! the tokio runtime (like `--check` / `statusline`): one small blocking HTTP
 //! POST, no async, no WebSocket.
 //!
-//! `marshal-shim claude-hook <session-start|prompt-submit|post-tool-use>` runs
-//! the same bridge for Claude Code (see [`Harness`]), so Claude sessions get the
-//! inbox without the live-channel launch flag.
+//! `marshal-shim claude-hook <session-start|prompt-submit|post-tool-use|stop>`
+//! runs the same bridge for Claude Code (see [`Harness`]), so Claude sessions get
+//! the inbox without the live-channel launch flag. `stop` tells the daemon the
+//! turn ended, so queued mail may wake the session.
 //!
 //! `marshal-shim grok-hook` is the Grok and Cursor path. Grok does not deliver
 //! hook output on `UserPromptSubmit` or `SessionStart`, so those events are not
@@ -954,6 +955,7 @@ fn hook_endpoint_and_path(
         (_, "pre-tool-use") => ("prompt-submit", "PreToolUse", true),
         (_, "post-tool-use") => ("prompt-submit", "PostToolUse", true),
         (Harness::Grok, "stop") => ("prompt-submit", "Stop", false),
+        (Harness::Claude, "stop") => ("stop", "Stop", false),
         _ => ("prompt-submit", "UserPromptSubmit", false),
     };
     let mut path = format!(
@@ -1240,6 +1242,13 @@ mod tests {
         assert_eq!(stop_event, "Stop");
         assert!(stop_path.starts_with("/hook/prompt-submit?"), "{stop_path}");
         assert!(!stop_path.contains("boundary="), "{stop_path}");
+        let (claude_stop_event, claude_stop_path) =
+            hook_endpoint_and_path(Harness::Claude, "stop", "node", "alice", None);
+        assert_eq!(claude_stop_event, "Stop");
+        assert!(
+            claude_stop_path.starts_with("/hook/stop?"),
+            "{claude_stop_path}"
+        );
 
         let (grok_start_event, grok_start_path) =
             hook_endpoint_and_path(Harness::Grok, "session-start", "node", "alice", None);
