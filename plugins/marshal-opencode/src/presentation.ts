@@ -37,6 +37,20 @@ export function incomingSummary(meta: NotifyChannelMeta): string {
   return `Marshal · Message from ${peerLabel(sender)}\n${sessionLabel(sender.sessionId)}`;
 }
 
+export function inboxDescription(senders: ReadonlyArray<string | undefined>, count: number): string {
+  const unique: string[] = [];
+  for (const raw of senders) {
+    const label = displayLabel(raw);
+    if (label && !unique.includes(label)) unique.push(label);
+  }
+  if (count <= 1) {
+    return unique[0] ? `Marshal · Message from ${unique[0]}` : "Marshal · New message";
+  }
+  if (unique.length === 0) return `Marshal · ${count} messages`;
+  if (unique.length <= 3) return `Marshal · ${count} messages from ${unique.join(", ")}`;
+  return `Marshal · ${count} messages from ${unique.slice(0, 2).join(", ")} +${unique.length - 2} more`;
+}
+
 export function sendResultText(result: SendMessageResult): string {
   const livePush = result.livePush ?? (result.deliveredLive ? "delivered" : "unknown");
   const wake =

@@ -24,7 +24,7 @@ import type { Event } from "@opencode-ai/sdk";
 
 import { MarshalDaemon } from "./daemon.js";
 import { resolveIdentity } from "./identity.js";
-import { PushDeliveryController } from "./push.js";
+import { PushDeliveryController, type DeliveredInbox } from "./push.js";
 import { incomingSummary } from "./presentation.js";
 
 import { marshalInstructions } from "./instructions.js";
@@ -81,9 +81,9 @@ export const MarshalPlugin: Plugin = async (input) => {
   const daemon = new MarshalDaemon({ address, cwd, identity, log });
   const pushController = new PushDeliveryController();
 
-  const promptSession = async (sid: string, text: string) => {
+  const promptSession = async (sid: string, delivery: DeliveredInbox) => {
     await client.session
-      .prompt({ path: { id: sid }, body: { parts: [{ type: "text", text }] } })
+      .prompt({ path: { id: sid }, body: { parts: [{ type: "text", text: delivery.text }] } })
       .then(() => log(`marshal: auto-advanced session ${sid}`))
       .catch((e: unknown) => log(`marshal: auto-advance prompt failed: ${String(e)}`));
   };
@@ -96,7 +96,7 @@ export const MarshalPlugin: Plugin = async (input) => {
           .showToast({ body: { message: incomingSummary(m), variant: "info" } })
           .catch(() => {}),
       currentIntake: (sid) => daemon.currentIntake(sid),
-      drainInbox: (sid) => daemon.drainInbox(sid),
+      drainInbox: (sid) => daemon.drainInboxEntries(sid),
       prompt: promptSession,
       log,
     });
@@ -128,9 +128,8 @@ export const MarshalPlugin: Plugin = async (input) => {
 
     // Standing marshal context in the system prompt — stated ONCE per turn, the
     // way Claude Code's marshal MCP server states it. This is where the
-    // untrusted-peer + how-to-reply framing belongs, so the per-message
-    // injections stay clean (`new message from <nickname>: …`) instead of
-    // repeating a warning block inline every time.
+    // untrusted-peer + how-to-reply framing belongs, so each injected
+    // `<marshal_message>` stays concise instead of repeating a warning block.
     "experimental.chat.system.transform": async (_input, output) => {
       output.system.push(marshalInstructions);
     },
@@ -171,17 +170,19 @@ export const MarshalPlugin: Plugin = async (input) => {
       daemon.registerSession(sid); // ensure we're on the roster before reading
       const inbox = await pushController.drainForChatMessage(sid, {
         currentIntake: (id) => daemon.currentIntake(id),
-        drainInbox: (id) => daemon.drainInbox(id),
+        drainInbox: (id) => daemon.drainInboxEntries(id),
       });
       if (!inbox) return;
-      output.parts.push({
+      output.parts.unshift({
         id: `prt_marshal_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
         sessionID: output.message.sessionID,
         messageID: output.message.id,
         type: "text",
-        text: inbox,
+        text: inbox.text,
+        synthetic: true,
+        metadata: { source: "marshal" },
       });
-      log(`marshal: delivered ${inbox.length}-char inbox to session ${sid}`);
+      log(`marshal: delivered ${inbox.text.length}-char inbox to session ${sid}`);
     },
 
     tool: marshalTools(daemon, identity, cwd, () => ui?.invalidate({ surface: "sidebar" })),
