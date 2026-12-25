@@ -18,6 +18,7 @@
 
 import { ConnectionStatus, MykoClient } from "@myko/core";
 import { sessionDescription } from "./presentation.js";
+import { formatInboxEntries, mergeInboxEntries, type InboxEntry } from "./push.js";
 import type { MEvent } from "@myko/core";
 
 import {
@@ -115,7 +116,7 @@ export class MarshalDaemon {
    *  same session would each read the unread set before either acks, then
    *  render + inject the same messages twice. Chain drains so read→ack is
    *  atomic per session. */
-  private readonly draining = new Map<string, Promise<string | null>>();
+  private readonly draining = new Map<string, Promise<InboxEntry[]>>();
   private notifyHandler: NotifyHandler | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
@@ -431,14 +432,19 @@ export class MarshalDaemon {
     return `- [${m.messageId}] ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
   }
 
-  drainInbox(sessionId: string): Promise<string | null> {
-    if (!this.connected) return Promise.resolve(null);
+  async drainInbox(sessionId: string): Promise<string | null> {
+    const entries = await this.drainInboxEntries(sessionId);
+    return formatInboxEntries(entries)?.text ?? null;
+  }
+
+  drainInboxEntries(sessionId: string): Promise<InboxEntry[]> {
+    if (!this.connected) return Promise.resolve([]);
 
     // Serialize concurrent drains of the SAME session (see `draining`): each
     // waits for the prior read→ack to finish, so two pushes can't both read the
     // same unread set and double-inject the same messages.
-    const prev = this.draining.get(sessionId) ?? Promise.resolve<string | null>(null);
-    const next = prev.catch(() => null).then(() => this.drainInboxInner(sessionId));
+    const prev = this.draining.get(sessionId) ?? Promise.resolve<InboxEntry[]>([]);
+    const next = prev.catch(() => []).then(() => this.drainInboxInner(sessionId));
     this.draining.set(sessionId, next);
     void next.finally(() => {
       if (this.draining.get(sessionId) === next) this.draining.delete(sessionId);
@@ -446,7 +452,7 @@ export class MarshalDaemon {
     return next;
   }
 
-  private async drainInboxInner(sessionId: string): Promise<string | null> {
+  private async drainInboxInner(sessionId: string): Promise<InboxEntry[]> {
     let result: ReadMessagesResult | undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -464,41 +470,47 @@ export class MarshalDaemon {
         );
       } catch (e) {
         this.log(`inbox pull failed: ${String(e)}`);
-        return null;
+        return [];
       }
       if (result.messages && result.messages.length > 0) break;
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
     }
-    if (!result) return null;
-    if (!result.messages || result.messages.length === 0) return null;
+    if (!result || !result.messages || result.messages.length === 0) return [];
 
-    const block = this.renderInbox(result.messages);
+    const entries = this.toInboxEntries(result.messages);
 
     try {
       await this.sendForInbox(ackMessages(sessionId, result.messages.map((m) => m.messageId)));
     } catch (e) {
       this.log(`inbox ack failed (will re-surface next turn): ${String(e)}`);
     }
-    return block;
+    return entries;
   }
 
   // ── internals ──────────────────────────────────────────────────────────
 
-  /** A clean, tagless notification — mirrors Claude Code's live channel push
-   *  (`new message from <nickname>`), with the body inline since opencode renders
-   *  it as plain conversation text. The untrusted-peer + how-to-reply framing is
-   *  NOT repeated here; it lives once in the system prompt (see index.ts's
-   *  experimental.chat.system.transform), exactly like Claude's MCP instructions. */
-  private renderInbox(messages: MessageView[]): string {
-    if (messages.length === 1) {
-      const m = messages[0];
-      return `new message from ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`;
-    }
-    const lines = [`${messages.length} new messages from sibling agents:`];
-    for (const m of messages) {
-      lines.push(`- ${this.senderLabel(m)} [response_required=${m.responseRequired ?? false}]: ${m.body}`);
-    }
-    return lines.join("\n");
+  /** Structured inbound entries in chronological (oldest-first) order —
+   *  `ReadMessages` returns newest-first for pagination, so we re-order here
+   *  before rendering. */
+  toInboxEntries(messages: ReadonlyArray<MessageView>): InboxEntry[] {
+    const entries: InboxEntry[] = messages.map((m) => {
+      const sender = this.senderParticipant(m);
+      return {
+        messageId: m.messageId,
+        sentAt: m.sentAt,
+        sender: sender.nickname,
+        fromSession: sender.sessionId,
+        host: sender.host,
+        operator: sender.operator,
+        toOperator: m.toOperator,
+        room: m.toRoomId,
+        threadId: m.threadId,
+        replyTo: m.replyTo,
+        responseRequired: m.responseRequired ?? false,
+        body: m.body,
+      };
+    });
+    return mergeInboxEntries(entries, []);
   }
 
   /** The sender's friendly handle: `nickname (operator@host)` — the nickname is
@@ -529,18 +541,32 @@ export class MarshalDaemon {
       .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
   }
 
-  private senderLabel(message: MessageView): string {
+  private senderParticipant(message: MessageView): {
+    sessionId: string;
+    nickname: string;
+    host?: string;
+    operator?: string;
+  } {
     const sessionId = message.fromSessionId;
     if (message.fromParticipant?.sessionId === sessionId) {
-      return sessionDescription(message.fromParticipant);
+      return {
+        sessionId,
+        nickname: message.fromParticipant.nickname || this.nicknameFor(sessionId),
+        host: message.fromParticipant.host,
+        operator: message.fromParticipant.operator,
+      };
     }
     const session = this.roster.find((row) => row.id === sessionId);
-    return sessionDescription({
+    return {
       sessionId,
       nickname: this.nicknameFor(sessionId),
       host: session?.host?.name,
       operator: session?.operator,
-    });
+    };
+  }
+
+  private senderLabel(message: MessageView): string {
+    return sessionDescription(this.senderParticipant(message));
   }
 
   private ensureLivenessTimer(): void {

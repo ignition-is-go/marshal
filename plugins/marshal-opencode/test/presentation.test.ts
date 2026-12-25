@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { incomingSummary, sendResultText } from "../src/presentation.js";
+import { inboxDescription, incomingSummary, sendResultText } from "../src/presentation.js";
 import type { SendMessageResult } from "../src/entities.js";
 
 describe("supported OpenCode receipt surfaces", () => {
@@ -42,5 +42,13 @@ describe("supported OpenCode receipt surfaces", () => {
     const text = sendResultText(deferred);
     expect(text).toContain("queued in inbox");
     expect(text).toContain("live_push=deferred; wake=not_needed");
+  });
+
+  test("inbox description summarizes single and multi-sender batches on one sanitized line", () => {
+    expect(inboxDescription(["helpful-otter\nfake"], 1)).toBe("Marshal · Message from helpful-otterfake");
+    expect(inboxDescription([undefined], 1)).toBe("Marshal · New message");
+    expect(inboxDescription(["alice", "alice", "bob"], 3)).toBe("Marshal · 3 messages from alice, bob");
+    expect(inboxDescription(["a", "b", "c", "d"], 4)).toBe("Marshal · 4 messages from a, b +2 more");
+    expect(inboxDescription([undefined, undefined], 2)).toBe("Marshal · 2 messages");
   });
 });

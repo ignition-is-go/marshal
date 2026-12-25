@@ -5,10 +5,10 @@ import type { Plugin } from "@opencode/plugin";
 import { MarshalDaemon } from "../src/daemon.js";
 import { resolveIdentityWith } from "../src/identity.js";
 import { marshalInstructions } from "../src/instructions.js";
-import { PushDeliveryController } from "../src/push.js";
+import { PushDeliveryController, type DeliveredInbox } from "../src/push.js";
 import { SessionTitles } from "../src/titles.js";
 import { marshalTools } from "../src/tools.js";
-import { resolveNotifyTargetSession, type SessionID } from "../src/v2-session.js";
+import { deliverV2PromptInbox, resolveNotifyTargetSession, type SessionID } from "../src/v2-session.js";
 
 const run = promisify(execFile);
 
@@ -34,12 +34,19 @@ export default {
       async (sessionID, title) => { await ctx.session.update({ sessionID, title }); },
       log,
     );
-    const promptSession = async (sid: string, text: string) => {
+    const promptSession = async (sid: string, delivery: DeliveredInbox) => {
       const sessionID = sessions.get(sid);
       if (!sessionID) return;
-      await ctx.session.synthetic({ sessionID, text }).catch((error: unknown) =>
-        log(`marshal: OpenCode live delivery failed: ${String(error)}`),
-      );
+      await ctx.session
+        .synthetic({
+          sessionID,
+          text: delivery.text,
+          description: delivery.description,
+          metadata: { source: "marshal" },
+        })
+        .catch((error: unknown) =>
+          log(`marshal: OpenCode live delivery failed: ${String(error)}`),
+        );
     };
 
     daemon.onNicknamesChanged(() => titles.refresh());
@@ -51,7 +58,7 @@ export default {
       await pushController.handleNotify(meta, {
         showToast: () => {},
         currentIntake: (sid) => daemon.currentIntake(sid),
-        drainInbox: (sid) => daemon.drainInbox(sid),
+        drainInbox: (sid) => daemon.drainInboxEntries(sid),
         prompt: promptSession,
         log,
       });
@@ -67,11 +74,16 @@ export default {
           if (session.title && sessions.has(sessionID)) titles.observe(sessionID, session.title);
         }).catch((error: unknown) => log(`marshal: cannot read OpenCode session title: ${String(error)}`));
       }
-      const inbox = await pushController.drainForChatMessage(sessionID, {
-        currentIntake: (sid) => daemon.currentIntake(sid),
-        drainInbox: (sid) => daemon.drainInbox(sid),
-      });
-      if (inbox) event.prompt.text += `\n\n${inbox}`;
+      await deliverV2PromptInbox(
+        event,
+        ctx,
+        () =>
+          pushController.drainForChatMessage(sessionID, {
+            currentIntake: (sid) => daemon.currentIntake(sid),
+            drainInbox: (sid) => daemon.drainInboxEntries(sid),
+          }),
+        log,
+      );
     });
     await ctx.session.hook("context", (event) => {
       event.system.push({ type: "text", text: marshalInstructions });

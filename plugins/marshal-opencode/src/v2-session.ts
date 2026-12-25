@@ -1,8 +1,37 @@
 import type { Plugin } from "@opencode/plugin";
 import type { MarshalDaemon } from "./daemon.js";
+import type { DeliveredInbox } from "./push.js";
 import type { SessionTitles } from "./titles.js";
 
 export type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"];
+
+export interface V2PromptEvent {
+  readonly sessionID: SessionID;
+  readonly delivery: "steer" | "queue";
+  prompt: { text: string };
+}
+
+export async function deliverV2PromptInbox(
+  event: V2PromptEvent,
+  ctx: { session: Pick<Plugin.Context["session"], "synthetic"> },
+  drain: () => Promise<DeliveredInbox | null>,
+  log: (message: string) => void,
+): Promise<void> {
+  const inbox = await drain();
+  if (!inbox) return;
+  await ctx.session
+    .synthetic({
+      sessionID: event.sessionID,
+      text: inbox.text,
+      description: inbox.description,
+      metadata: { source: "marshal" },
+      delivery: event.delivery,
+      resume: false,
+    })
+    .catch((error: unknown) =>
+      log(`marshal: OpenCode inbox delivery failed: ${String(error)}`),
+    );
+}
 
 export async function resolveNotifyTargetSession(
   sid: string,

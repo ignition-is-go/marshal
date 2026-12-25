@@ -309,10 +309,21 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
         await sleep(1_000);
         expect(prompts.some((text) => text.includes("sent while you were away"))).toBe(false);
 
-        // The next user turn still delivers bob's message.
-        const output = { message: { sessionID: C, id: "msg_itest" }, parts: [] as { text: string }[] };
+        // The next user turn still delivers bob's message as a synthetic part
+        // ahead of the user's own wake prompt.
+        const output = {
+          message: { sessionID: C, id: "msg_itest" },
+          parts: [{ type: "text", text: "user wake prompt" }] as Array<{
+            type: string;
+            text: string;
+            synthetic?: boolean;
+          }>,
+        };
         await second["chat.message"]!({ sessionID: C } as never, output as never);
-        expect(output.parts.map((part) => part.text).join("")).toContain("sent while you were away");
+        expect(output.parts).toHaveLength(2);
+        expect(output.parts[0].synthetic).toBe(true);
+        expect(output.parts[0].text).toContain("sent while you were away");
+        expect(output.parts[1].text).toBe("user wake prompt");
       } finally {
         await second.dispose!();
       }
@@ -404,8 +415,10 @@ suite("marshal-opencode ↔ real marshal-daemon", () => {
       expect(pushed.some((meta) => meta.body === "queued update")).toBe(false);
 
       const drained = await daemonD.drainInbox(D);
-      expect(drained).toContain("cold cross-project ping");
-      expect(drained).toContain("queued update");
+      expect(drained).not.toBeNull();
+      expect(drained!).toContain("cold cross-project ping");
+      expect(drained!).toContain("queued update");
+      expect(drained!.indexOf("cold cross-project ping")).toBeLessThan(drained!.indexOf("queued update"));
     } finally {
       daemonD.stop();
     }

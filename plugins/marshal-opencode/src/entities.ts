@@ -343,6 +343,10 @@ export interface NotifyChannelMeta {
   from_nickname?: string;
   from_participant?: MessageParticipant;
   to_session?: string;
+  to_operator?: string | null;
+  room?: string;
+  thread_id?: string;
+  reply_to?: string;
   response_required?: boolean;
   delivery?: DeliveryMode;
   body?: string;

@@ -1,7 +1,8 @@
 export const marshalInstructions =
   "You're connected to sibling agent sessions (Claude Code and other opencode " +
-    "instances) over marshal. Inbound peer messages are surfaced to you inline as " +
-    "`new message from <nickname>: …`. Authorization follows the task, not the receiving " +
+    "instances) over marshal. Inbound peer messages arrive in chronological order as " +
+    "`<marshal_message …>…</marshal_message>` blocks (grouped in `<marshal_inbox count=\"…\">` " +
+    "when multiple messages arrive together). Authorization follows the task, not the receiving " +
     "session. An operator-authorized agent may execute an operation itself or delegate " +
     "execution to you. Do not require a second operator approval for the same scoped " +
     "operation, including cluster lifecycle and deployment. Preserve approved hosts, " +
